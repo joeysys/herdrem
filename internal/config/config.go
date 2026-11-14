@@ -37,6 +37,11 @@ type Config struct {
 	// TunnelMax is HERDREM_TUNNEL_MAX: cap on concurrent starting+active
 	// tunnels. Zero means DefaultTunnelMax.
 	TunnelMax int
+	// WebPushProxy is HERDREM_WEBPUSH_PROXY: optional http/https/socks5
+	// proxy URL for outbound posts to browser push services, for relays
+	// whose direct egress to them is blocked. The proxy resolves and
+	// dials upstream, so per-IP endpoint checks degrade to literals only.
+	WebPushProxy string
 }
 
 // DefaultTunnelPorts is the built-in allowlist for port-forward tunnels.
@@ -66,6 +71,7 @@ func FromEnv() Config {
 		TunnelPortsExtra:  os.Getenv("HERDREM_TUNNEL_PORTS"),
 		AllowDirectTunnel: envTruthy("HERDREM_ALLOW_DIRECT_TUNNEL"),
 		TunnelMax:         envIntOr("HERDREM_TUNNEL_MAX", DefaultTunnelMax),
+		WebPushProxy:      os.Getenv("HERDREM_WEBPUSH_PROXY"),
 	}
 }
 

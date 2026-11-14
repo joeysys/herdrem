@@ -201,6 +201,11 @@ HERDREM_BIND=127.0.0.1
 
 # Cap on concurrent starting+active port tunnels (default 8).
 # HERDREM_TUNNEL_MAX=8
+
+# Outbound proxy for Web Push posts to browser push services. Set only when
+# this relay's direct egress to them (FCM, Mozilla, Apple) is blocked.
+# Accepts http, https, socks5, or socks5h URLs.
+# HERDREM_WEBPUSH_PROXY=http://127.0.0.1:7080
 EMBEDDED_ENV
 }
 

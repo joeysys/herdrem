@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -47,6 +48,7 @@ type Notifier struct {
 	lookup      func(id string) (herdr.Pane, bool)
 	logger      *slog.Logger
 	client      *http.Client
+	proxied     bool // posts go through a proxy; dialPush IP checks do not apply
 	delay       time.Duration
 	postTimeout time.Duration // one budget per subscription, not per send
 	now         func() time.Time
@@ -302,6 +304,13 @@ func (n *Notifier) post(ctx context.Context, sub store.PushSub, msg note, urgenc
 		scheme: req.URL.Scheme,
 		host:   req.URL.Hostname(),
 	}))
+	if n.proxied {
+		host := req.URL.Hostname()
+		loopbackOK := req.URL.Scheme == "http" && httpPushLoopback(host)
+		if !loopbackOK && proxyDeniedEndpoint(host) {
+			return fmt.Errorf("webpush: endpoint address is not allowed")
+		}
+	}
 	resp, err := n.client.Do(req)
 	if err != nil {
 		return err
@@ -342,6 +351,34 @@ func newPushClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// SetProxy routes push posts through raw, for relays whose direct egress to
+// push services is blocked. The proxy resolves and dials upstream itself, so
+// the per-IP endpoint checks in dialPush cannot apply; literal private or
+// loopback IP endpoints are still refused in post.
+func (n *Notifier) SetProxy(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return fmt.Errorf("webpush: bad proxy url")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("webpush: unsupported proxy scheme %q", u.Scheme)
+	}
+	n.client = &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(u),
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	n.proxied = true
+	n.logger.Warn("webpush proxy set; endpoint IP checks reduced to literal addresses", "proxy", u.Redacted())
+	return nil
 }
 
 // lookupPushIP is the only lookup dialPush trusts. Tests replace it so a
@@ -413,6 +450,26 @@ func dialPush(ctx context.Context, dialer *net.Dialer, network, addr string) (ne
 		}
 	}
 	return nil, first
+}
+
+// proxyDeniedEndpoint reports whether an endpoint host must not be reached
+// through the push proxy. Only localhost-style names and IP literals can be
+// judged here; other names are resolved upstream by the proxy itself.
+// netip.ParseAddr accepts IPv6 zone suffixes that net.ParseIP rejects, and
+// a zone is never legitimate for a push endpoint. A URL-encoded zone stays
+// percent-escaped in Hostname, so a literal % is refused outright.
+func proxyDeniedEndpoint(host string) bool {
+	if httpPushLoopback(host) || strings.Contains(host, "%") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	if addr.Zone() != "" {
+		return true
+	}
+	return pushIPDenied(net.IP(addr.Unmap().AsSlice()))
 }
 
 func httpPushLoopback(host string) bool {

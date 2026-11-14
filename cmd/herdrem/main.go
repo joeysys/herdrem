@@ -236,6 +236,14 @@ func main() {
 			}
 			return herdr.Pane{}, false
 		}, logger)
+		if cfg.WebPushProxy != "" {
+			if err := pushNote.SetProxy(cfg.WebPushProxy); err != nil {
+				// A bad proxy value must not fail open to direct sends;
+				// same contract as HERDREM_PPROF_ADDR / HERDREM_PORT.
+				logger.Error("HERDREM_WEBPUSH_PROXY", "err", err)
+				os.Exit(1)
+			}
+		}
 		poller.SetStatusWatcher(pushNote.OnTransition)
 	}
 

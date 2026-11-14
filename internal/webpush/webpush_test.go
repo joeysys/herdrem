@@ -548,6 +548,114 @@ func TestDialPushUsesCheckedAddressNotASecondLookup(t *testing.T) {
 	}
 }
 
+func TestSetProxy(t *testing.T) {
+	n := NewNotifier(nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for _, bad := range []string{"", "http://", "http://:7080", "ftp://x:1", "not a url"} {
+		if err := n.SetProxy(bad); err == nil {
+			t.Fatalf("SetProxy(%q) gave nil error", bad)
+		}
+	}
+	for _, good := range []string{
+		"http://127.0.0.1:7080",
+		"https://proxy.local:8443",
+		"socks5://127.0.0.1:1080",
+		"socks5h://127.0.0.1:1080",
+	} {
+		if err := n.SetProxy(good); err != nil {
+			t.Fatalf("SetProxy(%q): %v", good, err)
+		}
+		if !n.proxied {
+			t.Fatalf("proxied flag not set for %q", good)
+		}
+	}
+}
+
+func TestPostThroughProxy(t *testing.T) {
+	ua, auth, hits, endpoint := pushServer(t, http.StatusCreated)
+	defer endpoint.Close()
+	var gotTarget atomic.Value
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Host
+		gotTarget.Store(target)
+		up, err := net.Dial("tcp", target)
+		if err != nil {
+			http.Error(w, "upstream", http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			_ = up.Close()
+			http.Error(w, "hijack", http.StatusInternalServerError)
+			return
+		}
+		down, rw, err := hj.Hijack()
+		if err != nil {
+			_ = up.Close()
+			return
+		}
+		// CONNECT serves real https endpoints; this test cannot reach it
+		// because an https+loopback literal is refused in post() before
+		// dialing. It stays to mirror a real proxy's two request shapes.
+		if r.Method == http.MethodConnect {
+			_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+			_ = rw.Flush()
+			go func() {
+				defer func() { _ = up.Close() }()
+				if n := rw.Reader.Buffered(); n > 0 {
+					_, _ = io.CopyN(up, rw, int64(n))
+				}
+				_, _ = io.Copy(up, down)
+			}()
+		} else if err := r.Write(up); err != nil {
+			_ = up.Close()
+			_ = down.Close()
+			return
+		}
+		_, _ = io.Copy(down, up)
+		_ = up.Close()
+		_ = down.Close()
+	}))
+	defer proxy.Close()
+
+	n := testNotifier(t, endpoint.URL, ua, auth, true, "always")
+	if err := n.SetProxy(proxy.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.SendTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(hits()) != 1 {
+		t.Fatalf("got %d pushes, want 1", len(hits()))
+	}
+	want := strings.TrimPrefix(endpoint.URL, "http://")
+	if gotTarget.Load() != want {
+		t.Fatalf("proxy saw target %v, want %v", gotTarget.Load(), want)
+	}
+}
+
+func TestProxiedPostRefusesDeniedLiteral(t *testing.T) {
+	ua, auth, _, srv := pushServer(t, http.StatusCreated)
+	defer srv.Close()
+	// Denied endpoints must be refused even with a proxy; the proxy would
+	// otherwise reach them on the relay's behalf. http loopback stays
+	// allowed (covered by TestPostThroughProxy).
+	for _, ep := range []string{
+		"http://169.254.169.254/latest", // link-local literal
+		"https://127.0.0.1/push",        // https loopback literal
+		"https://localhost/push",        // https loopback name
+		"https://[fe80::1%25eth0]/push", // zoned link-local literal
+	} {
+		n := testNotifier(t, ep, ua, auth, true, "always")
+		if err := n.SetProxy("http://127.0.0.1:9"); err != nil {
+			t.Fatal(err)
+		}
+		err := n.SendTest(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("endpoint %q: err=%v, want endpoint address is not allowed", ep, err)
+		}
+	}
+}
+
 func waitHits(t *testing.T, hits func() []pushHit, n int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

@@ -133,6 +133,7 @@ useful before first install or when setting up on a new machine.
 | `HERDREM_TUNNEL_PORTS` | — | Extra allowed ports/ranges on top of `5173,3000,8080,4173` (e.g. `8000-8100,9000`). Privileged ports (`<1024`) and malformed tokens are ignored |
 | `HERDREM_ALLOW_DIRECT_TUNNEL` | off | Set to `1` to allow ungated (`direct`) port tunnels |
 | `HERDREM_TUNNEL_MAX` | `8` | Cap on concurrent starting+active port tunnels |
+| `HERDREM_WEBPUSH_PROXY` | — | `http`/`https`/`socks5` proxy URL for outbound posts to browser push services. Set it when the relay's direct egress to them (FCM, Mozilla, Apple) is blocked; per-IP endpoint checks then apply to literal addresses only |
 
 ### Relay authentication
 

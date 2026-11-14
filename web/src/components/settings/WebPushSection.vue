@@ -15,6 +15,7 @@ const available = ref(false)
 const loaded = ref(false)
 const status = ref<PushStatus | null>(null)
 const busy = ref(false)
+const wantsPush = ref(false)
 const message = ref('')
 const inputOn = ref(true)
 const doneMode = ref<'off' | 'long' | 'always'>('long')
@@ -55,6 +56,7 @@ async function load() {
     if (!res.ok) return
     const body = await res.json() as PushStatus
     status.value = body
+    wantsPush.value = body.subscribed ?? false
     applyPrefs(body)
     available.value = true
   } catch {
@@ -136,44 +138,88 @@ async function unsubscribeBrowser(): Promise<boolean> {
   return true
 }
 
-async function setEnabled(on: boolean) {
+function onToggle(ev: Event) {
+  const el = ev.target as HTMLInputElement
+  if (!el.checked) {
+    const ok = window.confirm(
+      'Turn off push notifications on this browser?\n\n' +
+      'Alerts for panes needing input or finished rounds will stop here until you turn it back on.',
+    )
+    if (!ok) {
+      el.checked = wantsPush.value
+      return
+    }
+  }
+  wantsPush.value = el.checked
+  void setWantsPush(el.checked)
+}
+
+async function setWantsPush(on: boolean) {
   if (busy.value) return
   busy.value = true
   message.value = ''
+  const resetSwitch = () => {
+    wantsPush.value = status.value?.subscribed ?? false
+  }
   try {
-    if (!on) await unsubscribeBrowser()
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    if (on) {
-      const endpoint = await currentEndpoint()
-      if (endpoint) headers['X-WebPush-Endpoint'] = endpoint
-    }
-    const res = await fetch('/webpush/enabled', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers,
-      body: JSON.stringify({ enabled: on }),
-    })
-    const body = await res.json().catch(() => ({})) as PushStatus & { error?: string }
-    if (!res.ok) {
-      message.value = body.reason || body.error || 'could not update push'
+    if (!on) {
+      if (await unsubscribeBrowser()) await load()
+      else resetSwitch()
       return
     }
-    status.value = body
-    applyPrefs(body)
-    if (on && body.publicKey) {
-      const ok = await subscribeBrowser(body.publicKey)
-      if (!ok) {
-        const why = message.value
+    const wasEnabled = status.value?.enabled ?? false
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      message.value = 'this browser does not support push'
+      resetSwitch()
+      return
+    }
+    // WebKit requires the gesture context for the permission prompt and
+    // subscribe(); ask before any network round-trip.
+    if ((await Notification.requestPermission()) !== 'granted') {
+      message.value = 'notification permission was not granted'
+      resetSwitch()
+      return
+    }
+    let publicKey = status.value?.enabled ? (status.value.publicKey ?? '') : ''
+    if (!publicKey) {
+      const endpoint = await currentEndpoint()
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (endpoint) headers['X-WebPush-Endpoint'] = endpoint
+      const res = await fetch('/webpush/enabled', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ enabled: true }),
+      })
+      const body = await res.json().catch(() => ({})) as PushStatus & { error?: string }
+      if (!res.ok) {
+        message.value = body.reason || body.error || 'could not update push'
+        resetSwitch()
+        return
+      }
+      status.value = body
+      applyPrefs(body)
+      publicKey = body.publicKey ?? ''
+    }
+    if (!publicKey) {
+      message.value = 'could not subscribe this browser'
+      resetSwitch()
+      return
+    }
+    if (!(await subscribeBrowser(publicKey))) {
+      const why = message.value
+      if (!wasEnabled) {
         await fetch('/webpush/enabled', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ enabled: false }),
         })
-        status.value = { ...body, enabled: false, subscribed: false }
-        message.value = why || 'could not subscribe this browser'
-        return
       }
+      if (status.value) status.value = { ...status.value, enabled: wasEnabled, subscribed: false }
+      message.value = why || 'could not subscribe this browser'
+      resetSwitch()
+      return
     }
     await load()
   } finally {
@@ -181,39 +227,15 @@ async function setEnabled(on: boolean) {
   }
 }
 
-async function subscribeThis() {
-  if (busy.value || !status.value?.publicKey) return
-  busy.value = true
-  message.value = ''
-  try {
-    const ok = await subscribeBrowser(status.value.publicKey)
-    if (ok) await load()
-  } finally {
-    busy.value = false
-  }
-}
-
-async function unsubscribeThis() {
-  if (busy.value) return
-  busy.value = true
-  message.value = ''
-  try {
-    if (await unsubscribeBrowser()) await load()
-  } finally {
-    busy.value = false
-  }
-}
-
 async function savePrefs() {
-  if (!status.value?.enabled) return
-  if (!status.value.subscribed) {
-    message.value = 'subscribe this browser first'
+  if (!status.value?.subscribed) {
+    message.value = 'turn on push notifications first'
     return
   }
   const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.ready : undefined
   const sub = await reg?.pushManager.getSubscription()
   if (!sub) {
-    message.value = 'subscribe this browser first'
+    message.value = 'turn on push notifications first'
     return
   }
   const res = await fetch('/webpush/prefs', {
@@ -228,7 +250,7 @@ async function savePrefs() {
 async function sendTest() {
   message.value = ''
   if (!status.value?.subscribed) {
-    message.value = 'subscribe this browser before sending a test'
+    message.value = 'turn on push notifications first'
     return
   }
   const res = await fetch('/webpush/test', { method: 'POST', credentials: 'same-origin' })
@@ -245,39 +267,41 @@ onMounted(load)
     <template v-else>
       <label class="wp-toggle">
         <span class="wp-text">
-          <span class="wp-label">lock-screen alerts</span>
-          <span class="wp-hint">relay switch. off by default. each browser subscribes on its own. the push service receives that browser's address, the pane id, and one status sentence. terminal text stays on this relay.</span>
+          <span class="wp-label">push notifications</span>
+          <span class="wp-hint">alerts reach this browser even when the app is closed. each browser turns them on for itself. the push service receives this browser's address, the pane id, and one status sentence. terminal text stays on this relay.</span>
         </span>
         <input
           type="checkbox"
           role="switch"
           class="wp-switch"
-          :checked="status.enabled"
+          :checked="wantsPush"
           :disabled="busy"
-          aria-label="lock-screen alerts"
-          @change="setEnabled(($event.target as HTMLInputElement).checked)"
+          aria-label="push notifications"
+          @change="onToggle"
         />
       </label>
-      <div v-if="status.enabled" class="wp-prefs">
-        <p class="wp-hint" role="status">{{ status.subscribed ? 'this browser is subscribed' : 'this browser is not subscribed' }}</p>
-        <button v-if="!status.subscribed" type="button" class="wp-test" :disabled="busy" @click="subscribeThis">subscribe this browser</button>
-        <button v-else type="button" class="wp-test" :disabled="busy" @click="unsubscribeThis">unsubscribe this browser</button>
-        <template v-if="status.subscribed">
-          <label class="wp-check">
-            <input v-model="inputOn" type="checkbox" @change="savePrefs" />
-            when a pane needs input
-          </label>
-          <label class="wp-done">
-            when a round finishes
-            <select v-model="doneMode" aria-label="when a round finishes" @change="savePrefs">
-              <option value="off">off</option>
-              <option value="long">only after 2 minutes</option>
-              <option value="always">always</option>
-            </select>
-          </label>
-          <p class="wp-hint">an alert waits 10 seconds and is dropped if you already handled the pane.</p>
-          <button type="button" class="wp-test" @click="sendTest">send test</button>
-        </template>
+      <div v-if="status.subscribed" class="wp-prefs">
+        <label class="wp-check">
+          when a pane needs input
+          <input
+            v-model="inputOn"
+            type="checkbox"
+            role="switch"
+            class="wp-switch"
+            aria-label="when a pane needs input"
+            @change="savePrefs"
+          />
+        </label>
+        <label class="wp-done">
+          when a round finishes
+          <select v-model="doneMode" aria-label="when a round finishes" @change="savePrefs">
+            <option value="off">off</option>
+            <option value="long">only after 2 minutes</option>
+            <option value="always">always</option>
+          </select>
+        </label>
+        <p class="wp-hint">an alert waits 10 seconds and is dropped if you already handled the pane.</p>
+        <button type="button" class="wp-test" @click="sendTest">send test</button>
       </div>
       <p v-if="message" class="wp-hint" role="status">{{ message }}</p>
     </template>
