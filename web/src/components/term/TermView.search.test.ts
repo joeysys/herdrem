@@ -403,17 +403,19 @@ describe('TermView git status shortcut', () => {
 })
 
 describe('TermView header menu', () => {
-  it('the phone menu has no fullscreen (the terminal already fills the screen there) but keeps zoom', async () => {
+  it('the phone menu keeps zoom and leaves fullscreen as a header button', async () => {
     const w = mountView('agent')
+    expect(w.find('.mobile-only button[aria-label="Toggle fullscreen"]').exists()).toBe(true)
     await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
     const items = w.findAll('.head-menu [role="menuitem"]').map((b) => b.attributes('aria-label') ?? '')
     expect(items).not.toContain('Toggle fullscreen')
     expect(items).toContain('Toggle zoom (now 100%)')
   })
 
-  it('the desktop fullscreen button is marked to hide below 900px', () => {
+  it('the desktop toolbar shows the fullscreen button at every width', () => {
     const w = mountView('agent')
-    expect(w.get('.desktop-only button[aria-label="Toggle fullscreen"]').classes()).toContain('wide-only')
+    const btn = w.get('.desktop-only button[aria-label="Toggle fullscreen"]')
+    expect(btn.classes()).not.toContain('wide-only')
   })
 
   it('zoom from the menu enlarges the terminal text', async () => {

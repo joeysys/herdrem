@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useTerminalStore } from '../../stores/terminal'
 import { useAgentsStore, bucket, paneTitle, workspaceLabel, paneKind } from '../../stores/connection'
 import { useConnectionStore } from '../../stores/connection'
@@ -24,6 +24,7 @@ import { whereOf } from '../../utils/cmdHistory'
 import { tailWindow } from '../../utils/tailWindow'
 import { insertSnippet, prependSnippet } from '../../utils/inputFill'
 import { autoFocus } from '../../utils/softKeyboard'
+import { enterBrowserFullscreen, exitBrowserFullscreen, fullscreenElement } from '../../utils/browserFullscreen'
 import { uid } from '../../utils/id'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
 import { waitAck } from '../../stores/sendAck'
@@ -709,6 +710,16 @@ function toggleZoom() {
   zoom.setZoom(zoomed.value ? 1 : 1.5)
 }
 
+// Overlay fullscreen (covers app chrome) plus the browser Fullscreen API
+// (hides browser controls). The API can fail (iOS PWA, no gesture); the
+// overlay still applies.
+function onToggleFullscreen() {
+  const next = !term.fullscreen
+  term.toggleFullscreen(next)
+  if (next) void enterBrowserFullscreen(rootEl.value)
+  else void exitBrowserFullscreen()
+}
+
 function markDone() {
   if (!pane.value || statusBucket.value !== 'done') return
   ws.send({ type: 'mark_pane_read', pane_id: pane.value.pane_id })
@@ -799,6 +810,10 @@ watch(
   },
 )
 
+onBeforeUnmount(() => {
+  if (rootEl.value && fullscreenElement() === rootEl.value) void exitBrowserFullscreen()
+})
+
 onUnmounted(() => {
   stopPoll()
   if (scrollEl.value) zoom.unbind(scrollEl.value)
@@ -875,17 +890,26 @@ onUnmounted(() => {
           @click="showHistory ? closeHistory() : openHistory()"
         ><TermIcon name="history" /></button>
         <button
-          class="icon-btn wide-only"
+          class="icon-btn"
           :class="{ active: term.fullscreen }"
           aria-label="Toggle fullscreen"
           title="Fullscreen"
-          @click="term.toggleFullscreen()"
+          :aria-pressed="term.fullscreen"
+          @click="onToggleFullscreen"
         ><TermIcon name="fullscreen" /></button>
         <button class="icon-btn" aria-label="Refresh output" title="Refresh" @click="term.clearPaneCache(props.paneId)"><TermIcon name="refresh" /></button>
       </div>
 
       <!-- Mobile: collapse into dropdown menu -->
       <div class="head-actions mobile-only">
+        <button
+          class="icon-btn"
+          :class="{ active: term.fullscreen }"
+          aria-label="Toggle fullscreen"
+          title="Fullscreen"
+          :aria-pressed="term.fullscreen"
+          @click="onToggleFullscreen"
+        ><TermIcon name="fullscreen" /></button>
         <button class="icon-btn" :class="{ active: showMenu }" aria-label="More actions" title="More" @click.stop="showMenu = !showMenu"><TermIcon name="more" /></button>
         <div v-if="showMenu" class="head-menu" role="menu" aria-label="Terminal actions" @click.stop>
           <button type="button" role="menuitem" aria-label="Browse files" @click.stop="openFiles(); showMenu = false"><TermIcon name="files" />Files</button>
@@ -1300,9 +1324,5 @@ onUnmounted(() => {
   .inline-input { font-size: calc(14px * var(--term-zoom, 1)); }
 }
 
-/* Below 900px the app header is already hidden in the terminal view, so the
-   terminal fills the screen and "fullscreen" would change nothing. */
-@media (max-width: 899px) {
-  .wide-only { display: none; }
-}
+
 </style>
