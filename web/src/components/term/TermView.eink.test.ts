@@ -5,7 +5,8 @@ import { nextTick } from 'vue'
 import TermView from './TermView.vue'
 import { useAgentsStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
-import { EINK_TERM_PAINT_MS, EINK_TERM_POLL_MS, useTheme } from '../../composables/useTheme'
+import { EINK_INPUT_ECHO_MS, EINK_TERM_PAINT_MS, EINK_TERM_POLL_MS, useTheme } from '../../composables/useTheme'
+import '../../styles/themes.css'
 import { ws } from '../../api/ws'
 
 vi.mock('../../api/ws', () => ({
@@ -188,6 +189,76 @@ describe('TermView e-ink refresh', () => {
       await flush()
       expect(w.get('.ansi-stream').text()).toContain('p2 output')
       expect(w.get('.ansi-stream').text()).not.toContain('p1 output')
+    },
+  )
+
+  it.each(['e-ink', 'e-ink-color'] as const)(
+    'flushes the first echo chunk immediately after local input on %s, then coalesces later stream chunks',
+    async (id) => {
+      useTheme().setTheme(id)
+      const w = mountView()
+      const term = useTerminalStore()
+      term.content = 'prompt$ '
+      await flush()
+      expect(w.get('.ansi-stream').text()).toContain('prompt$')
+
+      // Local input arms one immediate echo within EINK_INPUT_ECHO_MS.
+      term.sendText('ls', true)
+      await vi.advanceTimersByTimeAsync(120)
+      term.content = 'prompt$ ls\nfile1.txt\n'
+      await flush()
+      expect(w.get('.ansi-stream').text()).toContain('file1.txt')
+
+      // Subsequent streaming chunks still coalesce to EINK_TERM_PAINT_MS.
+      term.content = 'prompt$ ls\nfile1.txt\nfile2.txt\n'
+      await flush()
+      expect(w.get('.ansi-stream').text()).not.toContain('file2.txt')
+
+      await vi.advanceTimersByTimeAsync(EINK_TERM_PAINT_MS)
+      await flush()
+      expect(w.get('.ansi-stream').text()).toContain('file2.txt')
+
+      // An input whose echo window expired does not bypass coalescing for later background output.
+      term.sendKey('Right')
+      await vi.advanceTimersByTimeAsync(EINK_INPUT_ECHO_MS + 100)
+      term.content += 'late background\n'
+      await flush()
+      expect(w.get('.ansi-stream').text()).not.toContain('late background')
+    },
+  )
+
+  it.each(['e-ink', 'e-ink-color'] as const)(
+    'overrides the .approve-bar gradient with flat var(--red-soft) on blocked agent and shell panes under %s',
+    async (id) => {
+      // Blocked agent pane (TermInput): verify dark uses linear-gradient, then e-ink overrides to flat var(--red-soft)
+      useTheme().setTheme('dark')
+      useAgentsStore().setAgents([
+        { pane_id: 'p1', project: 'demo', cwd: '/tmp', host: 'local', status: 'blocked', kind: 'agent', prompt: 'Allow?' },
+      ])
+      wrapper = mount(TermView, { props: { paneId: 'p1' }, attachTo: document.body })
+      await flush()
+      const agentBar = wrapper.get('.term-input .approve-bar').element
+      expect(getComputedStyle(agentBar).getPropertyValue('background')).toContain('linear-gradient')
+
+      useTheme().setTheme(id)
+      await flush()
+      expect(getComputedStyle(agentBar).getPropertyValue('background').trim()).toBe('var(--red-soft)')
+      wrapper.unmount()
+
+      // Blocked shell pane (ShellKeys): verify dark uses linear-gradient, then e-ink overrides to flat var(--red-soft)
+      useTheme().setTheme('dark')
+      await flush()
+      useAgentsStore().setAgents([
+        { pane_id: 'p1', project: 'demo', cwd: '/tmp', host: 'local', status: 'blocked', kind: 'shell', options: ['y', 'n'] },
+      ])
+      wrapper = mount(TermView, { props: { paneId: 'p1' }, attachTo: document.body })
+      await flush()
+      const shellBar = wrapper.get('.term-input .approve-bar').element
+      expect(getComputedStyle(shellBar).getPropertyValue('background')).toContain('linear-gradient')
+
+      useTheme().setTheme(id)
+      await flush()
+      expect(getComputedStyle(shellBar).getPropertyValue('background').trim()).toBe('var(--red-soft)')
     },
   )
 })

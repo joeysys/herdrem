@@ -19,6 +19,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    css: {
+      include: [/themes\.css/, /TermInput\.vue/, /ShellKeys\.vue/],
+    },
     setupFiles: ['src/test-setup.ts'],
     include: ['src/**/*.test.ts', 'build-id.test.ts', 'pwa-name.test.ts'],
   },

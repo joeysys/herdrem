@@ -47,7 +47,7 @@ function split(cmd: string, typed: string): [string, string] {
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--shadow-2);
 }
 .suggest::-webkit-scrollbar { display: none; }
 .chip {

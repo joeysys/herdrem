@@ -79,7 +79,7 @@ defineExpose({ focus: () => { inputEl.value?.focus(); inputEl.value?.select() } 
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--shadow-2);
 }
 .q {
   width: 180px;

@@ -207,6 +207,28 @@
   --term-bg: #090e0c; --term-fg: #c8e0d4;
 }
 
+/* Shared light-ground terminal & code syntax palette (WCAG AA >= 4.5:1 on white) */
+[data-theme='light'],
+[data-theme='modern-light'],
+[data-theme='e-ink-color'] {
+  --blocked-name: #991b1b;
+  --ansi-0: #1c2330; --ansi-1: #b91c1c; --ansi-2: #15803d; --ansi-3: #92400e;
+  --ansi-4: #1d4ed8; --ansi-5: #86198f; --ansi-6: #0e7490; --ansi-7: #475569;
+  --ansi-8: #64748b; --ansi-9: #dc2626; --ansi-10: #0f7b52; --ansi-11: #b45309;
+  --ansi-12: #2563eb; --ansi-13: #a21caf; --ansi-14: #0369a1; --ansi-15: #0f172a;
+  --syn-comment: #4b6358;
+  --syn-keyword: #86198f;
+  --syn-type: #0f766e;
+  --syn-string: #9a3412;
+  --syn-diff-string: #166534;
+  --syn-number: #15803d;
+  --syn-title: #1d4ed8;
+  --syn-var: #0369a1;
+  --syn-regexp: #b91c1c;
+  --diff-add-ln: #166534;
+  --diff-del-ln: #b91c1c;
+}
+
 /* e-ink — Carta-style B/W e-paper.
    Pure black-on-white, no gradients, no shadows, no animations.
    Status uses weight and border; semantic color tokens collapse to black. */
@@ -218,28 +240,47 @@
   --green-soft: #e8e8e8; --red-soft: #e0e0e0;
   --orange-soft: #e8e8e8; --blue-soft: #e8e8e8; --amber-soft: #e8e8e8;
   --term-bg: #ffffff; --term-fg: #000000; --term-dim: #444444;
-  --shadow-1: none; --shadow-2: none;
-  --glass: none;
+  --blocked-name: #000000;
+  --ansi-0: #000000; --ansi-1: #000000; --ansi-2: #1a1a1a; --ansi-3: #222222;
+  --ansi-4: #000000; --ansi-5: #1a1a1a; --ansi-6: #222222; --ansi-7: #333333;
+  --ansi-8: #444444; --ansi-9: #000000; --ansi-10: #1a1a1a; --ansi-11: #222222;
+  --ansi-12: #000000; --ansi-13: #1a1a1a; --ansi-14: #222222; --ansi-15: #000000;
+  --syn-comment: #444444;
+  --syn-keyword: #000000;
+  --syn-type: #1a1a1a;
+  --syn-string: #222222;
+  --syn-diff-string: #222222;
+  --syn-number: #222222;
+  --syn-title: #000000;
+  --syn-var: #1a1a1a;
+  --syn-regexp: #000000;
+  --diff-add-bg: #f0f0f0;
+  --diff-del-bg: #e6e6e6;
+  --diff-add-ln: #000000;
+  --diff-del-ln: #000000;
+  --shadow-1: none; --shadow-2: none; --drawer-shadow: none;
+  --glass: none; --backdrop-blur: none;
   --topbar-bg: #ffffff;
 }
 
 /* e-ink-color — Kaleido / Gallery-class color e-paper.
-   Light hues kept; motion, shadow, and gradient wash stripped.
-   Same client-side term refresh floors as e-ink. ANSI color is unchanged. */
+   Pure white background and opaque quantized fills avoid 4-bit CFA dithering;
+   deeper ink hues and 1.5px borders compensate for passive CFA reflectance. */
 [data-theme='e-ink-color'] {
-  --bg: #f5f6f8; --bg-deep: #e8eaee; --surface: #ffffff; --surface-2: #f0f1f4; --surface-3: #e4e6eb;
-  --border: #d4d8df; --border-strong: #b8bdc7;
-  --text: #1c2330; --text-dim: #33405a; --muted: #66707f; --faint: #98a0ad;
-  --green: #1a9e6c; --red: #d64545; --orange: #d97a1f; --blue: #2563eb; --amber: #b8860b;
-  --green-soft: rgba(26,158,108,0.12); --red-soft: rgba(214,69,69,0.12);
-  --orange-soft: rgba(217,122,31,0.12); --blue-soft: rgba(37,99,235,0.12); --amber-soft: rgba(184,134,11,0.12);
-  --term-bg: #ffffff; --term-fg: #1c2330;
-  --shadow-1: none; --shadow-2: none;
-  --glass: none;
-  --topbar-bg: #f5f6f8;
+  --bg: #ffffff; --bg-deep: #eeeeee; --surface: #ffffff; --surface-2: #eeeeee; --surface-3: #dddddd;
+  --border: #94a3b8; --border-strong: #64748b;
+  --text: #0f172a; --text-dim: #1e293b; --muted: #475569; --faint: #64748b;
+  --green: #0f7b52; --red: #b91c1c; --orange: #b45309; --blue: #1d4ed8; --amber: #92400e;
+  --green-soft: #eef7f2; --red-soft: #fdeeee;
+  --orange-soft: #fdf3e7; --blue-soft: #edf2fd; --amber-soft: #fef6e6;
+  --term-bg: #ffffff; --term-fg: #0f172a; --term-dim: #475569;
+  --diff-add-bg: #eef7f2; --diff-del-bg: #fdeeee;
+  --shadow-1: none; --shadow-2: none; --drawer-shadow: none;
+  --glass: none; --backdrop-blur: none;
+  --topbar-bg: #ffffff;
 }
 
-/* Shared e-paper refresh profile */
+/* Shared e-paper refresh & crisp border profile */
 [data-theme='e-ink'] body::before,
 [data-theme='e-ink'] body::after,
 [data-theme='e-ink-color'] body::before,
@@ -250,13 +291,31 @@
 [data-theme='e-ink-color'] * { animation: none !important; transition: none !important; }
 [data-theme='e-ink'] .term-scroll,
 [data-theme='e-ink-color'] .term-scroll { background: var(--term-bg); }
+[data-theme='e-ink'] .agent-card.blocked,
+[data-theme='e-ink-color'] .agent-card.blocked,
+[data-theme='e-ink'] .term-input .approve-bar,
+[data-theme='e-ink-color'] .term-input .approve-bar { background: var(--red-soft); }
+[data-theme='e-ink'] .term-view .term-loading .bar,
+[data-theme='e-ink-color'] .term-view .term-loading .bar { background: var(--surface-2); }
+[data-theme='e-ink'] .agent-card,
+[data-theme='e-ink-color'] .agent-card,
+[data-theme='e-ink'] .relay-chip,
+[data-theme='e-ink-color'] .relay-chip,
+[data-theme='e-ink'] .top-icon,
+[data-theme='e-ink-color'] .top-icon,
+[data-theme='e-ink'] .vm-toggle button,
+[data-theme='e-ink-color'] .vm-toggle button { border-width: 1.5px; }
+[data-theme='e-ink'] .status-badge,
+[data-theme='e-ink-color'] .status-badge,
+[data-theme='e-ink'] .g-badge,
+[data-theme='e-ink-color'] .g-badge,
+[data-theme='e-ink'] .pr-status,
+[data-theme='e-ink-color'] .pr-status { font-weight: 700; border-width: 1.5px; }
+[data-theme='e-ink-color'] mark.term-hit.active { background: var(--orange); color: #ffffff; }
 
 [data-theme='e-ink'] .topbar { background: #ffffff; }
 [data-theme='e-ink'] .agent-card.blocked { background: #f0f0f0; }
-[data-theme='e-ink'] .agent-card,
-[data-theme='e-ink'] .relay-chip,
-[data-theme='e-ink'] .top-icon,
-[data-theme='e-ink'] .vm-toggle button { border-width: 1.5px; }
 [data-theme='e-ink'] .status-badge,
 [data-theme='e-ink'] .g-badge,
-[data-theme='e-ink'] .pr-status { font-weight: 700; border: 1.5px solid #000; }
+[data-theme='e-ink'] .pr-status { border-color: #000; }
+[data-theme='e-ink'] mark.term-hit.active { background: #000000; color: #ffffff; outline-color: #000000; }

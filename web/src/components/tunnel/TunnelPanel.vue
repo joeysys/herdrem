@@ -223,7 +223,7 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
 .mono { font-family: var(--font-mono); }
 .tunnel-panel-backdrop {
   position: fixed; inset: 0; z-index: 120;
-  background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.6); backdrop-filter: var(--backdrop-blur, blur(4px));
   display: flex; align-items: center; justify-content: center; padding: 20px;
 }
 .tunnel-panel {
@@ -327,7 +327,7 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
 .embedded-preview-modal {
   width: 95vw; height: 90vh; background: #121212; border: 1px solid var(--border-strong, var(--border));
   border-radius: var(--radius-lg); display: flex; flex-direction: column; overflow: hidden;
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.7);
+  box-shadow: var(--shadow-2);
 }
 .ep-head {
   display: flex; align-items: center; justify-content: space-between;

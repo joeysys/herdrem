@@ -1159,16 +1159,16 @@ watch(openPicker, (open) => {
 
 /* diff row tints */
 .dp-code tr.add .lc {
-  background: rgba(46, 160, 67, 0.14);
+  background: var(--diff-add-bg);
 }
 .dp-code tr.add .ln {
-  color: #3fb950;
+  color: var(--diff-add-ln);
 }
 .dp-code tr.del .lc {
-  background: rgba(248, 81, 73, 0.14);
+  background: var(--diff-del-bg);
 }
 .dp-code tr.del .ln {
-  color: #f85149;
+  color: var(--diff-del-ln);
 }
 .dp-code tr.hunk .lc {
   color: var(--blue);
@@ -1206,29 +1206,29 @@ watch(openPicker, (open) => {
 }
 :deep(.hljs-comment),
 :deep(.hljs-quote) {
-  color: #6a9955;
+  color: var(--syn-comment);
   font-style: italic;
 }
 :deep(.hljs-keyword),
 :deep(.hljs-literal),
 :deep(.hljs-section) {
-  color: #c586c0;
+  color: var(--syn-keyword);
 }
 :deep(.hljs-string),
 :deep(.hljs-attr),
 :deep(.hljs-addition) {
-  color: #7ec699;
+  color: var(--syn-diff-string);
 }
 :deep(.hljs-number),
 :deep(.hljs-meta) {
-  color: #b5cea8;
+  color: var(--syn-number);
 }
 :deep(.hljs-title),
 :deep(.hljs-name) {
-  color: #569cd6;
+  color: var(--syn-title);
 }
 :deep(.hljs-deletion) {
-  color: #d16969;
+  color: var(--syn-regexp);
 }
 
 @media (max-width: 639px) {

@@ -170,7 +170,7 @@ async function reloadPage() {
   inset: 0;
   z-index: 80;
   background: rgba(4, 6, 10, 0.55);
-  backdrop-filter: blur(2px);
+  backdrop-filter: var(--backdrop-blur, blur(2px));
   display: flex;
   justify-content: flex-end;
 }

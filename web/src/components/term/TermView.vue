@@ -9,7 +9,7 @@ import { useTodoStore } from '../../stores/todo'
 import { usePrefsStore } from '../../stores/prefs'
 import { useCmdHistoryStore } from '../../stores/cmdHistory'
 import { useTermZoom } from '../../composables/useTermZoom'
-import { EINK_TERM_PAINT_MS, termPollMsForTheme, useTheme } from '../../composables/useTheme'
+import { EINK_INPUT_ECHO_MS, EINK_TERM_PAINT_MS, termPollMsForTheme, useTheme } from '../../composables/useTheme'
 import { useWakeLockSession } from '../../composables/useWakeLock'
 import { useDoneAutoMark } from '../../composables/useDoneAutoMark'
 import { ws } from '../../api/ws'
@@ -113,10 +113,20 @@ watch(
 )
 
 // E-ink: keep the store live, paint the pre at most every EINK_TERM_PAINT_MS
-// so observe-append storms do not full-refresh the panel. First paint and
-// empty (manual refresh) land immediately. Search reads the live buffer.
+// so observe-append storms do not full-refresh the panel. First paint, empty
+// (manual refresh), and the first chunk arriving right after local user input
+// land immediately. Search reads the live buffer.
 const painted = ref(term.content)
 let paintTimer: ReturnType<typeof setTimeout> | null = null
+let awaitingInputEcho = false
+
+watch(
+  () => term.lastInput,
+  (sig) => {
+    if (sig.seq > 0) awaitingInputEcho = true
+  },
+  { flush: 'sync' },
+)
 
 function flushPaint() {
   if (paintTimer) {
@@ -129,7 +139,9 @@ function flushPaint() {
 watch(
   () => term.content,
   (raw) => {
-    if (!isEink.value || !raw || !painted.value) {
+    const echoDue = awaitingInputEcho && Date.now() - term.lastInput.at <= EINK_INPUT_ECHO_MS
+    if (awaitingInputEcho) awaitingInputEcho = false
+    if (!isEink.value || !raw || !painted.value || echoDue) {
       flushPaint()
       return
     }
@@ -844,6 +856,7 @@ watch(
     // view and paint the new pane's content now, or e-ink's merge window
     // would keep showing the previous pane for up to EINK_TERM_PAINT_MS.
     frozen.value = null
+    awaitingInputEcho = false
     flushPaint()
     deepLoadedFor = ''
     closeSearch()
@@ -1136,7 +1149,7 @@ onUnmounted(() => {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+  box-shadow: var(--shadow-2);
   min-width: 140px;
   animation: view-in 0.15s ease both;
 }
@@ -1244,7 +1257,7 @@ onUnmounted(() => {
   background: var(--surface);
   border: 1px solid rgba(96, 165, 250, .5);
   border-radius: 999px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+  box-shadow: var(--shadow-2);
 }
 .new-output:hover { background: var(--blue-soft); }
 

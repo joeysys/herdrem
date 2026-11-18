@@ -88,6 +88,7 @@ export const useTerminalStore = defineStore('terminal', () => {
   const loading = ref(false)
   const stickBottom = ref(true)
   const lastReadAt = ref(0)
+  const lastInput = ref({ seq: 0, at: 0 })
   const fullscreen = ref(false)
   const fillSignal = ref<{ text: string; ts: number; kind: 'append' | 'prepend' | 'replace' } | null>(null)
   const inputDrafts = ref<Record<string, string>>({})
@@ -460,7 +461,9 @@ export const useTerminalStore = defineStore('terminal', () => {
 
   // Give the agent a beat to react before re-reading the pane
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+  let inputSeq = 0
   function scheduleRefresh(delay = 450) {
+    lastInput.value = { seq: ++inputSeq, at: Date.now() }
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => requestRead(), delay)
   }
@@ -472,6 +475,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     stickBottom,
     isOpen,
     lastReadAt,
+    lastInput,
     fullscreen,
     fillSignal,
     inputDrafts,

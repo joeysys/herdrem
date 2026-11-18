@@ -18,13 +18,25 @@ export interface AnsiState {
   inverse: boolean
 }
 
-// VS Code terminal default 16-color palette.
-export const STANDARD_COLORS = [
+// VS Code terminal default 16-color palette (theme-overridable via --ansi-0..15).
+export const DEFAULT_ANSI_COLORS = [
   '#000000', '#cd3131', '#0dbc79', '#e5e510',
   '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5',
   '#666666', '#f14c4c', '#23d18b', '#f5f543',
   '#3b8eea', '#d670d6', '#29b8db', '#ffffff',
-]
+] as const
+
+export const STANDARD_COLORS = DEFAULT_ANSI_COLORS.map(
+  (hex, i) => `var(--ansi-${i}, ${hex})`,
+)
+
+const RAW_BY_STD = new Map<string, string>(
+  STANDARD_COLORS.map((v, i) => [v, DEFAULT_ANSI_COLORS[i]]),
+)
+
+function toRawAnsi(color: string): string {
+  return RAW_BY_STD.get(color) ?? color
+}
 
 const ANSI_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)/g
 
@@ -67,13 +79,19 @@ function resetState(s: AnsiState): void {
 
 function styleAttr(s: AnsiState): string {
   const css: string[] = []
+  // Theme --ansi-0..15 overrides target foregrounds drawn directly over the
+  // default --term-bg canvas (s.bg === null). When an explicit ANSI background
+  // is present, keep canonical 16-color values on both sides so explicit fg/bg
+  // pairs (e.g. 97;40 white-on-black, 30;47 black-on-silver) retain contrast.
+  const bg = s.bg ? toRawAnsi(s.bg) : null
+  const fg = s.fg ? (bg ? toRawAnsi(s.fg) : s.fg) : null
   if (s.inverse) {
     // Swap fg/bg; fall back to terminal defaults for unset sides.
-    css.push(`color:${s.bg ?? 'var(--term-bg)'}`)
-    css.push(`background-color:${s.fg ?? 'var(--term-fg)'}`)
+    css.push(`color:${bg ?? 'var(--term-bg)'}`)
+    css.push(`background-color:${fg ?? 'var(--term-fg)'}`)
   } else {
-    if (s.fg) css.push(`color:${s.fg}`)
-    if (s.bg) css.push(`background-color:${s.bg}`)
+    if (fg) css.push(`color:${fg}`)
+    if (bg) css.push(`background-color:${bg}`)
   }
   if (s.bold) css.push('font-weight:700')
   if (s.dim) css.push('opacity:.62')

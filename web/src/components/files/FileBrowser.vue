@@ -4,6 +4,7 @@ import { useFilesStore } from '../../stores/files'
 import { useConnectionStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
 import { useHaptic } from '../../composables/useHaptic'
+import { useTheme } from '../../composables/useTheme'
 import { useUploadsStore, type UploadItem } from '../../stores/uploads'
 import { safeStorage } from '../../utils/storage'
 import { fileIcon } from '../../utils/fileIcons'
@@ -16,6 +17,7 @@ const conn = useConnectionStore()
 const term = useTerminalStore()
 const uploads = useUploadsStore()
 const { haptic } = useHaptic()
+const { isEink } = useTheme()
 defineProps<{ docked: boolean }>()
 const emit = defineEmits<{ close: []; previewOpened: []; dock: [] }>()
 
@@ -303,7 +305,7 @@ watch(() => files.scrollToFile, async (target) => {
   await nextTick()
   const entry = listEl.value.querySelector(`[data-name="${CSS.escape(target)}"]`) as HTMLElement | null
   if (entry) {
-    entry.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    entry.scrollIntoView({ block: 'center', behavior: isEink.value ? 'instant' : 'smooth' })
     entry.classList.add('flash')
     setTimeout(() => entry.classList.remove('flash'), 1500)
   }
@@ -317,7 +319,7 @@ watch(() => files.entries, async () => {
   if (!listEl.value) return
   const entry = listEl.value.querySelector(`[data-name="${CSS.escape(files.scrollToFile)}"]`) as HTMLElement | null
   if (entry) {
-    entry.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    entry.scrollIntoView({ block: 'center', behavior: isEink.value ? 'instant' : 'smooth' })
     entry.classList.add('flash')
     setTimeout(() => entry.classList.remove('flash'), 1500)
   }
@@ -514,7 +516,7 @@ watch(() => files.entries, async () => {
   display: flex; flex-direction: column;
   background: var(--bg);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px rgba(0,0,0,0.3);
+  box-shadow: var(--drawer-shadow);
   animation: drawer-in 0.2s ease both;
 }
 .fb-drawer.docked {

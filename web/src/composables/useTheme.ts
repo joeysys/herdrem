@@ -66,6 +66,10 @@ export const EINK_TERM_POLL_MS = 15_000
 // Streaming observe appends still arrive; the term view coalesces paints
 // to this interval so the e-paper panel is not rewritten every delta.
 export const EINK_TERM_PAINT_MS = 1_500
+// Window after a local sendText / sendKey / respond within which the first
+// non-empty output chunk paints immediately (covers direct observe deltas and
+// scheduleRefresh's 450ms fallback read) before resuming 1.5s coalescing.
+export const EINK_INPUT_ECHO_MS = 800
 
 /** Effective terminal poll interval for a resolved theme. */
 export function termPollMsForTheme(baseMs: number, resolved: string): number {

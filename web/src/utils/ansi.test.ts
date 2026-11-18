@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { ansiToHtml, ansiToHtmlWith, stripAnsi, ansi256ToCss, STANDARD_COLORS } from './ansi'
+import { ansiToHtml, ansiToHtmlWith, stripAnsi, ansi256ToCss, DEFAULT_ANSI_COLORS, STANDARD_COLORS } from './ansi'
 
 describe('stripAnsi', () => {
   it('removes SGR sequences', () => {
@@ -11,8 +11,10 @@ describe('stripAnsi', () => {
 })
 
 describe('ansi256ToCss', () => {
-  it('maps standard colors', () => {
+  it('maps standard colors through theme-overridable --ansi-0..15 CSS vars', () => {
     expect(ansi256ToCss(1)).toBe(STANDARD_COLORS[1])
+    expect(STANDARD_COLORS[3]).toBe(`var(--ansi-3, ${DEFAULT_ANSI_COLORS[3]})`)
+    expect(STANDARD_COLORS[15]).toBe(`var(--ansi-15, ${DEFAULT_ANSI_COLORS[15]})`)
   })
   it('maps color cube', () => {
     expect(ansi256ToCss(196)).toBe('rgb(255,0,0)') // 16 + 180 => r=255,g=0,b=0
@@ -66,7 +68,32 @@ describe('ansiToHtml', () => {
 
   it('marks background spans with the has-bg class', () => {
     const html = ansiToHtml('\x1b[41mred bg\x1b[0m')
-    expect(html).toBe(`<span class="has-bg" style="background-color:${STANDARD_COLORS[1]}">red bg</span>`)
+    expect(html).toBe(`<span class="has-bg" style="background-color:${DEFAULT_ANSI_COLORS[1]}">red bg</span>`)
+  })
+
+  it('uses theme --ansi-* vars on the default canvas but keeps canonical hex for explicit fg/bg pairs and inverse', () => {
+    // Foreground on default --term-bg canvas: adapts via --ansi-* CSS variables
+    expect(ansiToHtml('\x1b[97mlight fg\x1b[0m')).toBe(
+      `<span style="color:${STANDARD_COLORS[15]}">light fg</span>`,
+    )
+    // Explicit SGR fg+bg pair (white-on-black, black-on-silver): canonical hex so light themes do not collapse contrast
+    expect(ansiToHtml('\x1b[97;40mreadable\x1b[0m')).toBe(
+      `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[15]};background-color:${DEFAULT_ANSI_COLORS[0]}">readable</span>`,
+    )
+    expect(ansiToHtml('\x1b[30;47mstatus\x1b[0m')).toBe(
+      `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[0]};background-color:${DEFAULT_ANSI_COLORS[7]}">status</span>`,
+    )
+    // Low-16 256-color indexed fg+bg pair follows the same rule, and SGR 49 returns fg to the canvas variable
+    expect(ansiToHtml('\x1b[38;5;15;48;5;0mpair\x1b[49mcanvas\x1b[0m')).toBe(
+      `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[15]};background-color:${DEFAULT_ANSI_COLORS[0]}">pair</span><span style="color:${STANDARD_COLORS[15]}">canvas</span>`,
+    )
+    // Inverse over default canvas swaps --term-bg with the theme-adapted fg; inverse over an explicit pair swaps canonical hexes
+    expect(ansiToHtml('\x1b[93;7mwarn\x1b[0m')).toBe(
+      `<span class="has-bg" style="color:var(--term-bg);background-color:${STANDARD_COLORS[11]}">warn</span>`,
+    )
+    expect(ansiToHtml('\x1b[97;40;7minvpair\x1b[0m')).toBe(
+      `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[0]};background-color:${DEFAULT_ANSI_COLORS[15]}">invpair</span>`,
+    )
   })
 
   it('marks inverse spans with the has-bg class', () => {

@@ -53,6 +53,7 @@
   --radius-lg: 10px;
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.45);
+  --drawer-shadow: -8px 0 24px rgba(0, 0, 0, 0.3);
 
   /* Ambient background layers (body::before / body::after) — per-theme overridable */
   --ambient-1: rgba(96, 165, 250, 0.07);
@@ -66,6 +67,22 @@
   /* Split-mode sidebar backdrop (App.vue .split-list) */
   --pane-bg: var(--bg-deep);
   --term-input-bg: var(--surface);
+  --blocked-name: #ffd9d9;
+
+  /* Syntax highlighting & diff tints (dark default, overridden on light / e-ink) */
+  --syn-comment: #6a9955;
+  --syn-keyword: #c586c0;
+  --syn-type: #4ec9b0;
+  --syn-string: #ce9178;
+  --syn-diff-string: #7ec699;
+  --syn-number: #b5cea8;
+  --syn-title: #569cd6;
+  --syn-var: #9cdcfe;
+  --syn-regexp: #d16969;
+  --diff-add-bg: rgba(46, 160, 67, 0.14);
+  --diff-del-bg: rgba(248, 81, 73, 0.14);
+  --diff-add-ln: #3fb950;
+  --diff-del-ln: #f85149;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -378,7 +395,7 @@ code, pre { font-family: var(--font-mono); }
 .agent-card.blocked { border-color: rgba(248,113,113,.4); background: linear-gradient(90deg, var(--red-soft), var(--surface) 55%); }
 .agent-card.blocked .dot { background: var(--red); }
 .agent-card.blocked::before { background: var(--red); }
-.agent-card.blocked .name { color: #ffd9d9; }
+.agent-card.blocked .name { color: var(--blocked-name); }
 .agent-card.done .dot { background: var(--green); }
 .agent-card.done::before { background: var(--green); }
 

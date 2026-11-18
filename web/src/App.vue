@@ -412,11 +412,16 @@ function onPushMessage(ev: MessageEvent) {
   else pendingOpenPane = id;
 }
 
-onMounted(() => {
-  unbindShortcuts = bindShortcuts();
+function startRelativeTimeTimer() {
+  if (relativeTimeTimer) clearInterval(relativeTimeTimer);
   relativeTimeTimer = setInterval(() => {
     now.value = Math.floor(Date.now() / 1000);
-  }, 60_000);
+  }, isEink.value ? 180_000 : 60_000);
+}
+
+onMounted(() => {
+  unbindShortcuts = bindShortcuts();
+  startRelativeTimeTimer();
 
   // Ensure root state exists
   if (!history.state?.view) {
@@ -461,7 +466,7 @@ let contentDirtyAt = 0;
 let listObserver: MutationObserver | null = null;
 
 function onListScroll() {
-  if (isDesktop.value) return;
+  if (isDesktop.value || isEink.value) return;
   const el = listScrollEl.value;
   if (!el) return;
   const now = performance.now();
@@ -497,15 +502,20 @@ watch(listScrollEl, (el, old) => {
 onUnmounted(() => listObserver?.disconnect());
 
 import { useLayoutMode } from './composables/useLayoutMode';
+import { useTheme } from './composables/useTheme';
 
 const { isDesktop } = useLayoutMode();
-watch(isDesktop, (val) => {
-  if (val) {
+const { isEink } = useTheme();
+watch([isDesktop, isEink], ([desktop, eink]) => {
+  if (desktop || eink) {
     hideHeader.value = false;
     autoHide.hidden = false;
     autoHide.dir = 0;
     autoHide.acc = 0;
   }
+});
+watch(isEink, () => {
+  if (relativeTimeTimer) startRelativeTimeTimer();
 });
 
 const splitMode = computed(() => isDesktop.value && view.value === 'term' && activePaneId.value !== '');
@@ -1625,7 +1635,7 @@ onUnmounted(() => {
   min-width: 0;
   background: var(--bg);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--drawer-shadow);
 }
 /* Diff preview overlays the file preview (and the directory), so it sits
    above both. Like the file preview it covers the terminal area. */
@@ -1638,7 +1648,7 @@ onUnmounted(() => {
   min-width: 0;
   background: var(--bg);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--drawer-shadow);
 }
 /* A float (non-docked) directory overlays the preview on every layout, so it
    must sit above the preview panel. :deep() is required because FileBrowser is

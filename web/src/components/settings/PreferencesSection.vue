@@ -8,7 +8,7 @@ import { useAgentsStore } from '../../stores/connection'
 import { useSaveFeedback } from '../../composables/useSaveFeedback'
 import KeyRowConfigModal from '../term/KeyRowConfigModal.vue'
 
-const { theme, themes, setTheme } = useTheme()
+const { theme, themes, isEink, setTheme } = useTheme()
 const { preference, setPreference } = useLayoutMode()
 const { previewWidth, previewWidths, setPreviewWidth } = usePreviewWidth()
 const prefs = usePrefsStore()
@@ -118,7 +118,7 @@ watch(
         : section === 'agent_cmds' ? agentCmdEditEl.value
         : skillsEditEl.value
       if (el) {
-        el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        el.scrollIntoView({ block: 'center', behavior: isEink.value ? 'instant' : 'smooth' })
         el.focus()
       }
     })
