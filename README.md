@@ -20,7 +20,7 @@ A single Go binary (`Herdrem`) serves a Vue 3 PWA and a WebSocket relay that bri
 - **Cloudflare tunnels** — one-flag public exposure with token/basic-auth/PIN gates
 - **HTML preview** — sandboxed iframe preview of HTML files with CSP hardening
 - **Token auth** — when `HERDREM_TOKEN` is unset (dev), only a same-origin page on `localhost` / `127.0.0.1` / `::1` may connect without a token. Once the token is set, **every** connection needs it, including localhost.
-- **16 themes** — default, modern, herdr, e-ink, sand, clay, dune, nord, rose, dracula, kanagawa, midnight, dark, light, modern dark, modern light
+- **17 themes** — default, modern, herdr, e-ink, e-ink color, sand, clay, dune, nord, rose, dracula, kanagawa, midnight, dark, light, modern dark, modern light
 
 ## Screenshots
 

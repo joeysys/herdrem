@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useTheme } from '../../composables/useTheme'
+import { isEinkTheme, useTheme } from '../../composables/useTheme'
 import { useLayoutMode } from '../../composables/useLayoutMode'
 import { usePreviewWidth } from '../../composables/usePreviewWidth'
 import { usePrefsStore } from '../../stores/prefs'
@@ -75,11 +75,13 @@ function selectTheme(id: string) {
       first.set(el, el.getBoundingClientRect())
     }
   }
+  const fromEink = isEinkTheme(theme.value)
   setTheme(id)
   const reduceMotion =
     typeof matchMedia !== 'undefined' &&
     matchMedia('(prefers-reduced-motion: reduce)').matches
-  if (reduceMotion) return
+  // WAAPI bypasses the e-ink `transition: none` rule; skip it on e-ink too.
+  if (reduceMotion || fromEink || isEinkTheme(id)) return
   // Last + Invert + Play: after DOM updates, compute deltas and animate
   nextTick(() => {
     if (!grid) return

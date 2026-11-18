@@ -12,6 +12,7 @@ export const THEMES: readonly ThemeEntry[] = [
   { id: 'modern', label: 'modern', preview: 'modern-dark' },
   { id: 'herdr', label: 'herdr' },
   { id: 'e-ink', label: 'e-ink' },
+  { id: 'e-ink-color', label: 'e-ink color' },
   { id: 'sand', label: 'sand' },
   { id: 'clay', label: 'clay' },
   { id: 'dune', label: 'dune' },
@@ -51,6 +52,28 @@ function resolveTheme(t: string): string {
 /** The concrete theme currently applied to <html> (meta-theme resolved). */
 const resolvedTheme = computed(() => resolveTheme(theme.value))
 
+/** Carta-style B/W (`e-ink`) and Kaleido/Gallery color (`e-ink-color`). */
+export function isEinkTheme(id: string): boolean {
+  return id === 'e-ink' || id === 'e-ink-color'
+}
+
+const isEink = computed(() => isEinkTheme(resolvedTheme.value))
+
+// Client-side floors used only while an e-ink theme is on. They do not
+// write relay prefs (those are shared across devices). 15s stays under the
+// poller's default 30s subscriber TTL so delta subscriptions keep living.
+export const EINK_TERM_POLL_MS = 15_000
+// Streaming observe appends still arrive; the term view coalesces paints
+// to this interval so the e-paper panel is not rewritten every delta.
+export const EINK_TERM_PAINT_MS = 1_500
+
+/** Effective terminal poll interval for a resolved theme. */
+export function termPollMsForTheme(baseMs: number, resolved: string): number {
+  const base = baseMs || 6_000
+  if (isEinkTheme(resolved)) return Math.max(base, EINK_TERM_POLL_MS)
+  return base
+}
+
 function apply(t: string) {
   document.documentElement.dataset.theme = resolveTheme(t)
   const meta = document.getElementById('metaThemeColor')
@@ -75,5 +98,5 @@ export function useTheme() {
   function init() {
     apply(theme.value)
   }
-  return { theme, resolvedTheme, themes: THEMES, setTheme, init }
+  return { theme, resolvedTheme, isEink, themes: THEMES, setTheme, init }
 }

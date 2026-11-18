@@ -9,6 +9,7 @@ import { useTodoStore } from '../../stores/todo'
 import { usePrefsStore } from '../../stores/prefs'
 import { useCmdHistoryStore } from '../../stores/cmdHistory'
 import { useTermZoom } from '../../composables/useTermZoom'
+import { EINK_TERM_PAINT_MS, termPollMsForTheme, useTheme } from '../../composables/useTheme'
 import { useWakeLockSession } from '../../composables/useWakeLock'
 import { useDoneAutoMark } from '../../composables/useDoneAutoMark'
 import { ws } from '../../api/ws'
@@ -43,6 +44,7 @@ const emit = defineEmits<{
 }>()
 
 const term = useTerminalStore()
+const { resolvedTheme, isEink } = useTheme()
 const agents = useAgentsStore()
 const conn = useConnectionStore()
 const files = useFilesStore()
@@ -106,12 +108,46 @@ watch(
   },
   { flush: 'sync' }, // at the flip, before any further content lands
 )
-const shownContent = computed(() =>
-  frozen.value !== null && !searchOpen.value ? frozen.value : term.content,
+
+// E-ink: keep the store live, paint the pre at most every EINK_TERM_PAINT_MS
+// so observe-append storms do not full-refresh the panel. First paint and
+// empty (manual refresh) land immediately. Search reads the live buffer.
+const painted = ref(term.content)
+let paintTimer: ReturnType<typeof setTimeout> | null = null
+
+function flushPaint() {
+  if (paintTimer) {
+    clearTimeout(paintTimer)
+    paintTimer = null
+  }
+  painted.value = term.content
+}
+
+watch(
+  () => term.content,
+  (raw) => {
+    if (!isEink.value || !raw || !painted.value) {
+      flushPaint()
+      return
+    }
+    if (paintTimer) return
+    paintTimer = setTimeout(flushPaint, EINK_TERM_PAINT_MS)
+  },
 )
-const hasNewOutput = computed(() => shownContent.value !== term.content)
+watch(isEink, (eink) => {
+  if (!eink) flushPaint()
+})
+
+const shownContent = computed(() => {
+  const live = !isEink.value || searchOpen.value ? term.content : painted.value
+  return frozen.value !== null && !searchOpen.value ? frozen.value : live
+})
+const hasNewOutput = computed(() =>
+  !term.stickBottom && shownContent.value !== term.content,
+)
 
 function jumpToNewOutput() {
+  flushPaint()
   term.stickBottom = true // the stickBottom watch scrolls to the end
 }
 
@@ -743,8 +779,9 @@ function onTodoFill(text: string) {
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 // Interval comes from relay-side prefs (terminal.poll_ms); 6s is the default
-// when unset. Changing the pref restarts the timer live.
-const pollMs = computed(() => prefs.termPollMs || 6000)
+// when unset. E-ink floors this at 15s (still under the 30s subscriber TTL).
+// Changing the pref or theme restarts the timer live.
+const pollMs = computed(() => termPollMsForTheme(prefs.termPollMs, resolvedTheme.value))
 
 function startPoll() {
   if (!pollTimer) pollTimer = setInterval(() => term.requestRead(50, false, true), pollMs.value)
@@ -828,6 +865,10 @@ onUnmounted(() => {
   shellActions.eof = () => false
   shellActions.clear = () => false
   if (searchDebounce) clearTimeout(searchDebounce)
+  if (paintTimer) {
+    clearTimeout(paintTimer)
+    paintTimer = null
+  }
   term.closePane()
 })
 </script>
@@ -902,14 +943,6 @@ onUnmounted(() => {
 
       <!-- Mobile: collapse into dropdown menu -->
       <div class="head-actions mobile-only">
-        <button
-          class="icon-btn"
-          :class="{ active: term.fullscreen }"
-          aria-label="Toggle fullscreen"
-          title="Fullscreen"
-          :aria-pressed="term.fullscreen"
-          @click="onToggleFullscreen"
-        ><TermIcon name="fullscreen" /></button>
         <button class="icon-btn" :class="{ active: showMenu }" aria-label="More actions" title="More" @click.stop="showMenu = !showMenu"><TermIcon name="more" /></button>
         <div v-if="showMenu" class="head-menu" role="menu" aria-label="Terminal actions" @click.stop>
           <button type="button" role="menuitem" aria-label="Browse files" @click.stop="openFiles(); showMenu = false"><TermIcon name="files" />Files</button>
@@ -918,6 +951,7 @@ onUnmounted(() => {
           <button type="button" role="menuitem" aria-label="Search output" :class="{ active: searchOpen }" @click="searchOpen ? closeSearch() : openSearch(); showMenu = false"><TermIcon name="search" />Search</button>
           <button type="button" role="menuitem" aria-label="Input history" :class="{ active: showHistory }" @click="showHistory ? closeHistory() : openHistory(); showMenu = false"><TermIcon name="history" />History</button>
           <button type="button" role="menuitem" :aria-label="`Toggle zoom (now ${zoom.percent.value}%)`" :class="{ active: zoomed }" @click="toggleZoom(); showMenu = false"><TermIcon name="zoom" />Zoom<span class="menu-val">{{ zoom.percent.value }}%</span></button>
+          <button type="button" role="menuitem" aria-label="Toggle fullscreen" :class="{ active: term.fullscreen }" :aria-pressed="term.fullscreen" @click="onToggleFullscreen(); showMenu = false"><TermIcon name="fullscreen" />Fullscreen</button>
           <button type="button" role="menuitem" aria-label="Refresh output" @click="term.clearPaneCache(props.paneId); showMenu = false"><TermIcon name="refresh" />Refresh</button>
           <button type="button" role="menuitem" aria-label="Open settings" @click="emit('openSettings'); showMenu = false"><TermIcon name="settings" />Settings</button>
         </div>

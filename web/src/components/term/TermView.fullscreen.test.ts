@@ -37,6 +37,11 @@ function mountView() {
   return wrapper
 }
 
+async function toggleViaPhoneMenu(w: VueWrapper) {
+  await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
+  await w.get('.head-menu [aria-label="Toggle fullscreen"]').trigger('click')
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   currentFs = null
@@ -66,30 +71,33 @@ afterEach(() => {
 })
 
 describe('TermView fullscreen', () => {
-  it('the phone header shows a fullscreen button next to more', () => {
+  it('the phone header only shows More; fullscreen lives in the menu', async () => {
     const w = mountView()
     const actions = w.get('.head-actions.mobile-only')
-    const labels = actions.findAll('button').map((b) => b.attributes('aria-label'))
-    expect(labels).toEqual(['Toggle fullscreen', 'More actions'])
+    const headerBtns = actions.findAll('button')
+      .filter((b) => !b.element.closest('.head-menu'))
+      .map((b) => b.attributes('aria-label'))
+    expect(headerBtns).toEqual(['More actions'])
+    await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
+    expect(w.find('.head-menu [aria-label="Toggle fullscreen"]').exists()).toBe(true)
   })
 
-  it('clicking fullscreen applies the overlay and requests the browser API', async () => {
+  it('clicking fullscreen in the phone menu applies the overlay and requests the browser API', async () => {
     const w = mountView()
-    await w.get('.mobile-only button[aria-label="Toggle fullscreen"]').trigger('click')
+    await toggleViaPhoneMenu(w)
     const section = w.get('[aria-label="Terminal"]')
     expect(section.classes()).toContain('fullscreen')
     expect(useTerminalStore().fullscreen).toBe(true)
     expect(request).toHaveBeenCalledTimes(1)
     expect(request).toHaveBeenCalledWith({ navigationUI: 'hide' })
     expect(request.mock.contexts[0]).toBe(section.element)
-    expect(section.get('button[aria-label="Toggle fullscreen"]').attributes('aria-pressed')).toBe('true')
+    expect(section.get('.desktop-only button[aria-label="Toggle fullscreen"]').attributes('aria-pressed')).toBe('true')
   })
 
-  it('clicking again leaves overlay and browser fullscreen', async () => {
+  it('clicking again in the phone menu leaves overlay and browser fullscreen', async () => {
     const w = mountView()
-    const btn = w.get('.mobile-only button[aria-label="Toggle fullscreen"]')
-    await btn.trigger('click')
-    await btn.trigger('click')
+    await toggleViaPhoneMenu(w)
+    await toggleViaPhoneMenu(w)
     expect(w.get('[aria-label="Terminal"]').classes()).not.toContain('fullscreen')
     expect(useTerminalStore().fullscreen).toBe(false)
     expect(exit).toHaveBeenCalledTimes(1)
@@ -108,7 +116,7 @@ describe('TermView fullscreen', () => {
 
   it('exits browser fullscreen when the terminal unmounts while held', async () => {
     const w = mountView()
-    await w.get('.mobile-only button[aria-label="Toggle fullscreen"]').trigger('click')
+    await toggleViaPhoneMenu(w)
     expect(currentFs).toBe(w.get('[aria-label="Terminal"]').element)
     w.unmount()
     wrapper = null

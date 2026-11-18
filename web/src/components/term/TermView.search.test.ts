@@ -403,12 +403,15 @@ describe('TermView git status shortcut', () => {
 })
 
 describe('TermView header menu', () => {
-  it('the phone menu keeps zoom and leaves fullscreen as a header button', async () => {
+  it('the phone menu has zoom and fullscreen; the header only has More', async () => {
     const w = mountView('agent')
-    expect(w.find('.mobile-only button[aria-label="Toggle fullscreen"]').exists()).toBe(true)
+    const headerBtns = w.find('.head-actions.mobile-only').findAll('button')
+      .filter((b) => !b.element.closest('.head-menu'))
+      .map((b) => b.attributes('aria-label'))
+    expect(headerBtns).toEqual(['More actions'])
     await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
     const items = w.findAll('.head-menu [role="menuitem"]').map((b) => b.attributes('aria-label') ?? '')
-    expect(items).not.toContain('Toggle fullscreen')
+    expect(items).toContain('Toggle fullscreen')
     expect(items).toContain('Toggle zoom (now 100%)')
   })
 
