@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useTerminalStore } from '../../stores/terminal'
 import { useAgentsStore, bucket, paneTitle, workspaceLabel, paneKind } from '../../stores/connection'
 import { useConnectionStore } from '../../stores/connection'
@@ -25,7 +25,6 @@ import { whereOf } from '../../utils/cmdHistory'
 import { tailWindow } from '../../utils/tailWindow'
 import { insertSnippet, prependSnippet } from '../../utils/inputFill'
 import { autoFocus } from '../../utils/softKeyboard'
-import { enterBrowserFullscreen, exitBrowserFullscreen, fullscreenElement } from '../../utils/browserFullscreen'
 import { uid } from '../../utils/id'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
 import { waitAck } from '../../stores/sendAck'
@@ -104,7 +103,11 @@ const frozen = ref<string | null>(null)
 watch(
   () => term.stickBottom,
   (pinned) => {
-    frozen.value = pinned ? null : term.content
+    // Freeze what is actually on screen. Under e-ink that is `painted`, not
+    // `term.content`: inside the merge window the raw buffer can hold lines
+    // that were never shown, and freezing them would both jump the viewport
+    // and satisfy shownContent === term.content, hiding the new-output chip.
+    frozen.value = pinned ? null : (isEink.value && !searchOpen.value ? painted.value : term.content)
   },
   { flush: 'sync' }, // at the flip, before any further content lands
 )
@@ -708,16 +711,15 @@ function watchScrollerSize(el: HTMLElement) {
   scrollResize.observe(el)
 }
 
-// Keep the view pinned to the bottom as fresh output arrives
-watch(
-  () => term.content,
-  async () => {
-    if (!term.stickBottom) return
-    await nextTick()
-    const el = scrollEl.value
-    if (el) el.scrollTop = el.scrollHeight
-  },
-)
+// Keep the view pinned to the bottom as fresh output arrives. This watches
+// renderContent — what AnsiStream actually gets — not term.content: under
+// e-ink the buffer moves ahead of the paint, and only the paint grows the DOM.
+watch(renderContent, async () => {
+  if (!term.stickBottom) return
+  await nextTick()
+  const el = scrollEl.value
+  if (el) el.scrollTop = el.scrollHeight
+})
 
 function onOpenFile(p: { path: string; line: number | null }) {
   emit('openFile', { ...p, paneId: props.paneId })
@@ -747,13 +749,11 @@ function toggleZoom() {
 }
 
 // Overlay fullscreen (covers app chrome) plus the browser Fullscreen API
-// (hides browser controls). The API can fail (iOS PWA, no gesture); the
-// overlay still applies.
+// (hides browser controls), both driven by the term.fullscreen flag — the
+// store watcher requests/releases the API on the document root. The API can
+// fail (iOS PWA, no gesture); the overlay still applies.
 function onToggleFullscreen() {
-  const next = !term.fullscreen
-  term.toggleFullscreen(next)
-  if (next) void enterBrowserFullscreen(rootEl.value)
-  else void exitBrowserFullscreen()
+  term.toggleFullscreen()
 }
 
 function markDone() {
@@ -840,16 +840,17 @@ watch(
   () => props.paneId,
   (id) => {
     term.openPane(id)
+    // The view keeps its instance across panes: drop the old pane's frozen
+    // view and paint the new pane's content now, or e-ink's merge window
+    // would keep showing the previous pane for up to EINK_TERM_PAINT_MS.
+    frozen.value = null
+    flushPaint()
     deepLoadedFor = ''
     closeSearch()
     showHistory.value = false
     if (isShell.value) nextTick(() => autoFocusShellInput())
   },
 )
-
-onBeforeUnmount(() => {
-  if (rootEl.value && fullscreenElement() === rootEl.value) void exitBrowserFullscreen()
-})
 
 onUnmounted(() => {
   stopPoll()
@@ -951,7 +952,7 @@ onUnmounted(() => {
           <button type="button" role="menuitem" aria-label="Search output" :class="{ active: searchOpen }" @click="searchOpen ? closeSearch() : openSearch(); showMenu = false"><TermIcon name="search" />Search</button>
           <button type="button" role="menuitem" aria-label="Input history" :class="{ active: showHistory }" @click="showHistory ? closeHistory() : openHistory(); showMenu = false"><TermIcon name="history" />History</button>
           <button type="button" role="menuitem" :aria-label="`Toggle zoom (now ${zoom.percent.value}%)`" :class="{ active: zoomed }" @click="toggleZoom(); showMenu = false"><TermIcon name="zoom" />Zoom<span class="menu-val">{{ zoom.percent.value }}%</span></button>
-          <button type="button" role="menuitem" aria-label="Toggle fullscreen" :class="{ active: term.fullscreen }" :aria-pressed="term.fullscreen" @click="onToggleFullscreen(); showMenu = false"><TermIcon name="fullscreen" />Fullscreen</button>
+          <button type="button" role="menuitemcheckbox" aria-label="Toggle fullscreen" :class="{ active: term.fullscreen }" :aria-checked="term.fullscreen" @click="onToggleFullscreen(); showMenu = false"><TermIcon name="fullscreen" />Fullscreen</button>
           <button type="button" role="menuitem" aria-label="Refresh output" @click="term.clearPaneCache(props.paneId); showMenu = false"><TermIcon name="refresh" />Refresh</button>
           <button type="button" role="menuitem" aria-label="Open settings" @click="emit('openSettings'); showMenu = false"><TermIcon name="settings" />Settings</button>
         </div>

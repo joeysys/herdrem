@@ -61,3 +61,15 @@ export async function exitBrowserFullscreen(): Promise<void> {
     // already exited, or this document is not the fullscreen owner
   }
 }
+
+// Subscribe to browser fullscreen transitions (prefixed + standard events).
+// The handler runs on both enter and exit; callers inspect fullscreenElement().
+export function onBrowserFullscreenChange(handler: () => void): () => void {
+  if (typeof document === 'undefined') return () => {}
+  document.addEventListener('fullscreenchange', handler)
+  document.addEventListener('webkitfullscreenchange', handler)
+  return () => {
+    document.removeEventListener('fullscreenchange', handler)
+    document.removeEventListener('webkitfullscreenchange', handler)
+  }
+}

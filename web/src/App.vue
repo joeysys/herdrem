@@ -541,6 +541,7 @@ function openTerminal(paneId: string) {
 }
 
 function closeTerminal() {
+  if (term.fullscreen) term.toggleFullscreen(false);
   view.value = 'list';
   activePaneId.value = '';
   // Desktop split's ‹ calls this directly instead of going through back, so

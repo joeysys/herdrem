@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 import TermView from './TermView.vue'
 import { useAgentsStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
@@ -40,6 +41,12 @@ function mountView() {
 async function toggleViaPhoneMenu(w: VueWrapper) {
   await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
   await w.get('.head-menu [aria-label="Toggle fullscreen"]').trigger('click')
+}
+
+// The flag→browser-API mirror in the store resolves over several microtasks:
+// a macrotask turn lets the request promise and the change-listener arming settle.
+function flushFs() {
+  return new Promise((r) => setTimeout(r, 0))
 }
 
 beforeEach(() => {
@@ -82,7 +89,7 @@ describe('TermView fullscreen', () => {
     expect(w.find('.head-menu [aria-label="Toggle fullscreen"]').exists()).toBe(true)
   })
 
-  it('clicking fullscreen in the phone menu applies the overlay and requests the browser API', async () => {
+  it('clicking fullscreen in the phone menu applies the overlay and requests the browser API on the document root', async () => {
     const w = mountView()
     await toggleViaPhoneMenu(w)
     const section = w.get('[aria-label="Terminal"]')
@@ -90,8 +97,22 @@ describe('TermView fullscreen', () => {
     expect(useTerminalStore().fullscreen).toBe(true)
     expect(request).toHaveBeenCalledTimes(1)
     expect(request).toHaveBeenCalledWith({ navigationUI: 'hide' })
-    expect(request.mock.contexts[0]).toBe(section.element)
+    // The document root — not the <section> — must hold browser fullscreen:
+    // a sub-element target puts teleported panels behind the Top Layer.
+    expect(request.mock.contexts[0]).toBe(document.documentElement)
     expect(section.get('.desktop-only button[aria-label="Toggle fullscreen"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('the phone menu item is a menuitemcheckbox reflecting the flag', async () => {
+    const w = mountView()
+    await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
+    const item = w.get('.head-menu [aria-label="Toggle fullscreen"]')
+    expect(item.attributes('role')).toBe('menuitemcheckbox')
+    expect(item.attributes('aria-checked')).toBe('false')
+    expect(item.attributes('aria-pressed')).toBeUndefined()
+    await item.trigger('click')
+    await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
+    expect(w.get('.head-menu [aria-label="Toggle fullscreen"]').attributes('aria-checked')).toBe('true')
   })
 
   it('clicking again in the phone menu leaves overlay and browser fullscreen', async () => {
@@ -114,12 +135,35 @@ describe('TermView fullscreen', () => {
     expect(useTerminalStore().fullscreen).toBe(true)
   })
 
-  it('exits browser fullscreen when the terminal unmounts while held', async () => {
+  it('keeps browser fullscreen and the flag across an unmount (split-mode pane switch remounts)', async () => {
     const w = mountView()
     await toggleViaPhoneMenu(w)
-    expect(currentFs).toBe(w.get('[aria-label="Terminal"]').element)
+    expect(currentFs).toBe(document.documentElement)
     w.unmount()
     wrapper = null
+    expect(exit).not.toHaveBeenCalled()
+    expect(useTerminalStore().fullscreen).toBe(true)
+  })
+
+  it('clears the flag when the browser itself exits fullscreen (Esc / gesture)', async () => {
+    const w = mountView()
+    await toggleViaPhoneMenu(w)
+    await flushFs()
+    expect(currentFs).toBe(document.documentElement)
+    // Browser-initiated exit bypasses onToggleFullscreen entirely.
+    currentFs = null
+    document.dispatchEvent(new Event('fullscreenchange'))
+    expect(useTerminalStore().fullscreen).toBe(false)
+    await nextTick()
+    expect(w.get('[aria-label="Terminal"]').classes()).not.toContain('fullscreen')
+  })
+
+  it('releases browser fullscreen when the flag is cleared (terminal close path)', async () => {
+    const w = mountView()
+    await toggleViaPhoneMenu(w)
+    await flushFs()
+    useTerminalStore().toggleFullscreen(false)
+    await flushFs()
     expect(exit).toHaveBeenCalledTimes(1)
   })
 })

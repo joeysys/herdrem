@@ -410,7 +410,7 @@ describe('TermView header menu', () => {
       .map((b) => b.attributes('aria-label'))
     expect(headerBtns).toEqual(['More actions'])
     await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
-    const items = w.findAll('.head-menu [role="menuitem"]').map((b) => b.attributes('aria-label') ?? '')
+    const items = w.findAll('.head-menu button').map((b) => b.attributes('aria-label') ?? '')
     expect(items).toContain('Toggle fullscreen')
     expect(items).toContain('Toggle zoom (now 100%)')
   })

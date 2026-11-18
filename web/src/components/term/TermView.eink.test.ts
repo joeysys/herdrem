@@ -40,6 +40,24 @@ function paneReads() {
     .filter((m) => m.type === 'read_pane' && m.poll === true)
 }
 
+const CLIENT_H = 400
+
+/** jsdom has no layout: derive the scroller's height from the rendered lines. */
+function fakeLayout(el: HTMLElement) {
+  let top = 0
+  const height = () => {
+    const text = el.querySelector('.ansi-stream')?.textContent ?? ''
+    return text.split('\n').length * 20
+  }
+  Object.defineProperty(el, 'scrollHeight', { configurable: true, get: height })
+  Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => CLIENT_H })
+  Object.defineProperty(el, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (v: number) => { top = Math.max(0, Math.min(v, height() - CLIENT_H)) },
+  })
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   useTheme().setTheme('dark')
@@ -98,4 +116,78 @@ describe('TermView e-ink refresh', () => {
     await flush()
     expect(w.get('.ansi-stream').text()).toContain('now')
   })
+
+  it.each(['e-ink', 'e-ink-color'] as const)(
+    'follows the bottom when the delayed %s paint lands',
+    async (id) => {
+      useTheme().setTheme(id)
+      const w = mountView()
+      const term = useTerminalStore()
+      const el = w.get('.term-scroll').element as HTMLElement
+      fakeLayout(el)
+      term.content = Array.from({ length: 50 }, (_, i) => `line ${i}`).join('\n')
+      await flush()
+      expect(el.scrollTop).toBe(el.scrollHeight - CLIENT_H)
+
+      // Streamed output sits in the merge window; only the paint grows the DOM.
+      term.content += 'tail line\n'
+      await flush()
+      expect(el.textContent).not.toContain('tail line')
+      await vi.advanceTimersByTimeAsync(EINK_TERM_PAINT_MS)
+      await flush()
+      await flush() // the follow watcher awaits its own nextTick
+      expect(el.textContent).toContain('tail line')
+      expect(el.scrollTop).toBe(el.scrollHeight - CLIENT_H)
+    },
+  )
+
+  it.each(['e-ink', 'e-ink-color'] as const)(
+    'freezes the painted baseline when scrolling up inside the %s merge window',
+    async (id) => {
+      useTheme().setTheme(id)
+      const w = mountView()
+      const term = useTerminalStore()
+      const el = w.get('.term-scroll').element as HTMLElement
+      fakeLayout(el)
+      term.content = Array.from({ length: 50 }, (_, i) => `line ${i}`).join('\n')
+      await flush()
+
+      term.content += 'unpainted\n'
+      await flush()
+      // user scrolls up while the new line is still waiting for its paint
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }))
+      el.scrollTop = el.scrollHeight - CLIENT_H - 100
+      el.dispatchEvent(new Event('scroll'))
+      await flush()
+      await flush()
+
+      expect(term.stickBottom).toBe(false)
+      expect(el.textContent).not.toContain('unpainted') // froze painted, not the raw buffer
+      expect(w.find('.new-output').exists()).toBe(true)
+    },
+  )
+
+  it.each(['e-ink', 'e-ink-color'] as const)(
+    'paints a cached pane immediately when the view switches to it under %s',
+    async (id) => {
+      useTheme().setTheme(id)
+      const term = useTerminalStore()
+      // Seed p2's cache, then clear the live buffer so the p1 mount starts
+      // clean — the real reuse path keeps the component mounted with p1's
+      // paint while the store swaps content on the pane switch.
+      term.activePane = 'p2'
+      term.setContent('p2', 'p2 output\n')
+      term.activePane = ''
+      term.content = ''
+      const w = mountView()
+      term.setContent('p1', 'p1 output\n')
+      await flush()
+      expect(w.get('.ansi-stream').text()).toContain('p1 output')
+
+      await w.setProps({ paneId: 'p2' })
+      await flush()
+      expect(w.get('.ansi-stream').text()).toContain('p2 output')
+      expect(w.get('.ansi-stream').text()).not.toContain('p1 output')
+    },
+  )
 })

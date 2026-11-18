@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { enterBrowserFullscreen, exitBrowserFullscreen, fullscreenElement } from './browserFullscreen'
+import {
+  enterBrowserFullscreen,
+  exitBrowserFullscreen,
+  fullscreenElement,
+  onBrowserFullscreenChange,
+} from './browserFullscreen'
 
 type FsProto = {
   requestFullscreen?: (options?: FullscreenOptions) => Promise<void>
@@ -95,5 +100,18 @@ describe('fullscreenElement', () => {
     const el = host()
     Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => el })
     expect(fullscreenElement()).toBe(el)
+  })
+})
+
+describe('onBrowserFullscreenChange', () => {
+  it('fires on standard and prefixed events until unsubscribed', () => {
+    const handler = vi.fn()
+    const off = onBrowserFullscreenChange(handler)
+    document.dispatchEvent(new Event('fullscreenchange'))
+    document.dispatchEvent(new Event('webkitfullscreenchange'))
+    expect(handler).toHaveBeenCalledTimes(2)
+    off()
+    document.dispatchEvent(new Event('fullscreenchange'))
+    expect(handler).toHaveBeenCalledTimes(2)
   })
 })

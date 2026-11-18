@@ -36,6 +36,7 @@ export function useRelayConnection() {
 
   function resetSessionState() {
     term.closePane()
+    term.toggleFullscreen(false)
     term.clearAllCache()
     agents.setAgents([])
     agents.resetSnapshotKey()

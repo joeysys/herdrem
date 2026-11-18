@@ -1,10 +1,16 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { ws } from '../api/ws'
 import { useAgentsStore, useConnectionStore } from './connection'
 import type { ReadPane, SendText, SendKeys } from '../api/types'
 import { dispatchRespond } from '../utils/guard'
 import { safeStorage } from '../utils/storage'
+import {
+  enterBrowserFullscreen,
+  exitBrowserFullscreen,
+  fullscreenElement,
+  onBrowserFullscreenChange,
+} from '../utils/browserFullscreen'
 
 const MIN_POLL_OVERLAP_LINES = 20
 
@@ -119,6 +125,35 @@ export const useTerminalStore = defineStore('terminal', () => {
   function toggleFullscreen(force?: boolean) {
     fullscreen.value = force !== undefined ? force : !fullscreen.value
   }
+
+  // Browser fullscreen mirrors this flag in both directions: setting it
+  // requests the API on the document root (the overlay's z-index cover keeps
+  // teleported panels visible — a sub-element target would trap them behind
+  // the Top Layer), clearing it releases, and a browser-initiated exit (Esc,
+  // system gesture, browser UI hint) clears the flag. The change listener is
+  // armed only while the API is actually held: overlay-only fullscreen after a
+  // denied request (e.g. iOS) produces no events to sync from.
+  let offFsSync: (() => void) | null = null
+  watch(fullscreen, async (on) => {
+    if (!on) {
+      offFsSync?.()
+      offFsSync = null
+      void exitBrowserFullscreen()
+      return
+    }
+    const ok = await enterBrowserFullscreen()
+    if (!fullscreen.value) {
+      if (ok) void exitBrowserFullscreen()
+      return
+    }
+    if (!ok) return
+    offFsSync ??= onBrowserFullscreenChange(() => {
+      if (fullscreenElement()) return // an element entered, not left
+      offFsSync?.()
+      offFsSync = null
+      fullscreen.value = false
+    })
+  })
 
   // requestFill asks the terminal input to insert text (from todo/quick chips).
   // kind 'append' inserts at the cursor with space padding; 'prepend' puts the
