@@ -94,6 +94,42 @@ describe('TermView shell command send-ack', () => {
     expect(history.entries.map((e) => e.c)).toContain('ls -la')
     expect(w.find('.shell-note').exists()).toBe(false)
   })
+
+  it('sends Enter key when pressing Enter in an empty inline shell input, ignoring IME composition and key repeat', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('t', ['send-ack'])
+    conn.status = 'connected'
+    const history = useCmdHistoryStore()
+    const w = mountShell()
+    const input = w.get('input[aria-label="Command input"]')
+    vi.mocked(ws.send).mockClear()
+
+    // IME composition Enter does not send Enter
+    const composing = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, cancelable: true, bubbles: true })
+    input.element.dispatchEvent(composing)
+    expect(composing.defaultPrevented).toBe(false)
+    expect(ws.send).not.toHaveBeenCalled()
+
+    // First press submits command; after ack clears draft, held repeat must not send empty Enter
+    await input.setValue('ls -la')
+    await input.trigger('keydown', { key: 'Enter', repeat: false })
+    const sentCmd = vi.mocked(ws.send).mock.calls.find((c) => (c[0] as { type?: string }).type === 'send_text')
+    applyServerMessage({ type: 'sent', request_id: (sentCmd?.[0] as { request_id: string }).request_id })
+    await flushPromises()
+    vi.mocked(ws.send).mockClear()
+
+    const rep = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true, bubbles: true })
+    input.element.dispatchEvent(rep)
+    expect(rep.defaultPrevented).toBe(true)
+    expect(ws.send).not.toHaveBeenCalled()
+
+    // Fresh press after release sends one empty Enter without recording history again
+    await input.trigger('keydown', { key: 'Enter', repeat: false })
+    expect(ws.send).toHaveBeenCalledTimes(1)
+    expect(ws.send).toHaveBeenCalledWith({ type: 'send_keys', pane_id: 'p1', keys: 'Enter' })
+    expect(history.entries).toHaveLength(1)
+    expect(history.entries[0].n).toBe(1)
+  })
 })
 
 describe('TermView shell secret input', () => {

@@ -1,4 +1,4 @@
-import { nextTick, onMounted, watch, type Ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, watch, type Ref } from 'vue'
 
 // A <textarea rows="1"> for sending to a pane: Enter submits, long text wraps
 // and grows (CSS max-height caps it; past that it scrolls), and — where the
@@ -32,10 +32,47 @@ export function useWrappingInput(
 
   // Set by the keydown that precedes a line break; any other key clears it.
   let newLineWanted = false
+  // True while a non-newline Enter key is held down (auto-repeat), blocking
+  // repeat submits and post-submit empty-Enter fallout. Reset on Enter keyup,
+  // blur, or any non-repeat keydown; soft keyboards firing beforeinput alone
+  // leave it false.
+  let enterRepeating = false
+
+  function onKeyup(e: KeyboardEvent) {
+    if (e.key === 'Enter') enterRepeating = false
+  }
+
+  function onBlur() {
+    newLineWanted = false
+    enterRepeating = false
+  }
+
+  watch(
+    el,
+    (cur, prev) => {
+      prev?.removeEventListener('keyup', onKeyup)
+      prev?.removeEventListener('blur', onBlur)
+      cur?.addEventListener('keyup', onKeyup)
+      cur?.addEventListener('blur', onBlur)
+      newLineWanted = false
+      enterRepeating = false
+    },
+    { immediate: true },
+  )
+  onUnmounted(() => {
+    el.value?.removeEventListener('keyup', onKeyup)
+    el.value?.removeEventListener('blur', onBlur)
+  })
 
   function onKeydown(e: KeyboardEvent) {
     newLineWanted =
       e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && multiline()
+    if (e.key === 'Enter' && e.repeat && !newLineWanted && !e.isComposing) {
+      enterRepeating = true
+      e.preventDefault()
+      return
+    }
+    if (!e.repeat) enterRepeating = false
   }
 
   function onBeforeInput(e: Event) {
@@ -46,6 +83,7 @@ export function useWrappingInput(
       return // Shift+Enter: let the textarea insert it
     }
     e.preventDefault()
+    if (enterRepeating) return
     submit()
   }
 

@@ -441,13 +441,13 @@ function deliverFill(body: string) {
   })
 }
 
-function submit() {
-  if (phase.value === 'sending') return
-  haptic()
+function submit(): boolean {
+  if (phase.value === 'sending') return false
   if (secretMode.value) {
-    if (!text.value) return
+    if (!text.value) return false
+    haptic()
     submitSecret(text.value)
-    return
+    return true
   }
   const rawText = text.value.trim()
   // Use !tunnel prefix instead of /tunnel to avoid hijacking shell input.
@@ -457,28 +457,45 @@ function submit() {
   if (tunnelMatch) {
     const port = parseInt(tunnelMatch[1], 10)
     if (port > 0 && port <= 65535) {
+      haptic()
       tunnelsStore.createTunnel(port)
       tunnelsStore.showPanel = true
       text.value = ''
       filledText.value = ''
-      return
+      return true
     }
   }
 
   if (isArmed.value) {
+    haptic()
     confirmArmed()
-    return
+    return true
   }
   // First click: fill text into term without submitting
   const t = text.value
-  if (!t) return
+  if (!t) return false
+  haptic()
   deliverFill(t)
+  return true
 }
 
-// Enter submits (like the form's own submit); long text wraps; Shift+Enter
-// adds a line where the relay can paste multi-line text.
+function submitOrEnter() {
+  if (phase.value === 'sending') return
+  if (submit()) return
+  sendKey('Enter')
+}
+
+function onSecretEnter(e: KeyboardEvent) {
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+  e.preventDefault()
+  if (e.repeat) return
+  submitOrEnter()
+}
+
+// Enter submits (or sends Enter when the button has no action); long text
+// wraps; Shift+Enter adds a line where the relay can paste multi-line text.
 const canMultiline = () => conn.hasFeature('send-text-paste')
-const wrap = useWrappingInput(cmdInputEl, text, () => submit(), canMultiline)
+const wrap = useWrappingInput(cmdInputEl, text, submitOrEnter, canMultiline)
 
 function onCmdKeydown(e: KeyboardEvent) {
   wrap.onKeydown(e)
@@ -517,8 +534,8 @@ function insertText(ch: string) {
 
 defineExpose({ focusInput, insertText })
 
-function quickSend() {
-  if (phase.value === 'sending') return
+function quickSend(e?: KeyboardEvent) {
+  if (e?.repeat || phase.value === 'sending') return
   haptic()
   const t = text.value
   if (!t) return
@@ -760,6 +777,7 @@ const suggest = useHistorySuggest({
         @blur="inputFocused = false"
         @keydown.ctrl.enter.prevent="quickSend"
         @keydown.meta.enter.prevent="quickSend"
+        @keydown.enter="onSecretEnter"
       />
       <textarea
         v-else

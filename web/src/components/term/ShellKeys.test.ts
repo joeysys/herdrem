@@ -131,6 +131,76 @@ describe('ShellKeys', () => {
     expect(sendText).not.toHaveBeenCalled()
   })
 
+  it('sends Enter key when pressing Enter in an empty shell input box', async () => {
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+    localStorage.setItem('herdrem_shell_input', 'true')
+    const wrapper = mount(ShellKeys, {
+      props: { pane: { pane_id: 'p1', status: 'idle' }, modelValue: '' },
+    })
+    const box = wrapper.get('textarea[aria-label="Command to send to shell"]')
+    expect(wrapper.get('button.send-btn').attributes('disabled')).toBeDefined()
+
+    const enter = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+    box.element.dispatchEvent(enter)
+    expect(enter.defaultPrevented).toBe(true)
+    expect(wrapper.emitted('submit')).toBeFalsy()
+    expect(sendKey).toHaveBeenCalledWith('Enter')
+  })
+
+  it('ignores held Enter repeat after submitting shell box text, then sends Enter after release', async () => {
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+    localStorage.setItem('herdrem_shell_input', 'true')
+    const wrapper = mount(ShellKeys, {
+      props: { pane: { pane_id: 'p1', status: 'idle' }, modelValue: 'ls' },
+    })
+    const box = wrapper.get('textarea[aria-label="Command to send to shell"]')
+
+    await box.trigger('keydown', { key: 'Enter', repeat: false })
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    expect(wrapper.emitted('submit')).toHaveLength(1)
+    await wrapper.setProps({ modelValue: '' })
+
+    // Held Enter repeat after draft clears must not send empty Enter
+    const rep = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true, bubbles: true })
+    box.element.dispatchEvent(rep)
+    expect(rep.defaultPrevented).toBe(true)
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    expect(sendKey).not.toHaveBeenCalled()
+
+    // Release and press Enter again -> sends one empty Enter
+    await box.trigger('keyup', { key: 'Enter' })
+    await box.trigger('keydown', { key: 'Enter', repeat: false })
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    expect(sendKey).toHaveBeenCalledTimes(1)
+    expect(sendKey).toHaveBeenCalledWith('Enter')
+  })
+
+  it('sends Enter key when pressing Enter on an empty secret box, unless busy or repeating', async () => {
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+    localStorage.setItem('herdrem_shell_input', 'true')
+    const wrapper = mount(ShellKeys, {
+      props: { pane: { pane_id: 'p1', status: 'idle' }, modelValue: '', secret: true },
+    })
+    const input = wrapper.get('input[type="password"]')
+    await input.trigger('keydown', { key: 'Enter', repeat: true })
+    expect(sendKey).not.toHaveBeenCalled()
+
+    await input.trigger('keydown', { key: 'Enter', repeat: false })
+    expect(wrapper.emitted('submit')).toBeFalsy()
+    expect(sendKey).toHaveBeenCalledTimes(1)
+    expect(sendKey).toHaveBeenCalledWith('Enter')
+
+    await wrapper.setProps({ busy: true })
+    await input.trigger('keydown', { key: 'Enter', repeat: false })
+    expect(sendKey).toHaveBeenCalledTimes(1)
+  })
+
   it('opens KeyRowConfigModal when customize button is clicked', async () => {
     const wrapper = mount(ShellKeys, { props: { pane: { pane_id: 'p1', status: 'idle' } } })
     const configBtn = wrapper.find('button.config-btn')

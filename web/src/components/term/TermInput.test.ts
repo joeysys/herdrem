@@ -171,6 +171,167 @@ describe('TermInput', () => {
     expect(sendText).toHaveBeenCalledTimes(1)
   })
 
+  it('sends Enter key when pressing Enter in an empty disarmed input', async () => {
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendText = vi.spyOn(term, 'sendText').mockReturnValue(true)
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+    const history = useCmdHistoryStore()
+
+    const wrapper = mount(TermInput, { props: { pane } })
+    const box = wrapper.get('textarea.cmd')
+    expect(wrapper.get('button.send-btn').attributes('disabled')).toBeDefined()
+
+    const enter = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+    box.element.dispatchEvent(enter)
+    expect(enter.defaultPrevented).toBe(true)
+    expect(sendText).not.toHaveBeenCalled()
+    expect(sendKey).toHaveBeenCalledTimes(1)
+    expect(sendKey).toHaveBeenCalledWith('Enter')
+    expect(history.entries).toEqual([])
+  })
+
+  it('fills, confirms, then sends bare Enter on subsequent Enter presses without duplicating history', async () => {
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendText = vi.spyOn(term, 'sendText').mockReturnValue(true)
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+    const history = useCmdHistoryStore()
+
+    const wrapper = mount(TermInput, { props: { pane } })
+    const box = wrapper.get('textarea.cmd')
+    await box.setValue('echo hi')
+
+    // 1st Enter: fills text into terminal
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    await nextTick()
+    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendText).toHaveBeenCalledWith('echo hi', false)
+    expect(sendKey).not.toHaveBeenCalled()
+
+    // 2nd Enter: triggers armed send button action
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    await nextTick()
+    expect(sendKey).toHaveBeenCalledTimes(1)
+    expect(sendKey).toHaveBeenLastCalledWith('Enter')
+    expect(history.entries).toHaveLength(1)
+    expect(history.entries[0].n).toBe(1)
+
+    // 3rd Enter: input is empty and disarmed -> sends bare Enter without recording history again
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    await nextTick()
+    expect(sendKey).toHaveBeenCalledTimes(2)
+    expect(sendKey).toHaveBeenLastCalledWith('Enter')
+    expect(history.entries[0].n).toBe(1)
+  })
+
+  it('does not send Enter while a send receipt is in flight', async () => {
+    useConnectionStore().setHello('t', ['send-ack'])
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    vi.spyOn(term, 'sendText').mockReturnValue(true)
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+
+    const wrapper = mount(TermInput, { props: { pane } })
+    const box = wrapper.get('textarea.cmd')
+    await box.setValue('echo hi')
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    await nextTick()
+
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    expect(sendKey).not.toHaveBeenCalled()
+  })
+
+  it('sends Enter on empty password prompt when pressing Enter, ignoring key repeat after submit', async () => {
+    useConnectionStore().setHello('t', ['secret-input', 'send-ack'])
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    term.setContent('p1', 'Enter passphrase:\n')
+    const sendText = vi.spyOn(term, 'sendText').mockReturnValue(true)
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+
+    const wrapper = mount(TermInput, { props: { pane } })
+    const input = wrapper.get('input[type="password"]')
+    await input.setValue('s3cret')
+    await input.trigger('keydown', { key: 'Enter', repeat: false })
+    const reqId = (sendText.mock.calls[0][2] as { requestId: string }).requestId
+    applyServerMessage({ type: 'sent', request_id: reqId })
+    await flushPromises()
+    expect(sendKey).not.toHaveBeenCalled()
+
+    // Held Enter repeat after submit completes must not send empty Enter
+    const rep = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true, bubbles: true })
+    input.element.dispatchEvent(rep)
+    expect(rep.defaultPrevented).toBe(true)
+    expect(sendKey).not.toHaveBeenCalled()
+
+    // Fresh press after release sends a single empty Enter
+    await input.trigger('keydown', { key: 'Enter', repeat: false })
+    expect(sendText).toHaveBeenCalledTimes(1)
+    expect(sendKey).toHaveBeenCalledTimes(1)
+    expect(sendKey).toHaveBeenCalledWith('Enter')
+  })
+
+  it('ignores held Enter auto-repeat across fill/confirm/empty while keeping Shift+Enter and soft-keyboard beforeinput', async () => {
+    useConnectionStore().setHello('t', ['send-ack', 'send-text-paste'])
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendText = vi.spyOn(term, 'sendText').mockReturnValue(true)
+    const sendKey = vi.spyOn(term, 'sendKey').mockReturnValue(true)
+
+    const wrapper = mount(TermInput, { props: { pane } })
+    const box = wrapper.get('textarea.cmd')
+    await box.setValue('echo hi')
+
+    // 1st press fills; ack completes while Enter is still held
+    await box.trigger('keydown', { key: 'Enter', repeat: false })
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    const fillReq = (sendText.mock.calls[0][2] as { requestId: string }).requestId
+    applyServerMessage({ type: 'sent', request_id: fillReq })
+    await flushPromises()
+    expect(sendKey).not.toHaveBeenCalled()
+
+    // Auto-repeat while armed must not auto-confirm
+    const rep1 = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true, bubbles: true })
+    box.element.dispatchEvent(rep1)
+    expect(rep1.defaultPrevented).toBe(true)
+    const repBi1 = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+    box.element.dispatchEvent(repBi1)
+    expect(repBi1.defaultPrevented).toBe(true)
+    expect(sendKey).not.toHaveBeenCalled()
+
+    // Release and press again to confirm armed send; ack clears armed state
+    await box.trigger('keyup', { key: 'Enter' })
+    await box.trigger('keydown', { key: 'Enter', repeat: false })
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    const confirmReq = sendKey.mock.calls[0][1] as string
+    applyServerMessage({ type: 'sent', request_id: confirmReq })
+    await flushPromises()
+    expect(sendKey).toHaveBeenCalledTimes(1)
+
+    // Auto-repeat after confirm completes must not send empty Enter
+    const rep2 = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true, bubbles: true })
+    box.element.dispatchEvent(rep2)
+    expect(rep2.defaultPrevented).toBe(true)
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    expect(sendKey).toHaveBeenCalledTimes(1)
+
+    // After keyup, a soft-keyboard beforeinput-only Enter still sends once
+    await box.trigger('keyup', { key: 'Enter' })
+    box.element.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true }))
+    expect(sendKey).toHaveBeenCalledTimes(2)
+    expect(sendKey).toHaveBeenLastCalledWith('Enter')
+
+    // Held Shift+Enter still inserts newlines when multiline paste is supported
+    const shiftRep = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, repeat: true, cancelable: true, bubbles: true })
+    box.element.dispatchEvent(shiftRep)
+    expect(shiftRep.defaultPrevented).toBe(false)
+    const shiftBi = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+    box.element.dispatchEvent(shiftBi)
+    expect(shiftBi.defaultPrevented).toBe(false)
+    expect(sendKey).toHaveBeenCalledTimes(2)
+  })
+
   it('exposes keyboard-accessible special keys', () => {
     const wrapper = mount(TermInput, { props: { pane } })
     expect(wrapper.get('textarea.cmd').attributes('aria-label')).toBe('Command to send to pane')

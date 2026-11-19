@@ -179,14 +179,28 @@ function toggleInput() {
   }
 }
 
-function submitInput() {
-  haptic()
-  if (props.busy) return
+function submitInput(): boolean {
+  if (props.busy) return false
   const t = text.value
-  if (!t) return
+  if (!t) return false
+  haptic()
   // The parent owns both paths: expect_tail for a secret, and send-ack plus
   // history for an ordinary command. Clearing the draft waits on that result.
   emit('submit')
+  return true
+}
+
+function submitOrEnter() {
+  if (props.busy) return
+  if (submitInput()) return
+  sendKey('Enter')
+}
+
+function onSecretEnter(e: KeyboardEvent) {
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+  e.preventDefault()
+  if (e.repeat) return
+  submitOrEnter()
 }
 
 // The element the parent should treat as the shell's active text input:
@@ -196,12 +210,13 @@ defineExpose({
     if (!showInput.value) return null
     return props.secret ? secretBoxEl.value : boxInputEl.value
   },
+  sendKey,
 })
 
-// Enter submits (like the form's own submit); long text wraps; Shift+Enter
+// Enter submits (or sends Enter when empty); long text wraps; Shift+Enter
 // adds a line where the relay can paste multi-line text.
 const conn = useConnectionStore()
-const wrap = useWrappingInput(boxInputEl, text, () => submitInput(), () => conn.hasFeature('send-text-paste'))
+const wrap = useWrappingInput(boxInputEl, text, submitOrEnter, () => conn.hasFeature('send-text-paste'))
 
 function onBoxKeydown(e: KeyboardEvent) {
   wrap.onKeydown(e)
@@ -342,6 +357,7 @@ function onArrowKey(key: string) {
         aria-label="Password"
         placeholder="password"
         :readonly="busy"
+        @keydown.enter="onSecretEnter"
         @focus="emit('inputFocus', true)"
         @blur="emit('inputFocus', false)"
       />

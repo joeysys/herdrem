@@ -258,26 +258,26 @@ watch(() => conn.status, (s) => {
   if (s === 'disconnected' && secretMode.value) shellText.value = ''
 })
 
-function shellSubmit() {
-  if (shellPhase.value === 'sending') return
+function shellSubmit(): boolean {
+  if (shellPhase.value === 'sending') return false
   const t = shellText.value
-  if (!t) return
+  if (!t) return false
   if (secretMode.value) {
     submitShellSecret(t)
-    return
+    return true
   }
   const where = whereOf(pane.value)
   if (!conn.hasFeature('send-ack')) {
     term.sendText(t, true)
     history.record(t, { kind: 'sh', ...where })
     shellText.value = ''
-    return
+    return true
   }
   const requestId = uid()
   const ok = term.sendText(t, true, { requestId })
   if (!ok) {
     shellNote.value = 'Unconfirmed'
-    return
+    return true
   }
   const paneId = props.paneId
   const gen = ++shellGen
@@ -294,6 +294,16 @@ function shellSubmit() {
     }
     shellNote.value = result.reason === 'unconfirmed' ? 'Unconfirmed' : (result.message || 'Send failed')
   })
+  return true
+}
+
+function onInlineEnter(e: KeyboardEvent) {
+  if (e.isComposing) return
+  e.preventDefault()
+  if (e.repeat || shellPhase.value === 'sending') return
+  if (shellSubmit()) return
+  if (shellKeysEl.value) shellKeysEl.value.sendKey('Enter')
+  else term.sendKey('Enter')
 }
 
 // Clear the password immediately. send-ack, when advertised, only surfaces
@@ -1015,7 +1025,7 @@ onUnmounted(() => {
                 :readonly="shellPhase === 'sending'"
                 @focus="shellFocused = true"
                 @blur="shellFocused = false"
-                @keydown.enter.prevent="shellSubmit"
+                @keydown.enter="onInlineEnter"
                 @keydown="onShellKeydown"
               />
             </span>
