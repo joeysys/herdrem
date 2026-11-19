@@ -184,6 +184,16 @@ export interface GitLogResult {
   req_id?: string
 }
 
+export interface GitBlameResult {
+  type: 'git_blame_result'
+  path: string
+  /** git blame text for the committed HEAD version */
+  content: string
+  /** output hit the relay's byte cap */
+  truncated?: boolean
+  req_id: string
+}
+
 export interface Skill {
   label: string
   template: string
@@ -455,6 +465,14 @@ export interface GitLogViewReq extends Partial<GitLogOptions> {
   req_id?: string
 }
 
+/** Requests `git blame` for a file path (feature "git-blame"). */
+export interface GitBlame {
+  type: 'git_blame'
+  path: string
+  host?: string
+  req_id: string
+}
+
 export interface PrefsGet {
   type: 'prefs_get'
 }
@@ -702,6 +720,7 @@ export type ServerMessage =
   | GitDiffContent
   | GitLogResult
   | GitLogViewResult
+  | GitBlameResult
   | PrefsSnapshot
   | ErrorMsg
   | Sent
@@ -737,6 +756,7 @@ export type ClientMessage =
   | GitDiff
   | GitLog
   | GitLogViewReq
+  | GitBlame
   | PrefsGet
   | PrefsSet
   | TunnelCreate

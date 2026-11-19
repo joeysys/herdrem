@@ -227,6 +227,8 @@ func (s *Service) HandleMessage(ctx context.Context, conn *websocket.Conn, data 
 		s.handleGitLog(ctx, conn, data)
 	case "git_log_view":
 		s.handleGitLogView(ctx, conn, data)
+	case "git_blame":
+		s.handleGitBlame(ctx, conn, data)
 	case "git_status":
 		s.handleGitStatus(ctx, conn, data)
 	case "git_stage":

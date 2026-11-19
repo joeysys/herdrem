@@ -1,8 +1,8 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { ws } from '../api/ws'
 import { uid } from '../utils/id'
-import type { FileRead, FileList, FileEntry, FileContent } from '../api/types'
+import type { FileRead, FileList, FileEntry, FileContent, GitBlameResult } from '../api/types'
 
 export interface PreviewState {
   path: string
@@ -214,6 +214,45 @@ export const useFilesStore = defineStore('files', () => {
     openBrowserAt(p.path, p.root, p.host, p.paneId)
   }
 
+  /** Git Blame for the current preview; null when closed. HEAD attribution is
+   *  shown separately from the worktree preview. */
+  const blame = ref<{ reqId: string; loading: boolean; content: string; truncated: boolean; error: string } | null>(null)
+  let blameTimer: ReturnType<typeof setTimeout> | undefined
+
+  function closeBlame() {
+    clearTimeout(blameTimer)
+    blame.value = null
+  }
+
+  // A new preview request means a new file — drop any blame tied to the old one.
+  watch(() => preview.value?.reqId, closeBlame, { flush: 'sync' })
+
+  function openBlame() {
+    const p = preview.value
+    if (!p?.loaded || !p.isText || p.isImage || p.error || blame.value) return
+    const reqId = newReqId()
+    blame.value = { reqId, loading: true, content: '', truncated: false, error: '' }
+    if (!ws.send({ type: 'git_blame', path: p.path, host: p.host, req_id: reqId })) {
+      setBlameError(reqId, 'Relay is not connected')
+      return
+    }
+    blameTimer = setTimeout(() => setBlameError(reqId, 'Git blame timed out'), 20000)
+  }
+
+  function setBlameResult(msg: GitBlameResult) {
+    const b = blame.value
+    if (!b?.loading || b.reqId !== msg.req_id || preview.value?.path !== msg.path) return
+    clearTimeout(blameTimer)
+    blame.value = { ...b, loading: false, content: msg.content, truncated: !!msg.truncated }
+  }
+
+  function setBlameError(reqId: string | undefined, message: string) {
+    const b = blame.value
+    if (!b?.loading || b.reqId !== reqId) return
+    clearTimeout(blameTimer)
+    blame.value = { ...b, loading: false, error: message }
+  }
+
   function toggleDocked() {
     browserDocked.value = !browserDocked.value
   }
@@ -226,10 +265,12 @@ export const useFilesStore = defineStore('files', () => {
     browserOpen, browserDocked, host, root, path, entries, loading, listReqId, preview,
     scrollToFile,
     paneId,
+    blame,
     breadcrumbs, canGoUp,
     openBrowser, openBrowserAt, closeBrowser, closePreview, reset, navigate, goUp, openFile, openPath,
     setListing, setContent, setListError, setPreviewError, previewIsDir, toggleDocked,
     clearScrollTarget,
+    openBlame, closeBlame, setBlameResult, setBlameError,
   }
 })
 

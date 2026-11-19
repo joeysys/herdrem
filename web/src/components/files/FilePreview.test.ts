@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import FilePreview from './FilePreview.vue'
 import { useFilesStore } from '../../stores/files'
+import { useConnectionStore } from '../../stores/connection'
 import { usePreviewWidth } from '../../composables/usePreviewWidth'
 
 vi.mock('../../api/ws', () => ({ ws: { send: vi.fn(() => true) } }))
@@ -1161,6 +1162,131 @@ describe('FilePreview capability freshness and authorization lifecycle', () => {
     })
     await flushPromises()
     expect(wrapper.findComponent({ name: 'LineCommentBar' }).exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('FilePreview git blame', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    setActivePinia(createPinia())
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  function loadTextFile(path = '/workspace/a.txt') {
+    const files = useFilesStore()
+    files.openPath(path, '/workspace', 'local', null)
+    files.setContent({
+      type: 'file_content',
+      path,
+      content: 'line one\nline two\n',
+      encoding: 'utf-8',
+      mime_type: 'text/plain',
+      is_text: true,
+      is_image: false,
+      size: 17,
+    })
+  }
+
+  it('is gated by the git-blame feature and sends no eager request', async () => {
+    const { ws } = await import('../../api/ws')
+    const send = vi.mocked(ws.send)
+    loadTextFile()
+    const wrapper = mount(FilePreview, { props: { directoryOpen: false } })
+    await flushPromises()
+
+    // Without the feature there is no toggle and no request.
+    expect(wrapper.find('button[aria-label="Git Blame"]').exists()).toBe(false)
+    send.mockClear()
+    useConnectionStore().setHello('t', ['git-blame'])
+    await nextTick()
+    expect(send.mock.calls.filter(c => c[0].type === 'git_blame')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('requests blame on toggle, renders HEAD text escaped, and drops stale results', async () => {
+    const { ws } = await import('../../api/ws')
+    const send = vi.mocked(ws.send)
+    useConnectionStore().setHello('t', ['git-blame'])
+    const files = useFilesStore()
+    loadTextFile()
+    const wrapper = mount(FilePreview, { props: { directoryOpen: false } })
+    await flushPromises()
+
+    send.mockClear()
+    const btn = wrapper.find('button.fp-icon[aria-label="Git Blame"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+
+    const blameCalls = send.mock.calls.map(c => c[0]).filter(m => m.type === 'git_blame')
+    expect(blameCalls).toHaveLength(1)
+    expect(blameCalls[0].path).toBe('/workspace/a.txt')
+    expect(blameCalls[0].host).toBe('local')
+    const reqId = blameCalls[0].req_id
+    expect(reqId).toBeTruthy()
+    expect(files.blame?.loading).toBe(true)
+
+    files.setBlameResult({
+      type: 'git_blame_result',
+      path: '/workspace/a.txt',
+      content: 'abc1234 (Test 2024-01-01 1) <b>code</b>\n',
+      req_id: reqId,
+    })
+    await nextTick()
+    const pre = wrapper.find('.fp-blame-content')
+    expect(pre.exists()).toBe(true)
+    expect(pre.text()).toContain('<b>code</b>')
+    expect(pre.find('b').exists()).toBe(false)
+    // The file view stays mounted but hidden while blame is shown.
+    expect(wrapper.find('.fp-blame').exists()).toBe(true)
+
+    // Reopening the same file clears blame; a stale response is ignored and
+    // no new request goes out until the user toggles again.
+    loadTextFile()
+    await nextTick()
+    expect(files.blame).toBeNull()
+    files.setBlameResult({
+      type: 'git_blame_result',
+      path: '/workspace/a.txt',
+      content: 'stale\n',
+      req_id: reqId,
+    })
+    await nextTick()
+    expect(files.blame).toBeNull()
+    send.mockClear()
+    await nextTick()
+    expect(send.mock.calls.filter(c => c[0].type === 'git_blame')).toHaveLength(0)
+
+    // A request-level error surfaces in the blame view.
+    const btn2 = wrapper.find('button.fp-icon[aria-label="Git Blame"]')
+    await btn2.trigger('click')
+    const reqId2 = send.mock.calls.map(c => c[0]).filter(m => m.type === 'git_blame')[0].req_id
+    files.setBlameResult({ type: 'git_blame_result', path: '/workspace/a.txt', content: 'stale', req_id: reqId })
+    expect(files.blame?.loading).toBe(true)
+    files.setBlameError(reqId2, 'not a git repository')
+    await nextTick()
+    expect(wrapper.find('[role="alert"]').text()).toContain('not a git repository')
+    await btn2.trigger('click')
+    expect(wrapper.find('.fp-blame').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('exposes the mobile blame toggle as a checked menu item', async () => {
+    useConnectionStore().setHello('t', ['git-blame'])
+    loadTextFile()
+    const wrapper = mount(FilePreview, { props: { directoryOpen: false } })
+    const more = wrapper.get('button[aria-label="More actions"]')
+    await more.trigger('click')
+    const selector = '[role="menuitemcheckbox"][aria-label="Git Blame"]'
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('false')
+    await wrapper.get(selector).trigger('click')
+    await more.trigger('click')
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('true')
+    await wrapper.get(selector).trigger('click')
     wrapper.unmount()
   })
 })

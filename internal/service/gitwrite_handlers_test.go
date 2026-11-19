@@ -274,3 +274,17 @@ func TestGitWriteMutualExclusion(t *testing.T) {
 	r.svc.staging = nil
 	r.svc.commitMu.Unlock()
 }
+
+func TestGitBlameMessageShape(t *testing.T) {
+	r := newGitRig(t)
+	path := filepath.Join(r.dir, "tracked.txt")
+	m := r.ask(map[string]any{"type": "git_blame", "path": path, "host": "local", "req_id": "blame1"})
+	content, _ := m["content"].(string)
+	if m["type"] != "git_blame_result" || m["req_id"] != "blame1" || m["path"] != path || content == "" {
+		t.Fatalf("got %v", m)
+	}
+	m = r.ask(map[string]any{"type": "git_blame", "path": "relative.txt", "req_id": "blame2"})
+	if m["type"] != "error" || m["op"] != "git_blame" || m["req_id"] != "blame2" {
+		t.Fatalf("got %v", m)
+	}
+}

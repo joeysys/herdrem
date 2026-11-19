@@ -278,6 +278,38 @@ func (s *Service) handleGitLogView(ctx context.Context, conn *websocket.Conn, da
 	})
 }
 
+func (s *Service) handleGitBlame(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.GitBlame
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "git_blame", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.files == nil {
+		s.sendErrorKeyReq(ctx, conn, "git_blame", "files not available", "unavailable", msg.ReqID)
+		return
+	}
+	if msg.Path == "" || msg.ReqID == "" {
+		s.sendErrorKeyReq(ctx, conn, "git_blame", "missing path or req_id", "invalid", msg.ReqID)
+		return
+	}
+	content, truncated, err := s.files.GitBlame(ctx, msg.Host, msg.Path)
+	if err != nil {
+		code := "git_error"
+		if isPermErr(err) {
+			code = "permission"
+		}
+		s.sendErrorKeyReq(ctx, conn, "git_blame", err.Error(), code, msg.ReqID)
+		return
+	}
+	s.sendJSON(ctx, conn, protocol.GitBlameResult{
+		Type:      "git_blame_result",
+		Path:      msg.Path,
+		Content:   content,
+		Truncated: truncated,
+		ReqID:     msg.ReqID,
+	})
+}
+
 func (s *Service) handleGitLog(ctx context.Context, conn *websocket.Conn, data []byte) {
 	if s.files == nil {
 		s.sendErrorKeyReq(ctx, conn, "git_log", "files not available", "unavailable", "")

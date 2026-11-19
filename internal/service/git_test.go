@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -474,5 +475,114 @@ func TestRunGit_BoundedStdout(t *testing.T) {
 	}
 	if len(out) != maxDiffBytes {
 		t.Errorf("runGit should return exactly maxDiffBytes on overflow, got %d", len(out))
+	}
+}
+
+// GitBlame at HEAD reports attribution for the committed content only —
+// unstaged worktree edits must not leak into the blamed text.
+func TestGitBlameCommittedFile(t *testing.T) {
+	if !gitAvail(t) {
+		return
+	}
+	dir := t.TempDir()
+	head := initRepo(t, dir)
+	fs := NewFileService(rootsFor(dir), nil)
+
+	out, truncated, err := fs.GitBlame(context.Background(), "local", dir+"/a.txt")
+	if err != nil {
+		t.Fatalf("GitBlame: %v", err)
+	}
+	if truncated {
+		t.Error("GitBlame unexpectedly truncated")
+	}
+	if !strings.Contains(out, head[:7]) {
+		t.Errorf("blame missing head abbrev %q:\n%s", head[:7], out)
+	}
+	if !strings.Contains(out, "Test") {
+		t.Errorf("blame missing author:\n%s", out)
+	}
+	if !strings.Contains(out, "initial") {
+		t.Errorf("blame missing committed line:\n%s", out)
+	}
+	if strings.Contains(out, "modified-unstaged") {
+		t.Errorf("blame must reflect HEAD, not the worktree:\n%s", out)
+	}
+}
+
+// A symlink inside the roots that resolves outside must be rejected by the
+// authoritative EvalSymlinks + roots check.
+func TestGitBlameRejectsOutsideRoots(t *testing.T) {
+	if !gitAvail(t) {
+		return
+	}
+	dir := t.TempDir()
+	initRepo(t, dir)
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	mustWrite(t, outside, "secret\n")
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	fs := NewFileService(rootsFor(dir), nil)
+
+	out, _, err := fs.GitBlame(context.Background(), "local", link)
+	if err == nil {
+		t.Fatal("GitBlame outside roots should error")
+	}
+	if !isPermErr(err) {
+		t.Errorf("expected permission error, got %v", err)
+	}
+	if out != "" {
+		t.Errorf("expected no content, got %q", out)
+	}
+	if _, _, err := fs.GitBlame(context.Background(), "local", filepath.Join(filepath.Dir(outside), "missing.txt")); !isPermErr(err) {
+		t.Fatalf("expected permission error for missing outside file, got %v", err)
+	}
+}
+
+// Configured mailmap files, color escapes and ignore-revs files must not
+// affect the blame output — the fixed argv pins them off.
+func TestGitBlameIgnoresAuxiliaryConfig(t *testing.T) {
+	if !gitAvail(t) {
+		return
+	}
+	dir := t.TempDir()
+	initRepo(t, dir)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(sub, "lines.txt")
+	mustWrite(t, path, "first\nsecond\n")
+	run("add", "--", "sub/lines.txt")
+	run("commit", "-m", "add nested file")
+	mailmap := filepath.Join(t.TempDir(), "mailmap")
+	mustWrite(t, mailmap, "Mapped Fixture <mapped@example.test> <test@example.com>\n")
+	run("config", "mailmap.file", mailmap)
+	run("config", "color.ui", "always")
+	run("config", "blame.coloring", "repeatedLines")
+	fs := NewFileService(rootsFor(dir), nil)
+	for _, ignoreFile := range []string{".git-blame-ignore-revs", filepath.Join(filepath.Dir(mailmap), "ignore-revs")} {
+		if filepath.IsAbs(ignoreFile) {
+			mustWrite(t, ignoreFile, "synthetic-fixture\n")
+		} else {
+			mustWrite(t, filepath.Join(dir, ignoreFile), "# comment\n")
+		}
+		run("config", "blame.ignoreRevsFile", ignoreFile)
+		out, truncated, err := fs.GitBlame(context.Background(), "local", path)
+		if err != nil || truncated {
+			t.Fatalf("GitBlame with %q: truncated=%t err=%v", ignoreFile, truncated, err)
+		}
+		if !strings.Contains(out, "Test") || !strings.Contains(out, "second") || strings.Contains(out, "Mapped Fixture") || strings.Contains(out, "\x1b") {
+			t.Fatalf("unexpected blame: %q", out)
+		}
 	}
 }

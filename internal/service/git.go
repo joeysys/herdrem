@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -174,6 +175,69 @@ func (fs *FileService) GitLogView(ctx context.Context, host, cwd string, o GitLo
 	return string(out), len(out) >= maxDiffBytes, nil
 }
 
+// GitBlame runs `git blame` for a single file at HEAD and returns git's own
+// text. path must be absolute and resolve inside the host's allowed roots.
+// The output reflects the committed version, never the preview's worktree text.
+func (fs *FileService) GitBlame(ctx context.Context, host, path string) (string, bool, error) {
+	if !fs.hostOK(host) {
+		return "", false, fmt.Errorf("unauthorized host %q", host)
+	}
+	if !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n") {
+		return "", false, fmt.Errorf("git blame requires an absolute file path without line breaks")
+	}
+	roots := fs.roots(host)
+	if len(roots) == 0 {
+		return "", false, fmt.Errorf("path outside allowed roots")
+	}
+	// HEAD keeps the source tied to the attribution and avoids worktree filters.
+	// Ignore config that can read auxiliary paths or add terminal escapes.
+	args := []string{"-c", "color.ui=false", "-c", "blame.coloring=none",
+		"-c", "mailmap.file=", "-c", "mailmap.blob=", "-c", "core.fsmonitor=false",
+		"--no-pager", "--literal-pathspecs", "blame", "--no-textconv", "--no-ignore-revs-file",
+		"--date=short", "--abbrev=8", "HEAD", "--"}
+	var out []byte
+	var err error
+	if isLocal(host) {
+		real, resolveErr := filepath.EvalSymlinks(filepath.Clean(path))
+		if resolveErr != nil {
+			if safetyErr := pathInRoots(filepath.Clean(path), roots); safetyErr != nil {
+				return "", false, safetyErr
+			}
+			return "", false, resolveErr
+		}
+		if safetyErr := pathInRoots(real, roots); safetyErr != nil {
+			return "", false, safetyErr
+		}
+		info, statErr := os.Stat(real)
+		if statErr != nil {
+			return "", false, statErr
+		}
+		if !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("git blame requires a regular file")
+		}
+		out, err = fs.runGit(ctx, host, filepath.Dir(real), append(args, "./"+filepath.Base(real))...)
+	} else {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		var script strings.Builder
+		script.WriteString(remoteResolveScript(filepath.Clean(path), roots))
+		script.WriteString(` [ -f "$r" ] || { echo "git blame requires a regular file" >&2; exit 1; }; `)
+		remoteGitEnv(&script)
+		script.WriteString(`git -C "$rd"`)
+		for _, arg := range args {
+			script.WriteString(" ")
+			script.WriteString(shellQuote(arg))
+		}
+		script.WriteString(` "./$b"`)
+		cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, script.String())
+		out, err = collectGitOutput(cmd, cancel, "blame")
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return string(out), len(out) >= maxDiffBytes, nil
+}
+
 func parseGitLog(out []byte) []CommitEntry {
 	trimmed := bytes.TrimRight(out, "\x1e\n")
 	if len(trimmed) == 0 {
@@ -270,12 +334,8 @@ var remoteGitCommand = func(ctx context.Context, host, cwd string, args ...strin
 	// prevent injection and word-splitting on the remote side. `env -u`
 	// scrubs the same diff/config env knobs on the remote.
 	var remoteCmd strings.Builder
-	for _, n := range gitUnsafeEnv {
-		remoteCmd.WriteString("env -u ")
-		remoteCmd.WriteString(n)
-		remoteCmd.WriteString(" ")
-	}
-	remoteCmd.WriteString("GIT_TERMINAL_PROMPT=0 git ")
+	remoteGitEnv(&remoteCmd)
+	remoteCmd.WriteString("git ")
 	remoteCmd.WriteString(shellQuote("-C"))
 	remoteCmd.WriteString(" ")
 	remoteCmd.WriteString(shellQuote(cwd))
@@ -292,6 +352,18 @@ var remoteGitCommand = func(ctx context.Context, host, cwd string, args ...strin
 	return exec.CommandContext(ctx, "ssh", sshArgs...)
 }
 
+// remoteGitEnv writes the env-scrub prefix shared by remote git invocations:
+// `env -u` for each unsafe variable plus GIT_TERMINAL_PROMPT=0, without the
+// `git` command itself, so callers can embed it in a larger remote script.
+func remoteGitEnv(b *strings.Builder) {
+	for _, n := range gitUnsafeEnv {
+		b.WriteString("env -u ")
+		b.WriteString(n)
+		b.WriteString(" ")
+	}
+	b.WriteString("GIT_TERMINAL_PROMPT=0 ")
+}
+
 func (fs *FileService) runGit(ctx context.Context, host, cwd string, args ...string) ([]byte, error) {
 	return fs.runGitT(ctx, 15*time.Second, host, cwd, args...)
 }
@@ -302,7 +374,15 @@ func (fs *FileService) runGitT(ctx context.Context, timeout time.Duration, host,
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := remoteGitCommand(ctx, host, cwd, args...)
+	return collectGitOutput(cmd, cancel, strings.Join(args, " "))
+}
 
+// collectGitOutput runs a git (or ssh-wrapped git) command with bounded
+// stdout/stderr capture. stdout is capped at maxDiffBytes and the process is
+// killed early on overflow (the truncated buffer is returned without error);
+// stderr is capped at maxStderrBytes. op names the operation for error
+// messages.
+func collectGitOutput(cmd *exec.Cmd, cancel context.CancelFunc, op string) ([]byte, error) {
 	stdout := &cancelOnFullWriter{
 		boundedWriter: boundedWriter{limit: maxDiffBytes + 1},
 		cancel:        cancel,
@@ -322,9 +402,9 @@ func (fs *FileService) runGitT(ctx context.Context, timeout time.Duration, host,
 		// git diff exits with 0; a non-zero exit usually means not a git repo,
 		// bad ref, or ssh failure. Surface a concise message.
 		if stderrStr == "" {
-			return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), waitErr)
+			return nil, fmt.Errorf("git %s: %w", op, waitErr)
 		}
-		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), waitErr, stderrStr)
+		return nil, fmt.Errorf("git %s: %w (%s)", op, waitErr, stderrStr)
 	}
 	return stdout.buf.Bytes(), nil
 }

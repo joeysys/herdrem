@@ -807,7 +807,24 @@ let findDebounce: ReturnType<typeof setTimeout> | null = null
 let pendingJump = false
 let htmlSwitched = false
 
+const blame = computed(() => files.blame)
+const canBlame = computed(() => {
+  const p = preview.value
+  return conn.hasFeature('git-blame') && !!p?.loaded && p.isText && !p.isImage && !p.error
+})
+
+function toggleBlame() {
+  if (blame.value) {
+    files.closeBlame()
+    return
+  }
+  if (!canBlame.value) return
+  if (findOpen.value) closeFind()
+  files.openBlame()
+}
+
 const searchable = computed(() => {
+  if (blame.value) return false
   const p = preview.value
   return !!p && !p.error && !!p.content && !p.isImage
 })
@@ -946,7 +963,7 @@ function fmtSize(bytes: number): string {
       ><TermIcon name="fill" /></button>
 
       <button
-        v-if="!preview.isImage || isSvg"
+        v-if="(!preview.isImage || isSvg) && !blame"
         class="fp-btn fp-icon copy-btn fp-desk"
         :class="{ copied: copyStatus === 'copied', error: copyStatus === 'error' }"
         :title="copyTitle"
@@ -965,8 +982,19 @@ function fmtSize(bytes: number): string {
         @click="findOpen ? closeFind() : openFind()"
       ><TermIcon name="search" /></button>
 
+      <button
+        v-if="canBlame || blame"
+        type="button"
+        class="fp-btn fp-icon fp-desk"
+        :class="{ active: !!blame }"
+        aria-label="Git Blame"
+        title="Git Blame (HEAD)"
+        :aria-pressed="!!blame"
+        @click="toggleBlame"
+      ><TermIcon name="history" /></button>
+
       <!-- Viewport controls for HTML preview. On a phone these move into the menu. -->
-      <div v-if="isHtml && htmlRendered" class="fp-desk fp-toolset">
+      <div v-if="isHtml && htmlRendered && !blame" class="fp-desk fp-toolset">
         <a
           v-if="newTabUrl"
           :href="newTabUrl"
@@ -1024,7 +1052,7 @@ function fmtSize(bytes: number): string {
       </div>
 
       <button
-        v-if="hasModeToggle"
+        v-if="hasModeToggle && !blame"
         class="fp-btn fp-icon mode fp-desk"
         :aria-label="modeLabel"
         :title="modeLabel"
@@ -1060,7 +1088,7 @@ function fmtSize(bytes: number): string {
             @click="fillPreviewPath(); closeMenu()"
           ><TermIcon name="fill" />Fill path</button>
           <button
-            v-if="!preview.isImage || isSvg"
+            v-if="(!preview.isImage || isSvg) && !blame"
             type="button"
             role="menuitem"
             class="copy-btn"
@@ -1080,7 +1108,17 @@ function fmtSize(bytes: number): string {
             :aria-pressed="findOpen"
             @click="(findOpen ? closeFind() : openFind()); closeMenu()"
           ><TermIcon name="search" />Search</button>
-          <template v-if="isHtml && htmlRendered">
+          <button
+            v-if="canBlame || blame"
+            type="button"
+            role="menuitemcheckbox"
+            :class="{ active: !!blame }"
+            aria-label="Git Blame"
+            title="Git Blame (HEAD)"
+            :aria-checked="!!blame"
+            @click="toggleBlame(); closeMenu()"
+          ><TermIcon name="history" />Git Blame</button>
+          <template v-if="isHtml && htmlRendered && !blame">
             <a
               v-if="newTabUrl"
               role="menuitem"
@@ -1116,7 +1154,7 @@ function fmtSize(bytes: number): string {
             <button type="button" role="menuitem" title="Reload Preview" aria-label="Reload Preview" @click="reloadIframe(); closeMenu()"><TermIcon name="refresh" />Reload</button>
           </template>
           <button
-            v-if="hasModeToggle"
+            v-if="hasModeToggle && !blame"
             type="button"
             role="menuitem"
             :aria-label="modeLabel"
@@ -1139,7 +1177,17 @@ function fmtSize(bytes: number): string {
     </header>
 
     <div class="fp-main">
-    <div ref="scroller" class="fp-scroll" :class="{ 'fp-html-wrap': isHtml && htmlRendered }">
+    <div v-if="blame" class="fp-scroll fp-blame" role="region" aria-label="Git Blame result" tabindex="0">
+      <p class="fp-blame-note">Git Blame · HEAD (committed version)</p>
+      <p v-if="blame.loading" class="fp-blame-note" role="status">Loading Git Blame…</p>
+      <p v-else-if="blame.error" class="fp-blame-note" role="alert">Git Blame unavailable: {{ blame.error }}</p>
+      <template v-else>
+        <p v-if="blame.truncated" class="fp-blame-note" role="status">Git Blame output truncated.</p>
+        <pre v-if="blame.content" class="fp-blame-content">{{ blame.content }}</pre>
+        <p v-else class="fp-blame-note">No committed lines.</p>
+      </template>
+    </div>
+    <div v-show="!blame" ref="scroller" class="fp-scroll" :class="{ 'fp-html-wrap': isHtml && htmlRendered }">
       <div v-if="preview.error" class="fp-error">
         <span class="fp-error-icon">⚠</span>
         <span class="fp-error-text">{{ preview.error }}</span>
@@ -1261,7 +1309,7 @@ function fmtSize(bytes: number): string {
       </table>
     </div>
     <LineCommentBar
-      v-if="selAnchor && preview"
+      v-if="selAnchor && preview && !blame"
       :path="preview.path"
       :start="selAnchor"
       :end="selEnd || selAnchor"
@@ -1367,6 +1415,8 @@ a.fp-btn { text-decoration: none; }
 .fp-btn.active { color: var(--blue); border-color: var(--blue); background: var(--blue-soft); }
 .fp-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--term-bg); }
 .fp-scroll.fp-html-wrap { display: flex; flex-direction: column; overflow: hidden; background: #1e1e1e; }
+.fp-blame-note { margin: 0; padding: 8px 12px; color: var(--text-dim); font-size: var(--text-xs); }
+.fp-blame-content { margin: 0; padding: 8px 12px; color: var(--term-fg); font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre; }
 .fp-iframe-container { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; background: #121212; }
 .fp-sandbox-tip {
   padding: 8px 12px;

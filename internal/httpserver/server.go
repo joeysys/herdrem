@@ -1127,7 +1127,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		hello.Features = append(hello.Features, "tunnel-direct")
 	}
 	if s.files != nil {
-		hello.Features = append(hello.Features, "file-upload", "preview-run", "preview-open")
+		hello.Features = append(hello.Features, "file-upload", "preview-run", "preview-open", "git-blame")
 	}
 	if s.svc != nil && s.svc.HasHistory() {
 		hello.Features = append(hello.Features, "input-history")

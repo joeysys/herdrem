@@ -125,6 +125,16 @@ type GitLogResult struct {
 	ReqID   string      `json:"req_id,omitempty"` // echoed from the matching GitLog
 }
 
+// GitBlameResult carries `git blame` text for the committed HEAD version
+// of a previewed file.
+type GitBlameResult struct {
+	Type      string `json:"type"` // "git_blame_result"
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+	ReqID     string `json:"req_id"`
+}
+
 // GitLogViewResult carries the log view's text.
 type GitLogViewResult struct {
 	Type      string `json:"type"` // "git_log_view_result"
@@ -319,6 +329,15 @@ type GitLogView struct {
 	Graph   bool   `json:"graph,omitempty"`
 	All     bool   `json:"all,omitempty"`
 	ReqID   string `json:"req_id,omitempty"`
+}
+
+// GitBlame requests `git blame` for a file path (feature "git-blame").
+// Path must be absolute; blame runs against HEAD, not the worktree.
+type GitBlame struct {
+	Type  string `json:"type"` // "git_blame"
+	Path  string `json:"path"`
+	Host  string `json:"host,omitempty"`
+	ReqID string `json:"req_id"`
 }
 
 // AgentEvent is an optional push event.
