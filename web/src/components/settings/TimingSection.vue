@@ -127,7 +127,7 @@ h3 {
   background: var(--term-bg); border: 1px solid var(--border); border-radius: var(--radius);
   color: var(--term-fg); padding: 9px 11px; outline: none;
 }
-.ts-num:focus { border-color: rgba(96,165,250,.5); }
+.ts-num:focus { border-color: var(--blue-border, rgba(96,165,250,.5)); }
 .ts-fold {
   display: flex; align-items: center; justify-content: space-between; width: 100%;
   background: none; border: none; padding: 0; cursor: pointer; text-align: left;
@@ -139,9 +139,9 @@ h3 {
 .t-hint { font-size: var(--text-2xs); color: var(--faint); flex: 1; min-width: 200px; }
 .ts-save {
   margin-top: 7px; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
-  color: #06281a; background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
+  color: var(--on-green, #06281a); background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
   padding: 6px 16px; transition: background 0.15s, opacity 0.15s;
 }
-.ts-save:disabled { opacity: 0.55; }
+.ts-save:disabled { opacity: var(--disabled-opacity, 0.55); border-style: var(--disabled-bs, solid); }
 .ts-save.err { background: var(--red); border-color: var(--red); color: #fff; }
 </style>

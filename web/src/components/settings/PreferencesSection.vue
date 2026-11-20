@@ -380,15 +380,15 @@ function clearStale() {
   background: var(--term-bg); border: 1px solid var(--border); border-radius: var(--radius);
   color: var(--term-fg); padding: 9px 11px; outline: none; resize: vertical;
 }
-.ps-edit:focus { border-color: rgba(96,165,250,.5); }
+.ps-edit:focus { border-color: var(--blue-border, rgba(96,165,250,.5)); }
 .ps-save {
   margin-top: 7px; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
-  color: #06281a; background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
+  color: var(--on-green, #06281a); background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
   padding: 6px 16px; transition: background 0.15s, opacity 0.15s;
 }
-.ps-save:disabled { opacity: 0.55; }
+.ps-save:disabled { opacity: var(--disabled-opacity, 0.55); border-style: var(--disabled-bs, solid); }
 .ps-save.err { background: var(--red); border-color: var(--red); color: #fff; }
-.ps-clear { font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--amber); background: var(--amber-soft); border: 1px solid rgba(251,191,36,.4); border-radius: var(--radius); padding: 3px 10px; }
+.ps-clear { font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--amber); background: var(--amber-soft); border: 1px solid var(--amber-border, rgba(251,191,36,.4)); border-radius: var(--radius); padding: 3px 10px; }
 .ps-empty { color: var(--faint); font-size: var(--text-sm); padding: 8px 0; }
 
 .ov-item {
@@ -396,7 +396,7 @@ function clearStale() {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 7px 11px; margin-bottom: 6px;
 }
-.ov-item.stale { opacity: 0.55; border-style: dashed; }
+.ov-item.stale { opacity: var(--disabled-opacity, 0.55); border-style: dashed; }
 .ov-key { flex: 1; min-width: 0; font-size: var(--text-2xs); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ov-agent { font-size: var(--text-2xs); color: var(--green); flex-shrink: 0; }
 .ov-clear { color: var(--muted); background: none; border: none; font-size: var(--text-md); }

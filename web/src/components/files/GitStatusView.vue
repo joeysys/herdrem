@@ -507,7 +507,7 @@ function clearCmd() {
   color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 3px 9px;
 }
 .gs-btn:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
-.gs-btn:disabled, .gs-mini:disabled { opacity: 0.4; }
+.gs-btn:disabled, .gs-mini:disabled { opacity: var(--disabled-opacity, 0.4); border-style: var(--disabled-bs, solid); }
 /* Narrow screens: keep the header to two add buttons — "add selected"
    yields to "add modified" until a box is ticked, then swaps in. */
 @media (max-width: 899px) {
@@ -520,19 +520,19 @@ function clearCmd() {
   width: 100%; resize: vertical; font-size: var(--text-xs); color: var(--term-fg); background: var(--term-bg);
   border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; outline: none;
 }
-.gs-msg:focus { border-color: rgba(96, 165, 250, 0.5); }
+.gs-msg:focus { border-color: var(--blue-border, rgba(96, 165, 250, 0.5)); }
 .gs-commit-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .gs-commit-btn {
   align-self: flex-start; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
-  color: #06281a; background: var(--green); border: 1px solid var(--green); border-radius: var(--radius); padding: 6px 16px;
+  color: var(--on-green, #06281a); background: var(--green); border: 1px solid var(--green); border-radius: var(--radius); padding: 6px 16px;
 }
-.gs-commit-btn:disabled { opacity: 0.45; }
+.gs-commit-btn:disabled { opacity: var(--disabled-opacity, 0.45); border-style: var(--disabled-bs, solid); }
 .gs-note { margin: 0; color: var(--faint); font-size: var(--text-2xs); line-height: 1.5; }
 .gs-note code { color: var(--text-dim); word-break: break-all; }
 .gs-link { align-self: flex-start; background: none; border: none; padding: 0; color: var(--blue); font-size: var(--text-2xs); text-decoration: underline; }
 .gs-outcome { border-radius: var(--radius); padding: 8px 10px; font-size: var(--text-xs); border: 1px solid var(--border); }
-.gs-outcome.ok { border-color: rgba(52, 211, 153, 0.5); background: var(--green-soft); }
-.gs-outcome.err { border-color: rgba(248, 113, 113, 0.5); background: var(--red-soft); }
+.gs-outcome.ok { border-color: var(--green-border, rgba(52, 211, 153, 0.5)); background: var(--green-soft); }
+.gs-outcome.err { border-color: var(--red-border, rgba(248, 113, 113, 0.5)); background: var(--red-soft); }
 .gs-output { margin: 6px 0 0; max-height: 30vh; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: var(--text-2xs); color: var(--text-dim); }
 .gs-cmd-edit summary { cursor: pointer; color: var(--muted); font-family: var(--font-mono); font-size: var(--text-2xs); }
 .gs-cmd-row { display: flex; gap: 6px; margin: 8px 0 6px; }
@@ -540,5 +540,5 @@ function clearCmd() {
   flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--term-fg); background: var(--term-bg);
   border: 1px solid var(--border); border-radius: var(--radius); padding: 5px 8px; outline: none;
 }
-.gs-cmd-input:focus { border-color: rgba(96, 165, 250, 0.5); }
+.gs-cmd-input:focus { border-color: var(--blue-border, rgba(96, 165, 250, 0.5)); }
 </style>

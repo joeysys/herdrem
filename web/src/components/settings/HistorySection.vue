@@ -99,12 +99,12 @@ h3 {
 .hs-clear {
   font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: 600;
   color: var(--red); background: transparent;
-  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent); border-radius: var(--radius);
+  border: 1px solid var(--red-border, color-mix(in srgb, var(--red) 40%, transparent)); border-radius: var(--radius);
   padding: 6px 12px; cursor: pointer; transition: background 0.15s, color 0.15s;
 }
 .hs-clear:hover:not(:disabled) { background: var(--red-soft); }
 .hs-clear.confirm { color: #fff; background: var(--red); border-color: var(--red); }
-.hs-clear:disabled { color: var(--faint); border-color: var(--border); opacity: 0.6; cursor: not-allowed; }
+.hs-clear:disabled { color: var(--faint); border-color: var(--border); opacity: var(--disabled-opacity, 0.6); border-style: var(--disabled-bs, solid); cursor: not-allowed; }
 
 .hs-toggle {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

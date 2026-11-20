@@ -244,14 +244,14 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
 }
 .tp-close:hover { color: var(--text); }
 .tp-warn-banner {
-  background: rgba(251, 191, 36, 0.15); border-bottom: 1px solid rgba(251, 191, 36, 0.3);
+  background: var(--amber-soft, rgba(251, 191, 36, 0.15)); border-bottom: 1px solid var(--amber-border, rgba(251, 191, 36, 0.3));
   color: var(--amber); padding: 10px 16px; font-size: var(--text-xs); font-family: var(--font-mono); line-height: 1.5;
 }
 
 .tp-danger-note {
   margin: 0; padding: 8px 10px; border-radius: 6px;
-  background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
-  color: #fca5a5; font-size: var(--text-2xs); line-height: 1.5;
+  background: var(--red-soft, rgba(239, 68, 68, 0.12)); border: 1px solid var(--red-border, rgba(239, 68, 68, 0.35));
+  color: var(--toast-blocked-fg, #fca5a5); font-size: var(--text-2xs); line-height: 1.5;
 }
 .tp-danger-note code { font-family: var(--font-mono); }
 
@@ -272,10 +272,10 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
 .tp-field input:focus, .tp-field select:focus { border-color: var(--blue); }
 .tp-submit-btn {
   font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
-  color: #06281a; background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
+  color: var(--on-green, #06281a); background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
   padding: 8px 16px; white-space: nowrap; height: 33px; cursor: pointer;
 }
-.tp-submit-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.tp-submit-btn:disabled { opacity: var(--disabled-opacity, 0.5); border-style: var(--disabled-bs, solid); cursor: not-allowed; }
 .tp-pending { margin: 0; font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--muted); }
 .tp-pending[data-outcome='failed'], .tp-pending[data-outcome='unconfirmed'] { color: var(--red); }
 
@@ -286,7 +286,7 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 14px; display: flex; flex-direction: column; gap: 10px;
 }
-.tp-card.error { border-color: rgba(248, 113, 113, 0.4); }
+.tp-card.error { border-color: var(--red-border, rgba(248, 113, 113, 0.4)); }
 .tp-card-head { display: flex; align-items: center; justify-content: space-between; }
 .tp-card-info { display: flex; align-items: center; gap: 8px; }
 .tp-status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
@@ -306,7 +306,7 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
   display: flex; align-items: center; gap: 8px; background: var(--term-bg);
   border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px; font-size: var(--text-xs);
 }
-.tp-url { flex: 1; min-width: 0; color: #38bdf8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tp-url { flex: 1; min-width: 0; color: var(--sky-fg, #38bdf8); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tp-icon-btn { color: var(--muted); font-size: var(--text-xs); text-decoration: none; padding: 2px 6px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); cursor: pointer; }
 .tp-icon-btn:hover { color: var(--text); }
 
@@ -316,7 +316,7 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
 
 .tp-card-actions { display: flex; justify-content: flex-end; }
 .tp-action-btn { font-family: var(--font-mono); font-size: var(--text-xs); padding: 5px 12px; border-radius: var(--radius); cursor: pointer; }
-.tp-action-btn.primary { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); }
+.tp-action-btn.primary { background: var(--sky-bg, rgba(56, 189, 248, 0.15)); color: var(--sky-fg, #38bdf8); border: 1px solid var(--blue-border, rgba(56, 189, 248, 0.4)); }
 .tp-action-btn.primary:hover { background: rgba(56, 189, 248, 0.25); }
 
 /* Embedded Preview Modal */

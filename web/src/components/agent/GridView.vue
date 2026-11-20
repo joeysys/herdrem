@@ -176,13 +176,13 @@ function tone(payload: string, label?: string): 'yes' | 'no' | 'neutral' {
 .g-card {
   position: relative; overflow: hidden;
   display: flex; flex-direction: column;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  background: var(--surface); border: var(--ui-bw, 1px) solid var(--border); border-radius: var(--radius-lg);
   cursor: pointer;
   transition: transform 0.15s, border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 .g-card:hover { transform: translateY(-2px); border-color: var(--border-strong); background: var(--surface-2); box-shadow: var(--shadow-2); }
 .g-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--faint); }
-.g-card.blocked { border-color: rgba(248,113,113,.4); }
+.g-card.blocked { border-color: var(--red-border, rgba(248,113,113,.4)); }
 .g-card.blocked::before { background: var(--red); }
 .g-card.working::before { background: var(--orange); }
 .g-card.done::before { background: var(--green); }
@@ -209,14 +209,14 @@ function tone(payload: string, label?: string): 'yes' | 'no' | 'neutral' {
 .g-actions { display: flex; gap: 6px; padding: 9px 12px 11px; flex-wrap: wrap; }
 .g-btn {
   font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
-  padding: 5px 12px; border-radius: var(--radius); border: 1px solid;
+  padding: 5px 12px; border-radius: var(--radius); border: var(--ui-bw, 1px) solid;
   transition: transform 0.1s, filter 0.15s;
 }
 .g-btn:active { transform: scale(0.94); }
-.g-btn.yes { color: #06281a; background: var(--green); border-color: var(--green); }
-.g-btn.no { color: var(--red); background: transparent; border-color: rgba(248,113,113,.5); }
+.g-btn.yes { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); }
+.g-btn.no { color: var(--red); background: transparent; border-color: var(--red-border, rgba(248,113,113,.5)); }
 .g-btn.neutral { color: var(--text-dim); background: var(--surface-2); border-color: var(--border-strong); }
-.g-btn.sticky { box-shadow: 0 0 0 2px rgba(251,191,36,.3); border-style: dashed; }
+.g-btn.sticky { box-shadow: 0 0 0 2px var(--amber-border, rgba(251,191,36,.3)); border-style: dashed; }
 
 .g-card.just-done { animation: done-flash 1.5s ease both; }
 @keyframes done-flash {

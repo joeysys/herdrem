@@ -519,6 +519,12 @@ watch(isEink, () => {
 });
 
 const splitMode = computed(() => isDesktop.value && view.value === 'term' && activePaneId.value !== '');
+const listPaneEl = ref<HTMLElement | null>(null);
+const swUpdateEl = ref<HTMLElement | null>(null);
+const termUnderlayEls = computed<HTMLElement[]>(() => [
+  ...(splitMode.value && listPaneEl.value ? [listPaneEl.value] : []),
+  ...(swUpdateEl.value ? [swUpdateEl.value] : []),
+]);
 // The docked/float state is the user's choice, toggled only via the directory
 // header dock button. directoryOverPreview controls layering (mobile z-index,
 // breadcrumb visibility) but never forces float — opening the directory from
@@ -1323,6 +1329,7 @@ onUnmounted(() => {
       <div v-if="view === 'term' && !splitMode" class="term-wrap" @click="onTermAreaClick">
         <TermView
           :pane-id="activePaneId"
+          :underlay-els="termUnderlayEls"
           @back="goBackFromTerm"
           @open-file="onOpenFile"
           @edit-commands="onEditCommands"
@@ -1333,6 +1340,7 @@ onUnmounted(() => {
       <!-- Agent list: sidebar in split mode, standalone on mobile/list view -->
       <div
         v-if="splitMode || view !== 'term'"
+        ref="listPaneEl"
         :class="splitMode ? 'split-list' : 'list-wrap'"
         @click="
           showRelaySwitch = false;
@@ -1500,6 +1508,7 @@ onUnmounted(() => {
         <TermView
           :key="activePaneId"
           :pane-id="activePaneId"
+          :underlay-els="termUnderlayEls"
           @back="closeTerminal"
           @open-file="onOpenFile"
           @open-settings="showSettings = true"
@@ -1528,7 +1537,7 @@ onUnmounted(() => {
       </div>
     </main>
 
-    <div v-if="needRefresh && !updateDismissed" class="sw-update" role="status">
+    <div v-if="needRefresh && !updateDismissed" ref="swUpdateEl" class="sw-update" role="status">
       <span>new version available</span>
       <button class="sw-update-go" type="button" @click="updateServiceWorker()">update &amp; reload</button>
       <button
@@ -1705,7 +1714,7 @@ onUnmounted(() => {
   font-size: var(--text-2xs);
   color: var(--text-dim);
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   border-radius: 999px;
   padding: 4px 11px;
   max-width: 200px;
@@ -1728,7 +1737,7 @@ onUnmounted(() => {
 }
 .relay-chip.connected {
   color: var(--green);
-  border-color: rgba(52, 211, 153, 0.35);
+  border-color: var(--green-border, rgba(52, 211, 153, 0.35));
   background: var(--green-soft);
 }
 .relay-chip.connected .rc-dot {
@@ -1736,7 +1745,7 @@ onUnmounted(() => {
 }
 .relay-chip.connecting {
   color: var(--orange);
-  border-color: rgba(251, 146, 60, 0.35);
+  border-color: var(--orange-border, rgba(251, 146, 60, 0.35));
   background: var(--orange-soft);
 }
 .relay-chip.connecting .rc-dot {
@@ -1845,15 +1854,15 @@ onUnmounted(() => {
   font-size: var(--text-md);
   color: var(--muted);
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   border-radius: var(--radius);
 }
 .top-icon:hover {
   color: var(--text);
 }
 .top-icon.has-badge {
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.35);
+  color: var(--sky-fg, #38bdf8);
+  border-color: var(--blue-border, rgba(56, 189, 248, 0.35));
 }
 
 .head-actions {
@@ -1872,13 +1881,13 @@ onUnmounted(() => {
   place-items: center;
   color: var(--muted);
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   border-radius: var(--radius);
   font-size: var(--text-sm);
 }
 .vm-toggle button.on {
   color: var(--blue);
-  border-color: rgba(96, 165, 250, 0.5);
+  border-color: var(--blue-border, rgba(96, 165, 250, 0.5));
   background: var(--blue-soft);
 }
 .todo-manager-trigger {
@@ -1886,7 +1895,7 @@ onUnmounted(() => {
 }
 .todo-manager-trigger:hover {
   color: var(--green);
-  border-color: rgba(52, 211, 153, 0.5);
+  border-color: var(--green-border, rgba(52, 211, 153, 0.5));
 }
 
 .host {
@@ -1994,7 +2003,7 @@ onUnmounted(() => {
   font-size: var(--text-xs);
   color: var(--text);
   background: var(--surface-2);
-  border: 1px solid var(--border-strong);
+  border: var(--ui-bw, 1px) solid var(--border-strong);
   border-radius: 999px;
   padding: 8px 16px;
   box-shadow: var(--shadow-2);
@@ -2005,16 +2014,16 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 .toast.blocked {
-  border-color: rgba(248, 113, 113, 0.5);
-  color: #ffd9d9;
+  border-color: var(--red-border, rgba(248, 113, 113, 0.5));
+  color: var(--toast-blocked-fg, #ffd9d9);
 }
 .toast.done {
-  border-color: rgba(52, 211, 153, 0.5);
-  color: #c9f5e3;
+  border-color: var(--green-border, rgba(52, 211, 153, 0.5));
+  color: var(--toast-done-fg, #c9f5e3);
 }
 .toast.exit-toast {
-  border-color: rgba(251, 191, 36, 0.5);
-  color: #fde68a;
+  border-color: var(--amber-border, rgba(251, 191, 36, 0.5));
+  color: var(--toast-warn-fg, #fde68a);
 }
 /* In-flow bottom bar inside .app (flex column): it takes layout space below
    .main so it can never cover the terminal input row, unlike the floating
@@ -2144,7 +2153,7 @@ onUnmounted(() => {
   font-family: var(--font-mono);
   outline: none;
 }
-.relay-auth-input:focus { border-color: rgba(96,165,250,.5); }
+.relay-auth-input:focus { border-color: var(--blue-border, rgba(96,165,250,.5)); }
 .relay-token-toggle {
   align-self: flex-end;
   color: var(--blue);

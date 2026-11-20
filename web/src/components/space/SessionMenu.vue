@@ -269,7 +269,7 @@ function submitRemove(force: boolean) {
   padding: 8px 10px;
   cursor: pointer;
 }
-.session-sheet button:disabled { opacity: 0.45; cursor: not-allowed; }
+.session-sheet button:disabled { opacity: var(--disabled-opacity, 0.45); cursor: not-allowed; }
 .session-title { margin: 0; font-size: var(--text-md); }
 .session-label { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-sm); }
 .session-label input, .session-label select {

@@ -209,8 +209,7 @@
 
 /* Shared light-ground terminal & code syntax palette (WCAG AA >= 4.5:1 on white) */
 [data-theme='light'],
-[data-theme='modern-light'],
-[data-theme='e-ink-color'] {
+[data-theme='modern-light'] {
   --blocked-name: #991b1b;
   --ansi-0: #1c2330; --ansi-1: #b91c1c; --ansi-2: #15803d; --ansi-3: #92400e;
   --ansi-4: #1d4ed8; --ansi-5: #86198f; --ansi-6: #0e7490; --ansi-7: #475569;
@@ -235,24 +234,24 @@
 [data-theme='e-ink'] {
   --bg: #ffffff; --bg-deep: #ffffff; --surface: #ffffff; --surface-2: #f5f5f5; --surface-3: #eaeaea;
   --border: #000000; --border-strong: #000000;
-  --text: #000000; --text-dim: #1a1a1a; --muted: #333333; --faint: #555555;
+  --text: #000000; --text-dim: #000000; --muted: #141414; --faint: #2a2a2a;
   --green: #000000; --red: #000000; --orange: #000000; --blue: #000000; --amber: #000000;
   --green-soft: #e8e8e8; --red-soft: #e0e0e0;
   --orange-soft: #e8e8e8; --blue-soft: #e8e8e8; --amber-soft: #e8e8e8;
-  --term-bg: #ffffff; --term-fg: #000000; --term-dim: #444444;
+  --term-bg: #ffffff; --term-fg: #000000; --term-dim: #262626;
   --blocked-name: #000000;
-  --ansi-0: #000000; --ansi-1: #000000; --ansi-2: #1a1a1a; --ansi-3: #222222;
-  --ansi-4: #000000; --ansi-5: #1a1a1a; --ansi-6: #222222; --ansi-7: #333333;
-  --ansi-8: #444444; --ansi-9: #000000; --ansi-10: #1a1a1a; --ansi-11: #222222;
-  --ansi-12: #000000; --ansi-13: #1a1a1a; --ansi-14: #222222; --ansi-15: #000000;
-  --syn-comment: #444444;
+  --ansi-0: #000000; --ansi-1: #000000; --ansi-2: #141414; --ansi-3: #1f1f1f;
+  --ansi-4: #000000; --ansi-5: #141414; --ansi-6: #1f1f1f; --ansi-7: #1f1f1f;
+  --ansi-8: #262626; --ansi-9: #000000; --ansi-10: #141414; --ansi-11: #1f1f1f;
+  --ansi-12: #000000; --ansi-13: #141414; --ansi-14: #1f1f1f; --ansi-15: #000000;
+  --syn-comment: #262626;
   --syn-keyword: #000000;
-  --syn-type: #1a1a1a;
-  --syn-string: #222222;
-  --syn-diff-string: #222222;
-  --syn-number: #222222;
+  --syn-type: #141414;
+  --syn-string: #1f1f1f;
+  --syn-diff-string: #1f1f1f;
+  --syn-number: #1f1f1f;
   --syn-title: #000000;
-  --syn-var: #1a1a1a;
+  --syn-var: #141414;
   --syn-regexp: #000000;
   --diff-add-bg: #f0f0f0;
   --diff-del-bg: #e6e6e6;
@@ -261,26 +260,74 @@
   --shadow-1: none; --shadow-2: none; --drawer-shadow: none;
   --glass: none; --backdrop-blur: none;
   --topbar-bg: #ffffff;
+  --ui-bw: 1.5px;
+  --disabled-bs: dashed;
+  --disabled-opacity: 0.65;
+  --on-green: #ffffff;
+  --green-border: #000000; --red-border: #000000; --blue-border: #000000;
+  --orange-border: #000000; --amber-border: #000000;
+  --sky-fg: #000000; --sky-bg: var(--blue-soft);
+  --toast-blocked-fg: #000000; --toast-done-fg: #000000; --toast-warn-fg: #000000;
+  --code-target-bg: var(--amber-soft); --code-sel-bg: var(--blue-soft);
 }
 
 /* e-ink-color — Kaleido / Gallery-class color e-paper.
-   Pure white background and opaque quantized fills avoid 4-bit CFA dithering;
-   deeper ink hues and 1.5px borders compensate for passive CFA reflectance. */
+   Pure R=G=B neutral skeleton engages 300 PPI black microcapsules without CFA
+   subpixel dithering; high-saturation deep chromatic tokens (>= 8.8:1 on white)
+   and 500/600 stroke weights compensate for passive CFA light absorption. */
 [data-theme='e-ink-color'] {
   --bg: #ffffff; --bg-deep: #eeeeee; --surface: #ffffff; --surface-2: #eeeeee; --surface-3: #dddddd;
-  --border: #94a3b8; --border-strong: #64748b;
-  --text: #0f172a; --text-dim: #1e293b; --muted: #475569; --faint: #64748b;
-  --green: #0f7b52; --red: #b91c1c; --orange: #b45309; --blue: #1d4ed8; --amber: #92400e;
+  --border: #2a2a2a; --border-strong: #000000;
+  --text: #000000; --text-dim: #111111; --muted: #1f1f1f; --faint: #2a2a2a;
+  --green: #005522; --red: #940000; --orange: #7d2d00; --blue: #0038a8; --amber: #732d00;
   --green-soft: #eef7f2; --red-soft: #fdeeee;
   --orange-soft: #fdf3e7; --blue-soft: #edf2fd; --amber-soft: #fef6e6;
-  --term-bg: #ffffff; --term-fg: #0f172a; --term-dim: #475569;
+  --term-bg: #ffffff; --term-fg: #000000; --term-dim: #242424;
+  --blocked-name: #7f0000;
+  --ansi-0: #000000; --ansi-1: #8f0000; --ansi-2: #005221; --ansi-3: #732d00;
+  --ansi-4: #0038a8; --ansi-5: #6b007b; --ansi-6: #004d5c; --ansi-7: #1a1a1a;
+  --ansi-8: #262626; --ansi-9: #990000; --ansi-10: #005623; --ansi-11: #7d2d00;
+  --ansi-12: #003eb3; --ansi-13: #7a008c; --ansi-14: #005060; --ansi-15: #000000;
+  --syn-comment: #262626;
+  --syn-keyword: #6b007b;
+  --syn-type: #004d5c;
+  --syn-string: #7a2900;
+  --syn-diff-string: #005522;
+  --syn-number: #005522;
+  --syn-title: #0038a8;
+  --syn-var: #004e66;
+  --syn-regexp: #940000;
+  --syn-weight: 600;
   --diff-add-bg: #eef7f2; --diff-del-bg: #fdeeee;
+  --diff-add-ln: #005522; --diff-del-ln: #940000;
   --shadow-1: none; --shadow-2: none; --drawer-shadow: none;
   --glass: none; --backdrop-blur: none;
   --topbar-bg: #ffffff;
+  --ui-bw: 1.5px;
+  --disabled-bs: dashed;
+  --disabled-opacity: 0.65;
+  --on-green: #ffffff;
+  --green-border: var(--green); --red-border: var(--red); --blue-border: var(--blue);
+  --orange-border: var(--orange); --amber-border: var(--amber);
+  --sky-fg: var(--blue); --sky-bg: var(--blue-soft);
+  --toast-blocked-fg: var(--red); --toast-done-fg: var(--green); --toast-warn-fg: var(--amber);
+  --code-target-bg: var(--amber-soft); --code-sel-bg: var(--blue-soft);
 }
 
-/* Shared e-paper refresh & crisp border profile */
+/* Shared e-paper refresh, ink density & crisp border profile */
+[data-theme='e-ink'] body,
+[data-theme='e-ink-color'] body {
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+}
+:where([data-theme='e-ink'], [data-theme='e-ink-color']) :where(body, button, input, textarea, select) {
+  font-weight: 500;
+}
+[data-theme='e-ink'] ::placeholder,
+[data-theme='e-ink-color'] ::placeholder {
+  color: var(--faint);
+  opacity: 1;
+}
 [data-theme='e-ink'] body::before,
 [data-theme='e-ink'] body::after,
 [data-theme='e-ink-color'] body::before,
@@ -297,25 +344,14 @@
 [data-theme='e-ink-color'] .term-input .approve-bar { background: var(--red-soft); }
 [data-theme='e-ink'] .term-view .term-loading .bar,
 [data-theme='e-ink-color'] .term-view .term-loading .bar { background: var(--surface-2); }
-[data-theme='e-ink'] .agent-card,
-[data-theme='e-ink-color'] .agent-card,
-[data-theme='e-ink'] .relay-chip,
-[data-theme='e-ink-color'] .relay-chip,
-[data-theme='e-ink'] .top-icon,
-[data-theme='e-ink-color'] .top-icon,
-[data-theme='e-ink'] .vm-toggle button,
-[data-theme='e-ink-color'] .vm-toggle button { border-width: 1.5px; }
 [data-theme='e-ink'] .status-badge,
 [data-theme='e-ink-color'] .status-badge,
 [data-theme='e-ink'] .g-badge,
-[data-theme='e-ink-color'] .g-badge,
-[data-theme='e-ink'] .pr-status,
-[data-theme='e-ink-color'] .pr-status { font-weight: 700; border-width: 1.5px; }
+[data-theme='e-ink-color'] .g-badge { font-weight: 700; }
+[data-theme='e-ink-color'] mark.term-hit:not(.active) { background: var(--amber-soft); color: #000000; outline: 1px solid var(--orange); }
 [data-theme='e-ink-color'] mark.term-hit.active { background: var(--orange); color: #ffffff; }
 
 [data-theme='e-ink'] .topbar { background: #ffffff; }
 [data-theme='e-ink'] .agent-card.blocked { background: #f0f0f0; }
-[data-theme='e-ink'] .status-badge,
-[data-theme='e-ink'] .g-badge,
-[data-theme='e-ink'] .pr-status { border-color: #000; }
+[data-theme='e-ink'] mark.term-hit:not(.active) { background: #e6e6e6; color: #000000; outline: 1px solid #000000; }
 [data-theme='e-ink'] mark.term-hit.active { background: #000000; color: #ffffff; outline-color: #000000; }

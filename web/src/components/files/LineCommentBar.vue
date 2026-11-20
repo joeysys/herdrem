@@ -118,12 +118,13 @@ onMounted(() => {
   font-size: var(--text-2xs);
   color: var(--text);
   background: var(--blue-soft);
-  border: 1px solid rgba(96, 165, 250, 0.4);
+  border: 1px solid var(--blue-border, rgba(96, 165, 250, 0.4));
   border-radius: var(--radius);
   padding: 4px 10px;
 }
 .lcb-send:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity, 0.45);
+  border-style: var(--disabled-bs, solid);
   cursor: not-allowed;
 }
 .lcb-close {

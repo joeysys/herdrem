@@ -1,6 +1,13 @@
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import AnsiStream from './AnsiStream.vue'
+import { useTheme } from '../../composables/useTheme'
+
+afterEach(async () => {
+  useTheme().setTheme('dark')
+  await nextTick()
+})
 
 describe('AnsiStream', () => {
   it('renders ansi color as styled span', () => {
@@ -76,5 +83,71 @@ describe('AnsiStream search highlight', () => {
     const w = mount(AnsiStream, { props: { raw: 'plain' } })
     await w.setProps({ raw: 'plain more' })
     expect(w.emitted('hits')).toBeUndefined()
+  })
+})
+
+describe('AnsiStream theme font-weight & font-load remeasurement', () => {
+  it('re-measures character width when switching theme or when document.fonts finishes loading', async () => {
+    const handlers: { ready?: () => void } = {}
+    let fontLoaded = false
+    const origFonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        ready: Promise.resolve(),
+        addEventListener: vi.fn((ev: string, cb: () => void) => {
+          if (ev === 'loadingdone') handlers.ready = cb
+        }),
+        removeEventListener: vi.fn(),
+      },
+    })
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).classList?.contains('ansi-stream') ? 150 : 0
+      },
+    })
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === 'SPAN' && this.textContent === 'M'.repeat(50)) {
+        const isEinkDom = document.documentElement.dataset.theme === 'e-ink'
+        const perChar = fontLoaded ? 10 : isEinkDom ? 8 : 6
+        return { width: perChar * 50, height: 16, top: 0, left: 0, right: perChar * 50, bottom: 16, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      return { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+    })
+
+    try {
+      useTheme().setTheme('dark')
+      await nextTick()
+      const sep = '─'.repeat(40)
+      const w = mount(AnsiStream, { props: { raw: sep }, attachTo: document.body })
+      await nextTick()
+      await Promise.resolve()
+      await nextTick()
+      // (150 - 30) / 6 = 20 chars in dark mode
+      expect(w.text().length).toBe(20)
+
+      // Switch to e-ink without changing raw or zoom -> charWidth becomes 8 -> (150 - 30) / 8 = 15 chars
+      useTheme().setTheme('e-ink')
+      await nextTick()
+      await nextTick()
+      expect(w.text().length).toBe(15)
+
+      // Delayed webfont load completes -> charWidth becomes 10 -> (150 - 30) / 10 = 12 chars
+      fontLoaded = true
+      handlers.ready?.()
+      await nextTick()
+      expect(w.text().length).toBe(12)
+
+      w.unmount()
+    } finally {
+      rectSpy.mockRestore()
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth)
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth
+      if (origFonts) Object.defineProperty(document, 'fonts', origFonts)
+      else delete (document as { fonts?: unknown }).fonts
+    }
   })
 })

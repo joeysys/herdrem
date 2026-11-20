@@ -258,8 +258,8 @@ onMounted(() => {
 .tm-close { width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; padding: 0; line-height: 1; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); font-size: var(--text-lg); }
 .tm-add { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); }
 .tm-add textarea { grid-column: 1 / -1; }
-.tm-add button { color: #06281a; background: var(--green); border-color: var(--green); font-weight: 700; }
-.tm-add button:disabled { opacity: .4; }
+.tm-add button { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); font-weight: 700; }
+.tm-add button:disabled { opacity: var(--disabled-opacity, .4); border-style: var(--disabled-bs, solid); }
 .tm-list { flex: 1; overflow: auto; padding: 12px; }
 .tm-empty { padding: 30px; text-align: center; color: var(--faint); }
 .tm-group { margin-bottom: 18px; }
@@ -275,6 +275,6 @@ onMounted(() => {
 .tm-actions select { min-width: 0; flex: 1; }
 textarea, select, button { color: var(--text-dim); background: var(--term-bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 7px 9px; font: var(--text-xs) var(--font-mono); }
 textarea { width: 100%; resize: vertical; }
-textarea:focus, select:focus { outline: none; border-color: rgba(96,165,250,.5); }
-.danger:hover { color: var(--red); border-color: rgba(248,113,113,.5); }
+textarea:focus, select:focus { outline: none; border-color: var(--blue-border, rgba(96,165,250,.5)); }
+.danger:hover { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.5)); }
 </style>

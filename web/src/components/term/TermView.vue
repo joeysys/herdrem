@@ -34,7 +34,16 @@ import TodoPanel from '../todo/TodoPanel.vue'
 import TermIcon from './TermIcon.vue'
 import type { TodoBinding } from '../../api/types'
 
-const props = defineProps<{ paneId: string }>()
+const props = withDefaults(
+  defineProps<{
+    paneId: string
+    underlayEls?: HTMLElement[]
+    underlayOverlap?: boolean
+  }>(),
+  {
+    underlayOverlap: undefined,
+  },
+)
 const emit = defineEmits<{
   back: []
   openFile: [payload: { path: string; line: number | null; paneId: string }]
@@ -79,6 +88,57 @@ const subTitle = computed(() => {
 
 const scrollEl = ref<HTMLElement | null>(null)
 const zoom = useTermZoom(scrollEl)
+
+function rectsOverlap(a: DOMRect, b: DOMRect): boolean {
+  return (
+    Math.min(a.right, b.right) > Math.max(a.left, b.left) &&
+    Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top)
+  )
+}
+
+const measuredUnderlayOverlap = ref(false)
+let underlayResizeObserver: ResizeObserver | null = null
+
+function updateUnderlayOverlap() {
+  if (!term.fullscreen || !scrollEl.value) {
+    measuredUnderlayOverlap.value = false
+    return
+  }
+  const els = props.underlayEls
+  if (!els || els.length === 0) {
+    measuredUnderlayOverlap.value = false
+    return
+  }
+  const scrollRect = scrollEl.value.getBoundingClientRect()
+  measuredUnderlayOverlap.value = els.some(
+    (el) => el.isConnected && rectsOverlap(scrollRect, el.getBoundingClientRect()),
+  )
+}
+
+function syncUnderlayObserver() {
+  underlayResizeObserver?.disconnect()
+  if (!term.fullscreen || typeof ResizeObserver === 'undefined') return
+  underlayResizeObserver = new ResizeObserver(() => {
+    updateUnderlayOverlap()
+  })
+  if (scrollEl.value) underlayResizeObserver.observe(scrollEl.value)
+  for (const el of props.underlayEls ?? []) {
+    if (el.isConnected) underlayResizeObserver.observe(el)
+  }
+}
+
+const effectiveUnderlayOverlap = computed(() =>
+  props.underlayOverlap !== undefined ? props.underlayOverlap : measuredUnderlayOverlap.value,
+)
+
+watch(
+  [() => term.fullscreen, resolvedTheme, () => props.underlayEls],
+  () => {
+    syncUnderlayObserver()
+    updateUnderlayOverlap()
+  },
+  { flush: 'post' },
+)
 
 // Render only the tail of the pane content instead of the full 500-line read.
 // Full reads can be ~100KB of ANSI producing thousands of styled spans; on a
@@ -841,6 +901,9 @@ onMounted(() => {
     zoom.bind(scrollEl.value)
     watchScrollerSize(scrollEl.value)
   }
+  syncUnderlayObserver()
+  updateUnderlayOverlap()
+  window.addEventListener('resize', updateUnderlayOverlap)
   window.addEventListener('keydown', onScrollKey, true)
   if (!document.hidden) startPoll()
   document.addEventListener('visibilitychange', onVisibility)
@@ -879,6 +942,8 @@ onUnmounted(() => {
   stopPoll()
   if (scrollEl.value) zoom.unbind(scrollEl.value)
   scrollResize?.disconnect()
+  underlayResizeObserver?.disconnect()
+  window.removeEventListener('resize', updateUnderlayOverlap)
   window.removeEventListener('keydown', onScrollKey, true)
   document.removeEventListener('click', closeMenu)
   document.removeEventListener('visibilitychange', onVisibility)
@@ -1005,6 +1070,8 @@ onUnmounted(() => {
             :valid-paths="pane?.valid_paths"
             :highlight="searchOpen ? appliedQuery : ''"
             :zoom="zoom.zoom.value"
+            :fullscreen="term.fullscreen"
+            :underlay-overlap="effectiveUnderlayOverlap"
             @open-file="onOpenFile"
             @hits="onHits"
           >
@@ -1119,7 +1186,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: var(--ui-bw, 1px) solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
   position: relative;
@@ -1131,7 +1198,7 @@ onUnmounted(() => {
   line-height: 1;
   color: var(--muted);
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   border-radius: var(--radius);
   width: 32px;
   height: 32px;
@@ -1142,7 +1209,7 @@ onUnmounted(() => {
 }
 .icon-btn:hover { color: var(--text); background: var(--surface-3); }
 .icon-btn:active { transform: scale(0.92); }
-.icon-btn.active { color: var(--blue); border-color: rgba(96,165,250,.5); background: var(--blue-soft); }
+.icon-btn.active { color: var(--blue); border-color: var(--blue-border, rgba(96,165,250,.5)); background: var(--blue-soft); }
 
 .head-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .desktop-only { display: flex; }
@@ -1189,7 +1256,7 @@ onUnmounted(() => {
   font-size: var(--text-2xs);
   color: var(--blue);
   background: var(--blue-soft);
-  border: 1px solid rgba(96, 165, 250, .5);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, .5));
   border-radius: 999px;
 }
 .zoom-chip:hover { filter: brightness(1.15); }
@@ -1233,16 +1300,16 @@ onUnmounted(() => {
   letter-spacing: 0.1em;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   color: var(--muted);
   flex-shrink: 0;
 }
 .status-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
-.status-badge.working { color: var(--orange); border-color: rgba(251,146,60,.4); background: var(--orange-soft); }
+.status-badge.working { color: var(--orange); border-color: var(--orange-border, rgba(251,146,60,.4)); background: var(--orange-soft); }
 .status-badge.working .dot { background: var(--orange); animation: pulse 1.6s ease-in-out infinite; }
-.status-badge.blocked { color: var(--red); border-color: rgba(248,113,113,.4); background: var(--red-soft); }
+.status-badge.blocked { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.4)); background: var(--red-soft); }
 .status-badge.blocked .dot { background: var(--red); animation: pulse 0.85s ease-in-out infinite; }
-.status-badge.done { color: var(--green); border-color: rgba(52,211,153,.4); background: var(--green-soft); }
+.status-badge.done { color: var(--green); border-color: var(--green-border, rgba(52,211,153,.4)); background: var(--green-soft); }
 .status-badge.done .dot { background: var(--green); }
 .status-badge.clickable { cursor: pointer; transition: filter 0.15s; }
 .status-badge.clickable:hover { filter: brightness(1.15); }
@@ -1265,7 +1332,7 @@ onUnmounted(() => {
   font-size: var(--text-2xs);
   color: var(--blue);
   background: var(--surface);
-  border: 1px solid rgba(96, 165, 250, .5);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, .5));
   border-radius: 999px;
   box-shadow: var(--shadow-2);
 }
@@ -1296,7 +1363,7 @@ onUnmounted(() => {
   font-size: var(--text-2xs);
   color: var(--amber);
   background: var(--surface);
-  border: 1px solid rgba(251, 191, 36, 0.45);
+  border: var(--ui-bw, 1px) solid var(--amber-border, rgba(251, 191, 36, 0.45));
   border-radius: 999px;
 }
 

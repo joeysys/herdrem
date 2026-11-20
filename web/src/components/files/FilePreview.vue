@@ -1359,7 +1359,7 @@ function fmtSize(bytes: number): string {
   padding: 4px 9px; flex-shrink: 0;
 }
 .fp-btn:hover { color: var(--text); }
-.fp-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.fp-btn:disabled { opacity: var(--disabled-opacity, 0.45); border-style: var(--disabled-bs, solid); cursor: not-allowed; }
 .fp-btn.fp-icon {
   width: 30px; height: 30px; padding: 0;
   display: grid; place-items: center;
@@ -1386,7 +1386,7 @@ a.fp-btn { text-decoration: none; }
 }
 .fp-menu button:hover, .fp-menu a:hover { background: var(--surface-2); color: var(--text); }
 .fp-menu button.active, .fp-menu a.active { color: var(--blue); }
-.fp-menu button:disabled { opacity: 0.45; }
+.fp-menu button:disabled { opacity: var(--disabled-opacity, 0.45); }
 .fp-menu .copy-btn.copied { color: var(--green); }
 .fp-menu .copy-btn.error { color: var(--orange); }
 /* Highlight only a control that is actually on (search, directory, viewport,
@@ -1526,19 +1526,19 @@ a.fp-btn { text-decoration: none; }
   text-transform: uppercase;
 }
 .fp-tunnel-badge.active {
-  background: rgba(34, 197, 94, 0.15);
+  background: var(--green-soft, rgba(34, 197, 94, 0.15));
   color: var(--green, #22c55e);
-  border: 1px solid rgba(34, 197, 94, 0.3);
+  border: 1px solid var(--green-border, rgba(34, 197, 94, 0.3));
 }
 .fp-tunnel-badge.starting {
-  background: rgba(234, 179, 8, 0.15);
+  background: var(--amber-soft, rgba(234, 179, 8, 0.15));
   color: var(--amber, #eab308);
-  border: 1px solid rgba(234, 179, 8, 0.3);
+  border: 1px solid var(--amber-border, rgba(234, 179, 8, 0.3));
 }
 .fp-tunnel-badge.error {
-  background: rgba(239, 68, 68, 0.15);
+  background: var(--red-soft, rgba(239, 68, 68, 0.15));
   color: var(--red, #ef4444);
-  border: 1px solid rgba(239, 68, 68, 0.3);
+  border: 1px solid var(--red-border, rgba(239, 68, 68, 0.3));
 }
 .fp-iframe {
   flex: 1;
@@ -1571,7 +1571,7 @@ a.fp-btn { text-decoration: none; }
   position: sticky; left: 0;
 }
 .fp-code .lc { padding: 0 14px 0 12px; white-space: pre-wrap; word-break: break-word; color: var(--term-fg); }
-.fp-code tr.target .lc { background: rgba(251, 191, 36, 0.12); }
+.fp-code tr.target .lc { background: var(--code-target-bg, rgba(251, 191, 36, 0.12)); }
 .fp-code tr.target .ln { color: var(--amber); }
 /* line selection for comment-to-agent: a real <button> inside the number
    cell; negative margins let it cover the td's padding so the whole gutter
@@ -1601,16 +1601,16 @@ a.fp-btn { text-decoration: none; }
 /* syntax tokens — highlight.js theme (driven by design tokens) */
 :deep(.hljs) { color: var(--term-fg); }
 :deep(.hljs-comment), :deep(.hljs-quote) { color: var(--syn-comment); font-style: italic; }
-:deep(.hljs-keyword), :deep(.hljs-selector-tag), :deep(.hljs-literal), :deep(.hljs-section), :deep(.hljs-link) { color: var(--syn-keyword); }
-:deep(.hljs-built_in), :deep(.hljs-type), :deep(.hljs-class .hljs-title) { color: var(--syn-type); }
-:deep(.hljs-string), :deep(.hljs-attr), :deep(.hljs-symbol), :deep(.hljs-bullet), :deep(.hljs-addition) { color: var(--syn-string); }
-:deep(.hljs-number), :deep(.hljs-meta), :deep(.hljs-link) { color: var(--syn-number); }
-:deep(.hljs-title), :deep(.hljs-name) { color: var(--syn-title); }
-:deep(.hljs-attribute), :deep(.hljs-attr), :deep(.hljs-variable), :deep(.hljs-template-variable) { color: var(--syn-var); }
-:deep(.hljs-regexp), :deep(.hljs-deletion) { color: var(--syn-regexp); }
+:deep(.hljs-keyword), :deep(.hljs-selector-tag), :deep(.hljs-literal), :deep(.hljs-section), :deep(.hljs-link) { color: var(--syn-keyword); font-weight: var(--syn-weight, inherit); }
+:deep(.hljs-built_in), :deep(.hljs-type), :deep(.hljs-class .hljs-title) { color: var(--syn-type); font-weight: var(--syn-weight, inherit); }
+:deep(.hljs-string), :deep(.hljs-attr), :deep(.hljs-symbol), :deep(.hljs-bullet), :deep(.hljs-addition) { color: var(--syn-string); font-weight: var(--syn-weight, inherit); }
+:deep(.hljs-number), :deep(.hljs-meta), :deep(.hljs-link) { color: var(--syn-number); font-weight: var(--syn-weight, inherit); }
+:deep(.hljs-title), :deep(.hljs-name) { color: var(--syn-title); font-weight: var(--syn-weight, inherit); }
+:deep(.hljs-attribute), :deep(.hljs-attr), :deep(.hljs-variable), :deep(.hljs-template-variable) { color: var(--syn-var); font-weight: var(--syn-weight, inherit); }
+:deep(.hljs-regexp), :deep(.hljs-deletion) { color: var(--syn-regexp); font-weight: var(--syn-weight, inherit); }
 :deep(.hljs-emphasis) { font-style: italic; }
 :deep(.hljs-strong) { font-weight: bold; }
-:deep(.hljs-tag) { color: var(--syn-title); }
+:deep(.hljs-tag) { color: var(--syn-title); font-weight: var(--syn-weight, inherit); }
 :deep(.hljs-params) { color: var(--term-fg); }
 
 /* markdown */

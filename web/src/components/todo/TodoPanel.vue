@@ -184,8 +184,8 @@ function fill(body: string) {
   padding: 4px 10px;
 }
 .mini-btn:hover { color: var(--text); }
-.mini-btn.primary { color: #06281a; background: var(--green); border-color: var(--green); }
-.mini-btn.danger:hover { color: var(--red); border-color: rgba(248,113,113,.5); }
+.mini-btn.primary { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); }
+.mini-btn.danger:hover { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.5)); }
 .tp-pending { border-style: dashed; }
 .tp-pending .tp-body { color: var(--faint); }
 .tp-state { font-size: var(--text-2xs); color: var(--muted); }
@@ -198,13 +198,13 @@ function fill(body: string) {
   background: var(--term-bg); border: 1px solid var(--border); border-radius: var(--radius);
   color: var(--term-fg); padding: 8px 10px; outline: none; resize: vertical;
 }
-.tp-edit:focus, .tp-new:focus { border-color: rgba(96,165,250,.5); }
+.tp-edit:focus, .tp-new:focus { border-color: var(--blue-border, rgba(96,165,250,.5)); }
 .tp-edit { margin-bottom: 8px; }
 .tp-add { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--border); flex-shrink: 0; }
 .tp-add-btn {
   font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
-  color: #06281a; background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
+  color: var(--on-green, #06281a); background: var(--green); border: 1px solid var(--green); border-radius: var(--radius);
   padding: 0 16px; align-self: stretch;
 }
-.tp-add-btn:disabled { opacity: 0.4; }
+.tp-add-btn:disabled { opacity: var(--disabled-opacity, 0.4); border-style: var(--disabled-bs, solid); }
 </style>

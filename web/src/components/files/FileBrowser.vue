@@ -549,7 +549,7 @@ watch(() => files.entries, async () => {
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
 }
 .fb-btn:hover:not(:disabled) { color: var(--text); }
-.fb-btn:disabled { opacity: 0.35; }
+.fb-btn:disabled { opacity: var(--disabled-opacity, 0.35); border-style: var(--disabled-bs, solid); }
 .fb-crumbs {
   flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: nowrap; gap: 0;
   font-family: var(--font-mono); font-size: var(--text-xs); overflow-x: auto; overflow-y: hidden;
@@ -589,8 +589,8 @@ watch(() => files.entries, async () => {
 .fu-clear:hover { color: var(--text); }
 .fu-list { list-style: none; margin: 0; padding: 0 8px 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
 .fu-item { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 8px; }
-.fu-item.error { border-color: rgba(248, 113, 113, 0.45); }
-.fu-item.conflict { border-color: rgba(251, 146, 60, 0.5); }
+.fu-item.error { border-color: var(--red-border, rgba(248, 113, 113, 0.45)); }
+.fu-item.conflict { border-color: var(--orange-border, rgba(251, 146, 60, 0.5)); }
 .fu-row { display: flex; align-items: baseline; gap: 8px; }
 .fu-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text); }
 .fu-status { flex-shrink: 0; font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--muted); }

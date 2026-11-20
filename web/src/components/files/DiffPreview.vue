@@ -1193,7 +1193,7 @@ watch(openPicker, (open) => {
   cursor: pointer;
 }
 .dp-code .lnb:focus-visible { outline: 1px solid var(--blue); outline-offset: -1px; }
-.dp-code tr.sel .lc { box-shadow: inset 0 0 0 999px rgba(96, 165, 250, 0.18); }
+.dp-code tr.sel .lc { box-shadow: inset 0 0 0 999px var(--code-sel-bg, rgba(96, 165, 250, 0.18)); }
 .dp-code tr.sel .ln { color: var(--blue); font-weight: 700; }
 .dp-code tr.meta .lc {
   color: var(--muted);
@@ -1213,22 +1213,27 @@ watch(openPicker, (open) => {
 :deep(.hljs-literal),
 :deep(.hljs-section) {
   color: var(--syn-keyword);
+  font-weight: var(--syn-weight, inherit);
 }
 :deep(.hljs-string),
 :deep(.hljs-attr),
 :deep(.hljs-addition) {
   color: var(--syn-diff-string);
+  font-weight: var(--syn-weight, inherit);
 }
 :deep(.hljs-number),
 :deep(.hljs-meta) {
   color: var(--syn-number);
+  font-weight: var(--syn-weight, inherit);
 }
 :deep(.hljs-title),
 :deep(.hljs-name) {
   color: var(--syn-title);
+  font-weight: var(--syn-weight, inherit);
 }
 :deep(.hljs-deletion) {
   color: var(--syn-regexp);
+  font-weight: var(--syn-weight, inherit);
 }
 
 @media (max-width: 639px) {

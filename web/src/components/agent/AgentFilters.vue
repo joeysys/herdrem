@@ -128,7 +128,7 @@ const STATUSES = [
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 .search-box:focus-within {
-  border-color: rgba(96, 165, 250, 0.5);
+  border-color: var(--blue-border, rgba(96, 165, 250, 0.5));
   box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.1);
 }
 .search-glyph { color: var(--faint); font-size: var(--text-md); }
@@ -178,5 +178,5 @@ const STATUSES = [
   padding: 4px 8px;
   max-width: 140px;
 }
-.type-select:focus { outline: none; border-color: rgba(96,165,250,.5); }
+.type-select:focus { outline: none; border-color: var(--blue-border, rgba(96,165,250,.5)); }
 </style>

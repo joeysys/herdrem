@@ -1,4 +1,5 @@
 import { computed, ref, watch } from 'vue'
+import type { AnsiPaletteMode } from '../utils/ansi'
 import { safeStorage } from '../utils/storage'
 
 export interface ThemeEntry {
@@ -42,10 +43,11 @@ const theme = ref<string>(initial)
 const prefersDark = typeof window !== 'undefined'
   ? window.matchMedia('(prefers-color-scheme: dark)')
   : null
+const systemDark = ref(Boolean(prefersDark?.matches))
 
 function resolveTheme(t: string): string {
-  if (t === 'default') return prefersDark?.matches ? 'dark' : 'light'
-  if (t === 'modern') return prefersDark?.matches ? 'modern-dark' : 'modern-light'
+  if (t === 'default') return systemDark.value ? 'dark' : 'light'
+  if (t === 'modern') return systemDark.value ? 'modern-dark' : 'modern-light'
   return t
 }
 
@@ -55,6 +57,23 @@ const resolvedTheme = computed(() => resolveTheme(theme.value))
 /** Carta-style B/W (`e-ink`) and Kaleido/Gallery color (`e-ink-color`). */
 export function isEinkTheme(id: string): boolean {
   return id === 'e-ink' || id === 'e-ink-color'
+}
+
+export interface AnsiLayoutContext {
+  fullscreen?: boolean
+  underlayOverlap?: boolean
+}
+
+/** Terminal ANSI palette & contrast-clamping mode for a resolved theme + layout. */
+export function ansiPaletteModeForTheme(resolved: string, layout?: AnsiLayoutContext): AnsiPaletteMode {
+  if (resolved === 'e-ink') return 'e-ink'
+  if (resolved === 'e-ink-color') return 'e-ink-color'
+  if (resolved === 'light') return 'light'
+  if (resolved === 'modern-light') {
+    if (!layout?.fullscreen) return 'modern-light'
+    return layout.underlayOverlap ? 'modern-light-fullscreen-underlay' : 'modern-light-fullscreen'
+  }
+  return 'dark'
 }
 
 const isEink = computed(() => isEinkTheme(resolvedTheme.value))
@@ -88,7 +107,10 @@ function apply(t: string) {
 }
 
 // Re-apply when system color scheme changes (only affects meta-themes)
-prefersDark?.addEventListener('change', () => apply(theme.value))
+prefersDark?.addEventListener('change', (e) => {
+  systemDark.value = e.matches
+  apply(theme.value)
+})
 
 watch(theme, (t) => {
   safeStorage.setItem(KEY, t)

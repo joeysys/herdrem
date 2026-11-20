@@ -117,6 +117,6 @@ defineExpose({ focus: () => { inputEl.value?.focus(); inputEl.value?.select() } 
   border-radius: var(--radius);
 }
 .nav:hover:not(:disabled) { color: var(--text); background: var(--surface-3); }
-.nav:disabled { opacity: 0.4; }
+.nav:disabled { opacity: var(--disabled-opacity, 0.4); }
 .nav.close { font-size: 15px; }
 </style>

@@ -154,7 +154,7 @@ code, pre { font-family: var(--font-mono); }
   align-items: center;
   gap: 12px;
   padding: 14px 18px 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: var(--ui-bw, 1px) solid var(--border);
   background: var(--topbar-bg, var(--bg));
   backdrop-filter: var(--glass);
   -webkit-backdrop-filter: var(--glass);
@@ -231,7 +231,7 @@ code, pre { font-family: var(--font-mono); }
   letter-spacing: 0.1em;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   color: var(--muted);
   background: var(--surface);
   transition: color 0.25s, border-color 0.25s, background 0.25s;
@@ -242,9 +242,9 @@ code, pre { font-family: var(--font-mono); }
   background: var(--faint);
   transition: background 0.25s;
 }
-.conn-chip.connected { color: var(--green); border-color: rgba(52,211,153,.35); background: var(--green-soft); }
+.conn-chip.connected { color: var(--green); border-color: var(--green-border, rgba(52,211,153,.35)); background: var(--green-soft); }
 .conn-chip.connected .dot { background: var(--green); }
-.conn-chip.connecting { color: var(--orange); border-color: rgba(251,146,60,.35); background: var(--orange-soft); }
+.conn-chip.connecting { color: var(--orange); border-color: var(--orange-border, rgba(251,146,60,.35)); background: var(--orange-soft); }
 .conn-chip.connecting .dot { background: var(--orange); }
 .conn-chip.disconnected .dot { background: var(--red); }
 
@@ -335,7 +335,7 @@ code, pre { font-family: var(--font-mono); }
   padding: 13px 15px 13px 17px;
   border-radius: var(--radius-lg);
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   backdrop-filter: var(--glass);
   -webkit-backdrop-filter: var(--glass);
   cursor: pointer;
@@ -392,7 +392,7 @@ code, pre { font-family: var(--font-mono); }
 /* status variants */
 .agent-card.working .dot { background: var(--orange); }
 .agent-card.working::before { background: var(--orange); }
-.agent-card.blocked { border-color: rgba(248,113,113,.4); background: linear-gradient(90deg, var(--red-soft), var(--surface) 55%); }
+.agent-card.blocked { border-color: var(--red-border, rgba(248,113,113,.4)); background: linear-gradient(90deg, var(--red-soft), var(--surface) 55%); }
 .agent-card.blocked .dot { background: var(--red); }
 .agent-card.blocked::before { background: var(--red); }
 .agent-card.blocked .name { color: var(--blocked-name); }
@@ -402,7 +402,7 @@ code, pre { font-family: var(--font-mono); }
 /* selected pane in desktop split mode (left list → right terminal)
    Declared after status variants so active highlight wins the cascade. */
 .agent-card.active {
-  border-color: rgba(96,165,250,.55) !important;
+  border-color: var(--blue-border, rgba(96,165,250,.55)) !important;
   background: var(--blue-soft) !important;
   box-shadow: inset 3px 0 0 var(--blue) !important;
 }
@@ -452,7 +452,7 @@ code, pre { font-family: var(--font-mono); }
   flex-shrink: 0;
   color: var(--green);
   background: transparent;
-  border: 1px solid rgba(52, 211, 153, 0.35);
+  border: var(--ui-bw, 1px) solid var(--green-border, rgba(52, 211, 153, 0.35));
   border-radius: var(--radius);
   font-size: var(--text-sm);
   line-height: 1;
@@ -467,13 +467,13 @@ code, pre { font-family: var(--font-mono); }
   min-width: 34px;
   padding: 6px 9px;
   border-radius: var(--radius);
-  border: 1px solid;
+  border: var(--ui-bw, 1px) solid;
   transition: transform 0.1s, filter 0.15s;
 }
 .qa-btn:active { transform: scale(0.92); }
-.qa-btn.yes { color: var(--green); border-color: rgba(52,211,153,.5); background: var(--green-soft); }
+.qa-btn.yes { color: var(--green); border-color: var(--green-border, rgba(52,211,153,.5)); background: var(--green-soft); }
 .qa-btn.yes:hover { filter: brightness(1.25); }
-.qa-btn.no { color: var(--red); border-color: rgba(248,113,113,.5); background: var(--red-soft); }
+.qa-btn.no { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.5)); background: var(--red-soft); }
 .qa-btn.no:hover { filter: brightness(1.25); }
 .qa-btn.neutral { color: var(--text-dim); border-color: var(--border-strong); background: var(--surface-2); }
 .qa-btn.neutral:hover { filter: brightness(1.25); }

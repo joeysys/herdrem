@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ansiPaletteModeForTheme, useTheme } from '../../composables/useTheme'
 import { ansiToHtmlWith } from '../../utils/ansi'
 import { linkifyFilePaths } from '../../utils/linkify'
 import { truncateSeparators } from '../../utils/truncLines'
@@ -9,11 +10,20 @@ import { applyHighlights, clearHighlights, setActiveGroup } from '../../utils/do
 // many there are (capped at domHighlight's MAX_HITS) and setActiveHit() moves the emphasis.
 // `zoom` only signals a font-size change, so the character width (used to fit
 // separator lines to the screen) is measured again.
-const props = defineProps<{ raw: string; validPaths?: string[]; highlight?: string; zoom?: number }>()
+const props = defineProps<{
+  raw: string
+  validPaths?: string[]
+  highlight?: string
+  zoom?: number
+  fullscreen?: boolean
+  underlayOverlap?: boolean
+}>()
 const emit = defineEmits<{
   openFile: [payload: { path: string; line: number | null }]
   hits: [count: number]
 }>()
+
+const { resolvedTheme } = useTheme()
 
 const el = ref<HTMLElement | null>(null)
 const charWidth = ref(0)
@@ -26,6 +36,7 @@ function measureCharWidth() {
     const cs = getComputedStyle(el.value)
     span.style.fontFamily = cs.fontFamily
     span.style.fontSize = cs.fontSize
+    span.style.fontWeight = cs.fontWeight
     span.style.visibility = 'hidden'
     span.style.position = 'absolute'
     span.textContent = 'M'.repeat(50)
@@ -42,6 +53,10 @@ function measureContainer() {
 }
 
 let resizeObserver: ResizeObserver | null = null
+let unmounted = false
+const onFontReady = () => {
+  if (!unmounted) measureCharWidth()
+}
 
 onMounted(() => {
   // Defer to a microtask: the parent applies --term-zoom in its own mounted
@@ -55,18 +70,27 @@ onMounted(() => {
     })
     if (el.value) resizeObserver.observe(el.value)
   }
+  if (typeof document !== 'undefined' && document.fonts) {
+    document.fonts.addEventListener?.('loadingdone', onFontReady)
+    void document.fonts.ready?.then(onFontReady)
+  }
 })
 
 onUnmounted(() => {
+  unmounted = true
   resizeObserver?.disconnect()
+  if (typeof document !== 'undefined' && document.fonts) {
+    document.fonts.removeEventListener?.('loadingdone', onFontReady)
+  }
 })
 
 // Re-measure char width when content changes (font might not be loaded yet)
 watch(() => props.raw, () => {
   if (charWidth.value === 0) measureCharWidth()
 })
-// …and after a zoom, once the new font size has been applied.
+// …and after a zoom or theme font-weight switch, once the new style has applied.
 watch(() => props.zoom, () => nextTick(measureCharWidth))
+watch(resolvedTheme, () => { measureCharWidth() }, { flush: 'post' })
 
 const maxChars = computed(() => {
   if (charWidth.value === 0 || containerWidth.value === 0) return 9999
@@ -81,7 +105,11 @@ const truncatedRaw = computed(() => {
 
 const html = computed(() => {
   const validSet = props.validPaths ? new Set(props.validPaths) : null
-  return ansiToHtmlWith(truncatedRaw.value, (s) => linkifyFilePaths(s, validSet))
+  const mode = ansiPaletteModeForTheme(resolvedTheme.value, {
+    fullscreen: props.fullscreen,
+    underlayOverlap: props.underlayOverlap,
+  })
+  return ansiToHtmlWith(truncatedRaw.value, (s) => linkifyFilePaths(s, validSet), { mode })
 })
 
 // --- search highlighting ---

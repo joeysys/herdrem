@@ -5,6 +5,7 @@ import { nextTick } from 'vue'
 import TermView from './TermView.vue'
 import { useAgentsStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
+import { useTheme } from '../../composables/useTheme'
 
 vi.mock('../../api/ws', () => ({
   ws: {
@@ -165,5 +166,71 @@ describe('TermView fullscreen', () => {
     useTerminalStore().toggleFullscreen(false)
     await flushFs()
     expect(exit).toHaveBeenCalledTimes(1)
+  })
+
+  it('switches modern-light ANSI clamping between non-fullscreen, clean fullscreen, and overlapping underlay fullscreen', async () => {
+    const resizeCallbacks: Array<() => void> = []
+    const origRO = globalThis.ResizeObserver
+    globalThis.ResizeObserver = class {
+      cb: () => void
+      constructor(cb: () => void) {
+        this.cb = cb
+        resizeCallbacks.push(cb)
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver
+
+    const swBanner = document.createElement('div')
+    document.body.appendChild(swBanner)
+    let scrollBottom = 700
+    let swTop = 740
+    swBanner.getBoundingClientRect = () =>
+      ({ left: 0, top: swTop, right: 800, bottom: 800, width: 800, height: 800 - swTop, x: 0, y: swTop, toJSON: () => ({}) }) as DOMRect
+
+    try {
+      useTheme().setTheme('modern-light')
+      await nextTick()
+      useAgentsStore().setAgents([
+        { pane_id: 'p1', project: 'demo', cwd: '/tmp', host: 'local', status: 'idle', kind: 'agent' },
+      ])
+      const term = useTerminalStore()
+      wrapper = mount(TermView, {
+        props: { paneId: 'p1', underlayEls: [swBanner] },
+        attachTo: document.body,
+      })
+      term.content = '\x1b[38;2;103;103;103m#676767\x1b[0m'
+      const scrollDom = wrapper.get('.term-scroll').element as HTMLElement
+      scrollDom.getBoundingClientRect = () =>
+        ({ left: 0, top: 53, right: 800, bottom: scrollBottom, width: 800, height: scrollBottom - 53, x: 0, y: 53, toJSON: () => ({}) }) as DOMRect
+
+      await nextTick()
+      // 1) Non-fullscreen modern-light clamps #676767 -> rgb(102,102,102)
+      expect(wrapper.get('.ansi-stream').html()).toContain('color:rgb(102,102,102)')
+
+      // 2) Fullscreen where swBanner is below .term-scroll (700 <= 740): preserves rgb(103,103,103)
+      term.toggleFullscreen(true)
+      await nextTick()
+      await nextTick()
+      expect(wrapper.get('.ansi-stream').html()).toContain('color:rgb(103,103,103)')
+
+      // 3) swBanner wraps taller into .term-scroll (swTop = 680 < 700): clamps to rgb(102,102,102)
+      swTop = 680
+      resizeCallbacks.forEach((cb) => cb())
+      await nextTick()
+      expect(wrapper.get('.ansi-stream').html()).toContain('color:rgb(102,102,102)')
+
+      // 4) TermInput grows so .term-scroll shrinks above swBanner (scrollBottom = 640 <= 680): restores rgb(103,103,103)
+      scrollBottom = 640
+      resizeCallbacks.forEach((cb) => cb())
+      await nextTick()
+      expect(wrapper.get('.ansi-stream').html()).toContain('color:rgb(103,103,103)')
+    } finally {
+      swBanner.remove()
+      useTheme().setTheme('dark')
+      useTerminalStore().toggleFullscreen(false)
+      globalThis.ResizeObserver = origRO
+    }
   })
 })

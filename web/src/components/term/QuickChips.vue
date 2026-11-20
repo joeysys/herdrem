@@ -110,9 +110,9 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
 .qc-btn:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
-.qc-btn:disabled { opacity: 0.35; cursor: default; }
-.qc-btn.skills.on { color: var(--amber); border-color: rgba(251,191,36,.5); background: var(--amber-soft); }
-.qc-btn.cmds.on { color: var(--blue); border-color: rgba(96,165,250,.5); background: var(--blue-soft); }
+.qc-btn:disabled { opacity: var(--disabled-opacity, 0.35); border-style: var(--disabled-bs, solid); cursor: default; }
+.qc-btn.skills.on { color: var(--amber); border-color: var(--amber-border, rgba(251,191,36,.5)); background: var(--amber-soft); }
+.qc-btn.cmds.on { color: var(--blue); border-color: var(--blue-border, rgba(96,165,250,.5)); background: var(--blue-soft); }
 .skill-icon { display: block; }
 
 .qc-pop {

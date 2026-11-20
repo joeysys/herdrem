@@ -612,7 +612,7 @@ function detectFinePointer(): boolean {
 }
 .space-back {
   font-family: var(--font-mono); font-size: var(--text-xs); color: var(--blue);
-  background: var(--blue-soft); border: 1px solid rgba(96,165,250,.4); border-radius: var(--radius);
+  background: var(--blue-soft); border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96,165,250,.4)); border-radius: var(--radius);
   padding: 5px 11px;
 }
 .space-back:hover { filter: brightness(1.15); }
@@ -625,23 +625,23 @@ function detectFinePointer(): boolean {
 .group-toggle {
   font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: 600;
   color: var(--muted); background: var(--surface);
-  border: 1px solid var(--border); border-radius: 999px;
+  border: var(--ui-bw, 1px) solid var(--border); border-radius: 999px;
   padding: 3px 10px; cursor: pointer; margin-left: auto;
   transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
 .group-toggle:hover { color: var(--text); border-color: var(--border-strong); }
-.group-toggle.on { color: var(--blue); border-color: rgba(96,165,250,.5); background: var(--blue-soft); }
+.group-toggle.on { color: var(--blue); border-color: var(--blue-border, rgba(96,165,250,.5)); background: var(--blue-soft); }
 
 /* Split buttons in space title bar */
 .space-actions { display: flex; gap: 4px; }
 .split-btn {
   font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: 600;
   color: var(--muted); background: var(--surface);
-  border: 1px solid var(--border); border-radius: var(--radius);
+  border: var(--ui-bw, 1px) solid var(--border); border-radius: var(--radius);
   padding: 3px 10px; cursor: pointer;
   transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
-.split-btn:hover { color: var(--blue); border-color: rgba(96,165,250,.5); background: var(--blue-soft); }
+.split-btn:hover { color: var(--blue); border-color: var(--blue-border, rgba(96,165,250,.5)); background: var(--blue-soft); }
 
 /* Branch group header */
 .branch-header {
@@ -666,12 +666,12 @@ function detectFinePointer(): boolean {
 .agent-list { display: flex; flex-direction: column; gap: 7px; }
 .agent-card {
   display: flex; align-items: center; gap: 12px;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  background: var(--surface); border: var(--ui-bw, 1px) solid var(--border); border-radius: var(--radius-lg);
   padding: 11px 13px; cursor: pointer; text-align: left;
   transition: border-color 0.15s, background 0.15s;
 }
 .agent-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
-.agent-card.blocked { border-color: rgba(248,113,113,.4); }
+.agent-card.blocked { border-color: var(--red-border, rgba(248,113,113,.4)); }
 .agent-card .body { flex: 1; min-width: 0; }
 .agent-card .name { font-weight: 600; font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent-card .meta { display: flex; align-items: center; gap: 7px; margin-top: 3px; font-size: var(--text-2xs); color: var(--muted); font-family: var(--font-mono); }
@@ -691,13 +691,13 @@ function detectFinePointer(): boolean {
 .quick-approve .qa-btn {
   font-family: var(--font-mono); font-size: 9px; font-weight: 600;
   padding: 4px 9px; border-radius: var(--radius);
-  border: 1px solid var(--border-strong); background: var(--surface-2);
+  border: var(--ui-bw, 1px) solid var(--border-strong); background: var(--surface-2);
   color: var(--text-dim); cursor: pointer;
   transition: filter 0.12s, transform 0.12s;
 }
 .quick-approve .qa-btn:active { transform: scale(0.92); }
-.quick-approve .qa-btn.yes { color: var(--green); border-color: rgba(52,211,153,.5); background: var(--green-soft); }
-.quick-approve .qa-btn.no { color: var(--red); border-color: rgba(248,113,113,.5); background: var(--red-soft); }
+.quick-approve .qa-btn.yes { color: var(--green); border-color: var(--green-border, rgba(52,211,153,.5)); background: var(--green-soft); }
+.quick-approve .qa-btn.no { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.5)); background: var(--red-soft); }
 .quick-approve .qa-btn.neutral { color: var(--text-dim); border-color: var(--border-strong); background: var(--surface-2); }
 .quick-approve .qa-btn:hover { filter: brightness(1.25); }
 .status-badge {

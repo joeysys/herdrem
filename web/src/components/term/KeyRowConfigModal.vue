@@ -253,7 +253,7 @@ onUnmounted(() => {
 .krc-tab.active {
   background: var(--blue-soft);
   color: var(--blue);
-  border-color: rgba(96, 165, 250, 0.45);
+  border-color: var(--blue-border, rgba(96, 165, 250, 0.45));
   font-weight: 600;
 }
 

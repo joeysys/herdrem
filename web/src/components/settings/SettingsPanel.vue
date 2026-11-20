@@ -240,7 +240,7 @@ async function reloadPage() {
 .bg-clear {
   font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: 600;
   color: var(--red); background: var(--red-soft);
-  border: 1px solid rgba(248,113,113,.3); border-radius: var(--radius);
+  border: 1px solid var(--red-border, rgba(248,113,113,.3)); border-radius: var(--radius);
   padding: 3px 10px; cursor: pointer;
 }
 .bg-clear:hover { filter: brightness(1.2); }
@@ -251,7 +251,7 @@ async function reloadPage() {
   color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 7px 10px; outline: none;
 }
-.bg-url-input:focus { border-color: rgba(96,165,250,.5); }
+.bg-url-input:focus { border-color: var(--blue-border, rgba(96,165,250,.5)); }
 .bg-url-input::placeholder { color: var(--faint); }
 .bg-apply {
   font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 600;

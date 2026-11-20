@@ -151,7 +151,7 @@ function onRemove(id: string) {
 .rm-add {
   font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700;
   color: var(--blue); background: var(--blue-soft);
-  border: 1px solid rgba(96,165,250,.4); border-radius: var(--radius);
+  border: 1px solid var(--blue-border, rgba(96,165,250,.4)); border-radius: var(--radius);
   padding: 5px 12px;
 }
 .rm-add:hover { filter: brightness(1.15); }
@@ -169,15 +169,15 @@ function onRemove(id: string) {
 .fld.mono { font-family: var(--font-mono); font-size: var(--text-xs); }
 .rm-token-row { display: flex; gap: 8px; }
 .rm-token-row .fld { flex: 1; min-width: 0; }
-.fld:focus { border-color: rgba(96,165,250,.5); }
+.fld:focus { border-color: var(--blue-border, rgba(96,165,250,.5)); }
 .rm-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
 .rm-hint { margin: -2px 0 0; color: var(--red); font-size: var(--text-xs); }
 
 .btn { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 700; padding: 7px 14px; border-radius: var(--radius); border: 1px solid; }
 .btn.ghost { color: var(--muted); background: transparent; border-color: var(--border); }
 .btn.ghost:hover { color: var(--text); }
-.btn.primary { color: #06281a; background: var(--green); border-color: var(--green); }
-.btn.primary:disabled { opacity: 0.4; }
+.btn.primary { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); }
+.btn.primary:disabled { opacity: var(--disabled-opacity, 0.4); border-style: var(--disabled-bs, solid); }
 
 .rm-list { list-style: none; display: flex; flex-direction: column; gap: 7px; }
 .rm-empty { color: var(--faint); font-size: var(--text-sm); text-align: center; padding: 18px; }
@@ -186,7 +186,7 @@ function onRemove(id: string) {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
   transition: border-color 0.15s;
 }
-.rm-item.active { border-color: rgba(52,211,153,.5); }
+.rm-item.active { border-color: var(--green-border, rgba(52,211,153,.5)); }
 .rm-main {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
   background: transparent; border: none; text-align: left; padding: 10px 12px; cursor: pointer;
@@ -204,5 +204,5 @@ function onRemove(id: string) {
   font-size: var(--text-sm);
 }
 .mini:hover { color: var(--text); }
-.mini.danger:hover { color: var(--red); border-color: rgba(248,113,113,.5); }
+.mini.danger:hover { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.5)); }
 </style>
