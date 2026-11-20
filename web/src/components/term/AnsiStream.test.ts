@@ -1,6 +1,8 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
+import '../../styles/base.css'
+import '../../styles/themes.css'
 import AnsiStream from './AnsiStream.vue'
 import { useTheme } from '../../composables/useTheme'
 
@@ -148,6 +150,37 @@ describe('AnsiStream theme font-weight & font-load remeasurement', () => {
       else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth
       if (origFonts) Object.defineProperty(document, 'fonts', origFonts)
       else delete (document as { fonts?: unknown }).fonts
+    }
+  })
+
+  it('scopes the e-paper file-link color override to the block it sits on', async () => {
+    for (const themeId of ['e-ink', 'e-ink-color'] as const) {
+      useTheme().setTheme(themeId)
+      await nextTick()
+      const w = mount(AnsiStream, {
+        props: {
+          raw: '\x1b[97;46mopen src/main.ts:10\x1b[0m\n\x1b[30;47mlight src/lib.ts:3\x1b[0m\nplain src/app.ts:5',
+          validPaths: ['src/main.ts', 'src/lib.ts', 'src/app.ts'],
+        },
+        attachTo: document.body,
+      })
+      await nextTick()
+      const blocks = w.findAll('.has-bg')
+      expect(blocks).toHaveLength(2)
+      // Dark block: link color override present and the link lives inside it.
+      // e-ink desaturates 97;46 to white-on-#1a1a1a; e-ink-color keeps the
+      // #11a8cd block, where black (7.4:1) beats both --blue and white.
+      const dark = blocks[0].element as HTMLElement
+      expect(dark.style.getPropertyValue('--term-link-fg'))
+        .toBe(themeId === 'e-ink' ? 'rgb(255,255,255)' : 'rgb(0,0,0)')
+      expect(dark.querySelector('a.term-file-link')).not.toBeNull()
+      // Light block: theme link color is already readable, no override.
+      const light = blocks[1].element as HTMLElement
+      expect(light.style.getPropertyValue('--term-link-fg')).toBe('')
+      expect(light.querySelector('a.term-file-link')).not.toBeNull()
+      // Canvas link is not inside any block.
+      expect(w.findAll('a.term-file-link')).toHaveLength(3)
+      w.unmount()
     }
   })
 })

@@ -1526,17 +1526,17 @@ a.fp-btn { text-decoration: none; }
   text-transform: uppercase;
 }
 .fp-tunnel-badge.active {
-  background: var(--green-soft, rgba(34, 197, 94, 0.15));
+  background: var(--eink-green-bg, rgba(34, 197, 94, 0.15));
   color: var(--green, #22c55e);
   border: 1px solid var(--green-border, rgba(34, 197, 94, 0.3));
 }
 .fp-tunnel-badge.starting {
-  background: var(--amber-soft, rgba(234, 179, 8, 0.15));
+  background: var(--eink-amber-bg, rgba(234, 179, 8, 0.15));
   color: var(--amber, #eab308);
   border: 1px solid var(--amber-border, rgba(234, 179, 8, 0.3));
 }
 .fp-tunnel-badge.error {
-  background: var(--red-soft, rgba(239, 68, 68, 0.15));
+  background: var(--eink-red-bg, rgba(239, 68, 68, 0.15));
   color: var(--red, #ef4444);
   border: 1px solid var(--red-border, rgba(239, 68, 68, 0.3));
 }

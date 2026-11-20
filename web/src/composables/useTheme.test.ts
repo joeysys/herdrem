@@ -8,6 +8,7 @@ import {
   termPollMsForTheme,
   useTheme,
 } from './useTheme'
+import { EINK_THEME_COLORS } from '../utils/ansi'
 
 afterEach(async () => {
   useTheme().setTheme('dark')
@@ -96,6 +97,19 @@ describe('ansiPaletteModeForTheme', () => {
 })
 
 describe('e-paper ink density palettes', () => {
+  it.each(['e-ink', 'e-ink-color'] as const)('keeps ansi.ts EINK_THEME_COLORS in sync with %s theme tokens', async (id) => {
+    useTheme().setTheme(id)
+    await nextTick()
+    const cs = getComputedStyle(document.documentElement)
+    const expected = EINK_THEME_COLORS[id]
+    expected.ansi.forEach((hex, i) => {
+      expect(cs.getPropertyValue(`--ansi-${i}`).trim().toLowerCase()).toBe(hex)
+    })
+    expect(cs.getPropertyValue('--term-fg').trim().toLowerCase()).toBe(expected.termFg)
+    expect(cs.getPropertyValue('--term-bg').trim().toLowerCase()).toBe(expected.termBg)
+    expect(cs.getPropertyValue('--term-dim').trim().toLowerCase()).toBe(expected.termDim)
+    expect(cs.getPropertyValue('--blue').trim().toLowerCase()).toBe(expected.link)
+  })
   it('gives e-ink pure R=G=B neutral tokens at >= 14.16:1 on white', async () => {
     useTheme().setTheme('e-ink')
     await nextTick()
@@ -140,6 +154,25 @@ describe('e-paper ink density palettes', () => {
       for (const bg of softBgs) {
         expect(contrast(hex, bg)).toBeGreaterThanOrEqual(7.5)
       }
+    }
+  })
+
+  it('scopes --eink-*-bg surface overrides exclusively to e-ink themes so non-eink fallback rgba literals stay intact', async () => {
+    for (const nonEink of ['dark', 'modern-dark', 'light', 'modern-light', 'herdr', 'nord', 'dracula'] as const) {
+      useTheme().setTheme(nonEink)
+      await nextTick()
+      const cs = getComputedStyle(document.documentElement)
+      expect(cs.getPropertyValue('--eink-green-bg').trim()).toBe('')
+      expect(cs.getPropertyValue('--eink-amber-bg').trim()).toBe('')
+      expect(cs.getPropertyValue('--eink-red-bg').trim()).toBe('')
+    }
+    for (const eink of ['e-ink', 'e-ink-color'] as const) {
+      useTheme().setTheme(eink)
+      await nextTick()
+      const cs = getComputedStyle(document.documentElement)
+      expect(cs.getPropertyValue('--eink-green-bg').trim()).not.toBe('')
+      expect(cs.getPropertyValue('--eink-amber-bg').trim()).not.toBe('')
+      expect(cs.getPropertyValue('--eink-red-bg').trim()).not.toBe('')
     }
   })
 })

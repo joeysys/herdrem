@@ -267,6 +267,7 @@
   --green-border: #000000; --red-border: #000000; --blue-border: #000000;
   --orange-border: #000000; --amber-border: #000000;
   --sky-fg: #000000; --sky-bg: var(--blue-soft);
+  --eink-green-bg: var(--green-soft); --eink-amber-bg: var(--amber-soft); --eink-red-bg: var(--red-soft);
   --toast-blocked-fg: #000000; --toast-done-fg: #000000; --toast-warn-fg: #000000;
   --code-target-bg: var(--amber-soft); --code-sel-bg: var(--blue-soft);
 }
@@ -310,6 +311,7 @@
   --green-border: var(--green); --red-border: var(--red); --blue-border: var(--blue);
   --orange-border: var(--orange); --amber-border: var(--amber);
   --sky-fg: var(--blue); --sky-bg: var(--blue-soft);
+  --eink-green-bg: var(--green-soft); --eink-amber-bg: var(--amber-soft); --eink-red-bg: var(--red-soft);
   --toast-blocked-fg: var(--red); --toast-done-fg: var(--green); --toast-warn-fg: var(--amber);
   --code-target-bg: var(--amber-soft); --code-sel-bg: var(--blue-soft);
 }
@@ -338,6 +340,13 @@
 [data-theme='e-ink-color'] * { animation: none !important; transition: none !important; }
 [data-theme='e-ink'] .term-scroll,
 [data-theme='e-ink-color'] .term-scroll { background: var(--term-bg); }
+[data-theme='e-ink'] .ansi-stream .has-bg a.term-file-link,
+[data-theme='e-ink-color'] .ansi-stream .has-bg a.term-file-link { color: var(--term-link-fg, var(--blue)); }
+[data-theme='e-ink'] .ansi-stream .has-bg a.term-file-link:hover,
+[data-theme='e-ink-color'] .ansi-stream .has-bg a.term-file-link:hover {
+  background: var(--blue-soft);
+  color: var(--blue);
+}
 [data-theme='e-ink'] .agent-card.blocked,
 [data-theme='e-ink-color'] .agent-card.blocked,
 [data-theme='e-ink'] .term-input .approve-bar,

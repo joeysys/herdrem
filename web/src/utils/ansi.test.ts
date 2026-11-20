@@ -318,15 +318,62 @@ describe('ansiToHtml palette modes', () => {
       'e-ink-color',
     ]
     for (const mode of allModes) {
+      // On e-paper the dark pair blocks additionally carry a link color that
+      // stays readable on that block; the fg/bg pair itself is untouched.
+      const darkLink = mode === 'e-ink' || mode === 'e-ink-color' ? ';--term-link-fg:rgb(255,255,255)' : ''
       expect(ansiToHtml('\x1b[97;40mpair\x1b[0m', { mode })).toBe(
-        `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[15]};background-color:${DEFAULT_ANSI_COLORS[0]}">pair</span>`,
+        `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[15]};background-color:${DEFAULT_ANSI_COLORS[0]}${darkLink}">pair</span>`,
       )
       expect(ansiToHtml('\x1b[38;2;255;255;255;48;2;30;30;30mpair\x1b[0m', { mode })).toBe(
-        '<span class="has-bg" style="color:rgb(255,255,255);background-color:rgb(30,30,30)">pair</span>',
+        `<span class="has-bg" style="color:rgb(255,255,255);background-color:rgb(30,30,30)${darkLink}">pair</span>`,
       )
       expect(ansiToHtml('\x1b[97;40;7minvpair\x1b[0m', { mode })).toBe(
         `<span class="has-bg" style="color:${DEFAULT_ANSI_COLORS[0]};background-color:${DEFAULT_ANSI_COLORS[15]}">invpair</span>`,
       )
     }
+  })
+
+  it('picks an e-paper file-link color readable on the actual explicit background block', () => {
+    const linkOf = (html: string): [number, number, number] | null => {
+      const m = /--term-link-fg:rgb\((\d+),(\d+),(\d+)\)/.exec(html)
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+    }
+    const cases: Array<[string, AnsiPaletteMode]> = [
+      ['\x1b[97;46mx\x1b[0m', 'e-ink'], // desaturated to dark block
+      ['\x1b[40mx\x1b[0m', 'e-ink'], // no explicit fg on black
+      ['\x1b[97;47mx\x1b[0m', 'e-ink'], // white on #e5e5e5 (preserved pair)
+      ['\x1b[97;48;2;0;205;0mx\x1b[0m', 'e-ink-color'], // white on bright green
+      ['\x1b[97;40mx\x1b[0m', 'e-ink-color'],
+      ['\x1b[30;47mx\x1b[0m', 'e-ink-color'],
+      ['\x1b[7mx\x1b[0m', 'e-ink'], // implicit inverse on --term-fg
+      ['\x1b[2;7mx\x1b[0m', 'e-ink-color'], // dim inverse on --term-dim
+    ]
+    const themeLink: Record<'e-ink' | 'e-ink-color', [number, number, number]> = {
+      'e-ink': [0, 0, 0],
+      'e-ink-color': [0, 56, 168],
+    }
+    const termBg = (v: string, mode: 'e-ink' | 'e-ink-color'): [number, number, number] => {
+      if (v === 'var(--term-fg)') return [0, 0, 0]
+      if (v === 'var(--term-dim)') return mode === 'e-ink' ? [38, 38, 38] : [36, 36, 36]
+      const hex = /^#([0-9a-f]{6})$/i.exec(v)
+      if (hex) {
+        const n = parseInt(hex[1], 16)
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+      }
+      const m = /^rgb\((\d+),(\d+),(\d+)\)$/.exec(v)!
+      return [Number(m[1]), Number(m[2]), Number(m[3])]
+    }
+    for (const [seq, mode] of cases) {
+      const html = ansiToHtml(seq, { mode })
+      const bgValue = /background-color:([^;"]+)/.exec(html)![1]
+      const bg = termBg(bgValue, mode as 'e-ink' | 'e-ink-color')
+      const link = linkOf(html) ?? themeLink[mode as 'e-ink' | 'e-ink-color']
+      expect(ratioL(srgbLum(bg), srgbLum(link))).toBeGreaterThanOrEqual(4.5)
+    }
+    // Light blocks keep the theme link color (no override emitted).
+    expect(ansiToHtml('\x1b[97;47mx\x1b[0m', { mode: 'e-ink' })).not.toContain('--term-link-fg')
+    expect(ansiToHtml('\x1b[30;47mx\x1b[0m', { mode: 'e-ink-color' })).not.toContain('--term-link-fg')
+    // Non-e-paper modes never emit it.
+    expect(ansiToHtml('\x1b[97;40mx\x1b[0m', { mode: 'light' })).not.toContain('--term-link-fg')
   })
 })

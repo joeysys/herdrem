@@ -325,6 +325,78 @@ function clampModernLightInverseBox(rgb: RgbTuple): string {
   return formatRgb(clamped)
 }
 
+/**
+ * Resolved e-paper theme colors used to pick a readable file-link color inside
+ * explicit ANSI background blocks. Keep in sync with themes.css
+ * (`useTheme.test.ts` asserts these against the computed theme tokens).
+ */
+export const EINK_THEME_COLORS: Record<'e-ink' | 'e-ink-color', {
+  ansi: readonly string[]
+  termFg: string
+  termBg: string
+  termDim: string
+  link: string
+}> = {
+  'e-ink': {
+    ansi: [
+      '#000000', '#000000', '#141414', '#1f1f1f', '#000000', '#141414', '#1f1f1f', '#1f1f1f',
+      '#262626', '#000000', '#141414', '#1f1f1f', '#000000', '#141414', '#1f1f1f', '#000000',
+    ],
+    termFg: '#000000',
+    termBg: '#ffffff',
+    termDim: '#262626',
+    link: '#000000',
+  },
+  'e-ink-color': {
+    ansi: [
+      '#000000', '#8f0000', '#005221', '#732d00', '#0038a8', '#6b007b', '#004d5c', '#1a1a1a',
+      '#262626', '#990000', '#005623', '#7d2d00', '#003eb3', '#7a008c', '#005060', '#000000',
+    ],
+    termFg: '#000000',
+    termBg: '#ffffff',
+    termDim: '#242424',
+    link: '#0038a8',
+  },
+}
+
+const LINK_MIN_CONTRAST = 4.5
+
+function resolveEinkCssColor(value: string, mode: 'e-ink' | 'e-ink-color'): RgbTuple | null {
+  const theme = EINK_THEME_COLORS[mode]
+  const v = value.trim()
+  if (v === 'var(--term-fg)') return parseCssRgb(theme.termFg)
+  if (v === 'var(--term-bg)') return parseCssRgb(theme.termBg)
+  if (v === 'var(--term-dim)') return parseCssRgb(theme.termDim)
+  const std = STD_INDEX_BY_TOKEN.get(v)
+  if (std !== undefined) return parseCssRgb(theme.ansi[std])
+  return parseCssRgb(v)
+}
+
+/**
+ * Inside an explicit ANSI background block, linkified file paths must stay
+ * readable against THAT block — not against the canvas the theme link color
+ * (`--blue`) was designed for. Keep the theme link color when it already
+ * reaches 4.5:1 on the block; otherwise use the block's own text color when
+ * that is readable, and fall back to pure black or white. Returns null when no
+ * override is needed (no background, or the theme link color already works).
+ */
+function einkLinkColorFor(css: string[], mode: AnsiPaletteMode): string | null {
+  if (mode !== 'e-ink' && mode !== 'e-ink-color') return null
+  const bgDecl = css.find((d) => d.startsWith('background-color:'))
+  if (!bgDecl) return null
+  const bg = resolveEinkCssColor(bgDecl.slice('background-color:'.length), mode)
+  if (!bg) return null
+  const lBg = relativeLuminance(bg)
+  const theme = EINK_THEME_COLORS[mode]
+  const link = parseCssRgb(theme.link)!
+  if (contrastRatio(lBg, relativeLuminance(link)) >= LINK_MIN_CONTRAST) return null
+  const fgDecl = css.find((d) => d.startsWith('color:'))
+  const fgValue = fgDecl ? fgDecl.slice('color:'.length) : 'var(--term-fg)'
+  const fg = resolveEinkCssColor(fgValue, mode)
+  if (fg && contrastRatio(lBg, relativeLuminance(fg)) >= LINK_MIN_CONTRAST) return formatRgb(fg)
+  return contrastRatio(lBg, 0) >= contrastRatio(lBg, 1) ? 'rgb(0,0,0)' : 'rgb(255,255,255)'
+}
+
 function styleAttr(s: AnsiState, mode: AnsiPaletteMode): string {
   const css: string[] = []
   const isEink = mode === 'e-ink' || mode === 'e-ink-color'
@@ -346,7 +418,14 @@ function styleAttr(s: AnsiState, mode: AnsiPaletteMode): string {
         css.push(`color:${rawBg}`)
         css.push(`background-color:${rawFg ?? 'var(--term-fg)'}`)
       } else {
-        if (rawFg) css.push(`color:${rawFg}`)
+        if (rawFg) {
+          css.push(`color:${rawFg}`)
+        } else {
+          const bgRgb = parseCssRgb(rawBg)
+          if (bgRgb && relativeLuminance(bgRgb) < 0.18) {
+            css.push('color:#ffffff')
+          }
+        }
         css.push(`background-color:${rawBg}`)
       }
     } else if (mode === 'e-ink-color') {
@@ -373,7 +452,11 @@ function styleAttr(s: AnsiState, mode: AnsiPaletteMode): string {
         css.push(`color:${rawBg}`)
         css.push(`background-color:${rawFg ?? 'var(--term-fg)'}`)
       } else {
-        if (rawFg) css.push(`color:${rawFg}`)
+        if (rawFg) {
+          css.push(`color:${rawFg}`)
+        } else if (bgRgb && relativeLuminance(bgRgb) < 0.18) {
+          css.push('color:#ffffff')
+        }
         css.push(`background-color:${rawBg}`)
       }
     } else if (s.inverse) {
@@ -446,6 +529,10 @@ function styleAttr(s: AnsiState, mode: AnsiPaletteMode): string {
 
   if (s.bold) css.push('font-weight:700')
   else if (needsColorWeight) css.push('font-weight:600')
+  if (isEink) {
+    const linkFg = einkLinkColorFor(css, mode)
+    if (linkFg) css.push(`--term-link-fg:${linkFg}`)
+  }
   if (s.dim && !isEink) css.push('opacity:.62')
   if (s.italic) css.push('font-style:italic')
   const deco: string[] = []

@@ -244,13 +244,13 @@ function previewTunnel(t: { public_url: string; token?: string; auth_mode: strin
 }
 .tp-close:hover { color: var(--text); }
 .tp-warn-banner {
-  background: var(--amber-soft, rgba(251, 191, 36, 0.15)); border-bottom: 1px solid var(--amber-border, rgba(251, 191, 36, 0.3));
+  background: var(--eink-amber-bg, rgba(251, 191, 36, 0.15)); border-bottom: 1px solid var(--amber-border, rgba(251, 191, 36, 0.3));
   color: var(--amber); padding: 10px 16px; font-size: var(--text-xs); font-family: var(--font-mono); line-height: 1.5;
 }
 
 .tp-danger-note {
   margin: 0; padding: 8px 10px; border-radius: 6px;
-  background: var(--red-soft, rgba(239, 68, 68, 0.12)); border: 1px solid var(--red-border, rgba(239, 68, 68, 0.35));
+  background: var(--eink-red-bg, rgba(239, 68, 68, 0.12)); border: 1px solid var(--red-border, rgba(239, 68, 68, 0.35));
   color: var(--toast-blocked-fg, #fca5a5); font-size: var(--text-2xs); line-height: 1.5;
 }
 .tp-danger-note code { font-family: var(--font-mono); }
