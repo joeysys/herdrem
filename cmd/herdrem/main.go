@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"herdrem/internal/config"
+	"herdrem/internal/coreclient"
 	"herdrem/internal/herdr"
 	"herdrem/internal/httpserver"
 	"herdrem/internal/hub"
@@ -71,7 +72,13 @@ func main() {
 	cfg.Tunnel = *tunnel
 	cfg.RequireHerdr = *requireHerdr
 
-	logger.Info("starting Herdrem", "addr", cfg.Addr(), "web", cfg.Web, "tunnel", cfg.Tunnel, "data_dir", cfg.DataDir)
+	tuiEnabled, coreEnabled, err := cfg.ValidateBackends()
+	if err != nil {
+		logger.Error("backend configuration error", "err", err)
+		os.Exit(1)
+	}
+
+	logger.Info("starting Herdrem", "addr", cfg.Addr(), "web", cfg.Web, "tunnel", cfg.Tunnel, "data_dir", cfg.DataDir, "tui", tuiEnabled, "core", coreEnabled)
 
 	// --tunnel requires a token — never expose an unauthenticated relay to the public internet
 	if cfg.Tunnel && cfg.Token == "" {
@@ -119,45 +126,94 @@ func main() {
 	// Hub
 	h := hub.New(logger)
 
-	// Herdr client — real CLI when available, fake otherwise (dev).
-	// In production (--require-herdr), a missing CLI is a fatal error so
-	// the relay doesn't silently serve fake data.
+	// Optional TUI backend (skipped completely in core-only mode).
 	var client herdr.Client
-	if cli, err := herdr.NewCLIClient(cfg.HerdrBin, logger); err != nil {
-		if cfg.RequireHerdr {
-			logger.Error("herdr CLI unavailable and --require-herdr is set (refusing to start with fake client)",
-				"err", err, "hint", "install herdr and set HERDR_BIN, or remove --require-herdr for dev mode")
-			os.Exit(1)
+	var poller *poll.Poller
+	if tuiEnabled {
+		// Herdr client — real CLI when available, fake otherwise (dev).
+		// In production (--require-herdr), a missing CLI is a fatal error so
+		// the relay doesn't silently serve fake data.
+		if cli, err := herdr.NewCLIClient(cfg.HerdrBin, logger); err != nil {
+			if cfg.RequireHerdr {
+				logger.Error("herdr CLI unavailable and --require-herdr is set (refusing to start with fake client)",
+					"err", err, "hint", "install herdr and set HERDR_BIN, or remove --require-herdr for dev mode")
+				os.Exit(1)
+			}
+			if coreEnabled {
+				// Dual-backend mode: isolate missing TUI CLI rather than serving fake TUI data alongside real Core.
+				logger.Warn("herdr CLI unavailable; TUI source disabled while Core backend remains active", "err", err)
+			} else {
+				logger.Warn("herdr CLI unavailable, using fake client", "err", err)
+				client = &herdr.FakeClient{}
+			}
+		} else {
+			logger.Info("using herdr CLI", "bin", cfg.HerdrBin, "hosts", cfg.Hosts())
+			client = cli
 		}
-		logger.Warn("herdr CLI unavailable, using fake client", "err", err)
-		client = &herdr.FakeClient{}
-	} else {
-		logger.Info("using herdr CLI", "bin", cfg.HerdrBin, "hosts", cfg.Hosts())
-		client = cli
+
+		// herdr version gate: every configured host must run herdr >= 0.9
+		// (protocol >= 22). In TUI-only mode an incompatible host exits startup;
+		// when Core is also enabled, incompatible TUI hosts are logged and skipped
+		// so Core sessions stay available.
+		var activeHosts []string
+		if client != nil {
+			for _, host := range cfg.Hosts() {
+				st, err := client.ServerStatus(context.Background(), host)
+				if err != nil {
+					logger.Warn("herdr status probe failed; will retry in poll loop", "host", host, "err", err)
+					activeHosts = append(activeHosts, host)
+					continue
+				}
+				if !st.Running {
+					logger.Warn("herdr server not running on host; will retry in poll loop", "host", host)
+					activeHosts = append(activeHosts, host)
+					continue
+				}
+				logger.Info("herdr server", "host", host, "version", st.Version, "protocol", st.Protocol, "socket", st.Socket)
+				if st.Protocol < herdr.MinProtocol || (st.Compatible != nil && !*st.Compatible) {
+					if !coreEnabled {
+						logger.Error("herdr >= 0.9 (protocol >= 22) is required",
+							"host", host, "version", st.Version, "protocol", st.Protocol)
+						os.Exit(1)
+					}
+					logger.Error("herdr TUI host incompatible; isolating host while other sources continue",
+						"host", host, "version", st.Version, "protocol", st.Protocol)
+					continue
+				}
+				activeHosts = append(activeHosts, host)
+			}
+			if len(activeHosts) > 0 {
+				poller = poll.New(client, activeHosts, cfg.Kinds(), h, logger, 0)
+				poller.SetStatePath(cfg.DataDir + "/poller_state.json")
+				applyTiming := func(p store.Prefs) {
+					poller.SetTiming(p)
+				}
+				if prefsStore != nil {
+					applyTiming(prefsStore.Get())
+					prefsStore.SetOnChange(applyTiming)
+				}
+				h.SetOnConnect(func() {
+					poller.OnClientConnect()
+					poller.TriggerPoll()
+				})
+			}
+		}
 	}
 
-	// herdr version gate: every configured host must run herdr >= 0.9
-	// (protocol >= 22) — the relay depends on `api snapshot` and
-	// AgentInfo.state_change_seq. A host that answers with an insufficient
-	// version is a hard failure; an unreachable host is a WARN (transient —
-	// the poll loop keeps retrying it, and the snapshot path enforces the
-	// protocol floor on every successful response anyway).
-	for _, host := range cfg.Hosts() {
-		st, err := client.ServerStatus(context.Background(), host)
-		if err != nil {
-			logger.Warn("herdr status probe failed; will retry in poll loop", "host", host, "err", err)
-			continue
-		}
-		if !st.Running {
-			logger.Warn("herdr server not running on host; will retry in poll loop", "host", host)
-			continue
-		}
-		logger.Info("herdr server", "host", host, "version", st.Version, "protocol", st.Protocol, "socket", st.Socket)
-		if st.Protocol < herdr.MinProtocol || (st.Compatible != nil && !*st.Compatible) {
-			logger.Error("herdr >= 0.9 (protocol >= 22) is required",
-				"host", host, "version", st.Version, "protocol", st.Protocol)
-			os.Exit(1)
-		}
+	// Optional herdr-core backend.
+	var coreMgr *coreclient.Manager
+	if coreEnabled {
+		coreMgr = buildCoreManager(cfg, logger)
+		coreMgr.SetOnChange(func() {
+			sessions, sources, spaces, rev := coreMgr.SnapshotWithRev()
+			h.BroadcastJSON(protocol.CoreSessionsSnapshot{
+				Type:     "core_sessions",
+				Sessions: sessions,
+				Sources:  sources,
+				Spaces:   spaces,
+				Rev:      rev,
+			})
+		})
 	}
 
 	// Optional pprof endpoint on a dedicated loopback listener. Off by default;
@@ -175,31 +231,54 @@ func main() {
 		}
 	}
 
-	// Poller (per-host + kinds filter; also serves as the pane router)
-	poller := poll.New(client, cfg.Hosts(), cfg.Kinds(), h, logger, 0)
-	poller.SetStatePath(cfg.DataDir + "/poller_state.json")
-	// Push the persisted timing prefs into the poller now and on every later
-	// prefs_set — the loop retunes itself without a restart.
-	applyTiming := func(p store.Prefs) {
-		poller.SetTiming(p)
+	// File service (sandboxed reads/listings; merges authorized roots from TUI poller + Core manager)
+	fileRoots := func(host string) []string {
+		var out []string
+		seen := make(map[string]bool)
+		add := func(roots []string) {
+			for _, r := range roots {
+				if r != "" && !seen[r] {
+					seen[r] = true
+					out = append(out, r)
+				}
+			}
+		}
+		if poller != nil {
+			add(poller.CwdRoots(host))
+		}
+		if coreMgr != nil {
+			add(coreMgr.CwdRoots(host))
+		}
+		return out
 	}
-	if prefsStore != nil {
-		applyTiming(prefsStore.Get())
-		prefsStore.SetOnChange(applyTiming)
-	}
-	// Trigger an immediate poll only after the hub has registered the client —
-	// triggering earlier races registration and observes zero connected
-	// clients, so catch-up enrichment would still be skipped for a cycle.
-	h.SetOnConnect(func() {
-		poller.OnClientConnect()
-		poller.TriggerPoll()
+	fileAllowedHosts := mergeAllowedHosts(tuiEnabled, cfg.Hosts(), coreMgr)
+	fileSvc := service.NewFileService(fileRoots, logger)
+	fileSvc.SetScopedRoots(func(host string) []service.ScopedRoot {
+		var out []service.ScopedRoot
+		if poller != nil {
+			for _, r := range poller.CwdRoots(host) {
+				if r != "" {
+					out = append(out, service.ScopedRoot{Path: r})
+				}
+			}
+		}
+		if coreMgr != nil {
+			for _, cr := range coreMgr.ScopedCwdRoots(host) {
+				if cr.Path != "" {
+					out = append(out, service.ScopedRoot{
+						Path:          cr.Path,
+						ApprovedRoots: cr.ApprovedRoots,
+					})
+				}
+			}
+		}
+		return out
 	})
-
-	// File service (sandboxed reads/listings; roots from the poller's panes)
-	fileSvc := service.NewFileService(poller.CwdRoots, logger)
-	fileSvc.SetAllowedHosts(cfg.Hosts())
-	fileSvc.SetGitWriteHook(poller.InvalidateGitPath)
-	poller.SetFileService(fileSvc)
+	fileSvc.SetAllowedHosts(fileAllowedHosts)
+	if poller != nil {
+		fileSvc.SetGitWriteHook(poller.InvalidateGitPath)
+		poller.SetFileService(fileSvc)
+	}
 
 	// Static FS
 	var staticFS fs.FS
@@ -217,31 +296,47 @@ func main() {
 		}
 	}
 
-	// Service (command dispatch; poller routes commands to the right host)
-	svc := service.New(client, poller, todoStore, prefsStore, fileSvc, h, logger)
+	// Service (command dispatch; poller routes TUI commands, coreMgr routes Core sessions)
+	var paneRouter herdr.PaneRouter
+	if poller != nil {
+		paneRouter = poller
+	}
+	svc := service.New(client, paneRouter, todoStore, prefsStore, fileSvc, h, logger)
 	if historyStore != nil {
 		svc.SetHistory(historyStore)
 	}
-	svc.SetContentSubscriber(poller)
-	svc.SetAllowedHosts(cfg.Hosts())
+	if poller != nil {
+		svc.SetContentSubscriber(poller)
+	}
+	if coreMgr != nil {
+		svc.SetCoreManager(coreMgr)
+	}
+	// TUI command execution allowlist stays strictly scoped to TUI hosts;
+	// Core File/Git host mappings (HERDREM_CORE_HOST_MAP) must never expand
+	// TUI pane/session/worktree SSH authorization.
+	if tuiEnabled {
+		svc.SetAllowedHosts(cfg.Hosts())
+	}
 
 	// Web Push is off until a browser on a stable origin turns it on.
-	// Status transitions from the poller (events or the snapshot fallback)
-	// are the only trigger.
 	var pushNote *webpush.Notifier
 	if wp, err := store.OpenWebPush(cfg.DataDir + "/webpush.json"); err != nil {
 		logger.Error("webpush store", "err", err)
 	} else {
 		pushNote = webpush.NewNotifier(wp, func(host, id string) (herdr.Pane, bool) {
-			if host == "" {
-				host = "local"
+			if poller == nil {
+				return herdr.Pane{}, false
+			}
+			want := host
+			if want == "" {
+				want = "local"
 			}
 			for _, pane := range poller.Snapshot() {
-				paneHost := pane.Host
-				if paneHost == "" {
-					paneHost = "local"
+				got := pane.Host
+				if got == "" {
+					got = "local"
 				}
-				if paneHost == host && pane.PaneID == id {
+				if pane.PaneID == id && got == want {
 					return pane, true
 				}
 			}
@@ -255,11 +350,19 @@ func main() {
 				os.Exit(1)
 			}
 		}
+	}
+
+	if poller != nil && pushNote != nil {
 		poller.SetStatusWatcher(pushNote.OnTransition)
 	}
 
-	// HTTP server
-	srv := httpserver.New(cfg, h, client, todoStore, svc, fileSvc, poller, staticFS, logger)
+	// HTTP server (pass typed nil guard so paneSnapshotter interface is truly nil when poller is disabled)
+	var srv *httpserver.Server
+	if poller != nil {
+		srv = httpserver.New(cfg, h, client, todoStore, svc, fileSvc, poller, staticFS, logger)
+	} else {
+		srv = httpserver.New(cfg, h, client, todoStore, svc, fileSvc, nil, staticFS, logger)
+	}
 	srv.SetWebPush(pushNote)
 	portInt, err := cfg.ParsePort()
 	if err != nil {
@@ -296,8 +399,13 @@ func main() {
 	// Start hub
 	go h.Run(ctx)
 
-	// Start poller
-	go poller.Run(ctx)
+	// Start enabled backend loops
+	if poller != nil {
+		go poller.Run(ctx)
+	}
+	if coreMgr != nil {
+		go coreMgr.Run(ctx)
+	}
 
 	// Tunnel error channel — if --tunnel is requested and cloudflared fails, cancel server
 	tunnelErrCh := make(chan error, 1)
@@ -391,4 +499,49 @@ func startTunnel(ctx context.Context, port string, logger *slog.Logger, errCh ch
 		logger.Error("cloudflared exited", "err", err)
 		errCh <- fmt.Errorf("cloudflared exited: %w", err)
 	}
+}
+
+func buildCoreClient(ic config.CoreInstanceConfig) *coreclient.Client {
+	if ic.StdioCmd != "" {
+		return coreclient.NewClient(coreclient.NewStdioTransport(ic.StdioCmd, false))
+	}
+	return coreclient.NewClient(coreclient.NewUnixTransport(ic.Socket))
+}
+
+func buildCoreManager(cfg config.Config, logger *slog.Logger) *coreclient.Manager {
+	roots := cfg.CoreAllowedRoots()
+	hostMap := cfg.CoreMachineHostMap()
+	var instances []*coreclient.Instance
+	for _, ic := range cfg.CoreConfigs() {
+		cli := buildCoreClient(ic)
+		logger.Info("configuring herdr-core instance", "id", ic.ID, "address", cli.Transport().Address())
+		instances = append(instances, coreclient.NewInstance(coreclient.InstanceOptions{
+			ID:             ic.ID,
+			Client:         cli,
+			AllowedRoots:   roots,
+			MachineHostMap: hostMap,
+			Logger:         logger,
+		}))
+	}
+	return coreclient.NewManager(instances)
+}
+
+func mergeAllowedHosts(tuiEnabled bool, tuiHosts []string, coreMgr *coreclient.Manager) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(list []string) {
+		for _, h := range list {
+			if h != "" && !seen[h] {
+				seen[h] = true
+				out = append(out, h)
+			}
+		}
+	}
+	if tuiEnabled {
+		add(tuiHosts)
+	}
+	if coreMgr != nil {
+		add(coreMgr.AllowedHosts())
+	}
+	return out
 }

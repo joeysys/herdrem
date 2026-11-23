@@ -8,6 +8,7 @@ import { useTodoStore } from '../stores/todo'
 import { usePreviewsStore } from '../stores/preview'
 import { useFilesStore } from '../stores/files'
 import { useDiffStore } from '../stores/diff'
+import { useCoreSessionsStore } from '../stores/coreSessions'
 import { relayMatchesPageOrigin, relayNeedsToken, sessionTokenFor } from '../utils/relay'
 import { safeStorage } from '../utils/storage'
 
@@ -33,11 +34,14 @@ export function useRelayConnection() {
   const previews = usePreviewsStore()
   const files = useFilesStore()
   const diff = useDiffStore()
+  const coreSessions = useCoreSessionsStore()
 
   function resetSessionState() {
     term.closePane()
     term.toggleFullscreen(false)
     term.clearAllCache()
+    coreSessions.clearAllCache()
+    coreSessions.reset()
     agents.resetConnectionState()
     todo.setAll([])
     tunnels.clear()

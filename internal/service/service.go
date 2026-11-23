@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"herdrem/internal/coreclient"
 	"herdrem/internal/herdr"
 	"herdrem/internal/hub"
 	"herdrem/internal/protocol"
@@ -21,6 +22,7 @@ import (
 type Service struct {
 	client       herdr.Client
 	router       herdr.PaneRouter
+	coreMgr      *coreclient.Manager
 	todoStore    *store.Store
 	prefsStore   *store.PrefsStore
 	historyStore *store.HistoryStore
@@ -271,9 +273,31 @@ func (s *Service) HandleMessage(ctx context.Context, conn *websocket.Conn, data 
 		s.handleWorktreeOpen(ctx, conn, data)
 	case "worktree_remove":
 		s.handleWorktreeRemove(ctx, conn, data)
+	case "core_sessions_list":
+		s.handleCoreSessionsList(ctx, conn, data)
+	case "core_session_get":
+		s.handleCoreSessionGet(ctx, conn, data)
+	case "core_session_run":
+		s.handleCoreSessionRun(ctx, conn, data)
+	case "core_session_read":
+		s.handleCoreSessionRead(ctx, conn, data)
+	case "core_session_send":
+		s.handleCoreSessionSend(ctx, conn, data)
+	case "core_session_keys":
+		s.handleCoreSessionKeys(ctx, conn, data)
 	default:
 		s.sendError(ctx, conn, msgType, "unknown message type")
 	}
+}
+
+func (s *Service) requireTUI(paneID string) (string, string) {
+	if coreclient.IsCoreSessionID(paneID) {
+		return "core session_id cannot be routed to legacy TUI pane operations; use core_session_* messages", "invalid"
+	}
+	if s.client == nil {
+		return "tui backend is disabled", "unavailable"
+	}
+	return "", ""
 }
 
 func (s *Service) handleReadPane(ctx context.Context, conn *websocket.Conn, data []byte) {
@@ -284,6 +308,10 @@ func (s *Service) handleReadPane(ctx context.Context, conn *websocket.Conn, data
 	}
 	if msg.PaneID == "" {
 		s.sendError(ctx, conn, "read_pane", "missing pane_id")
+		return
+	}
+	if errMsg, errKey := s.requireTUI(msg.PaneID); errMsg != "" {
+		s.sendErrorKey(ctx, conn, "read_pane", errMsg, errKey)
 		return
 	}
 	lines := msg.Lines
@@ -420,6 +448,10 @@ func (s *Service) handleSendText(ctx context.Context, conn *websocket.Conn, data
 		s.failSend(ctx, conn, "send_text", msg.RequestID, "missing pane_id", "invalid")
 		return
 	}
+	if errMsg, errKey := s.requireTUI(msg.PaneID); errMsg != "" {
+		s.failSend(ctx, conn, "send_text", msg.RequestID, errMsg, errKey)
+		return
+	}
 	if msg.ExpectTail != "" {
 		screen, err := s.readVisible(ctx, msg.PaneID)
 		if err != nil {
@@ -466,6 +498,10 @@ func (s *Service) handleSendKeys(ctx context.Context, conn *websocket.Conn, data
 	}
 	if msg.PaneID == "" {
 		s.failSend(ctx, conn, "send_keys", msg.RequestID, "missing pane_id", "invalid")
+		return
+	}
+	if errMsg, errKey := s.requireTUI(msg.PaneID); errMsg != "" {
+		s.failSend(ctx, conn, "send_keys", msg.RequestID, errMsg, errKey)
 		return
 	}
 	keys := []string{msg.Keys}
@@ -600,6 +636,9 @@ func (s *Service) handleRespond(ctx context.Context, conn *websocket.Conn, data 
 	s.once(ctx, conn, "respond", msg.OperationID, msg.BootID, msg.RequestID, false, func() (any, error) {
 		if msg.PaneID == "" {
 			return nil, &opError{key: "invalid", msg: "missing pane_id"}
+		}
+		if errMsg, errKey := s.requireTUI(msg.PaneID); errMsg != "" {
+			return nil, &opError{key: errKey, msg: errMsg}
 		}
 		if msg.PromptID != "" {
 			stale, err := s.promptStale(ctx, msg.PaneID, msg.PromptID)
@@ -865,6 +904,9 @@ func (s *Service) handlePaneCreate(ctx context.Context, conn *websocket.Conn, da
 		return
 	}
 	s.once(ctx, conn, "pane_create", msg.OperationID, msg.BootID, "", false, func() (any, error) {
+		if errMsg, errKey := s.requireTUI(msg.FromPaneID); errMsg != "" {
+			return nil, &opError{key: errKey, msg: errMsg}
+		}
 		host := msg.Host
 		if host == "" && msg.FromPaneID != "" {
 			host = s.hostFor(msg.FromPaneID)

@@ -217,7 +217,10 @@ func (fs *FileService) tracking(ctx context.Context, host, cwd string) (tracking
 func (fs *FileService) gitConfigGet(ctx context.Context, host, cwd, key string) (string, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := remoteGitCommand(ctx, host, cwd, "config", "--local", "--get", key)
+	cmd, err := fs.prepareGitCommand(ctx, host, cwd, "config", "--local", "--get", key)
+	if err != nil {
+		return "", false, err
+	}
 	out, err := runCaptured(cmd)
 	if err == nil {
 		return strings.TrimSpace(out), true, nil
@@ -245,7 +248,11 @@ func (fs *FileService) worktreeClean(ctx context.Context, host, cwd string) (boo
 func (fs *FileService) runGitCaptured(ctx context.Context, timeout time.Duration, host, cwd string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	output, err := runCaptured(remoteGitCommand(ctx, host, cwd, args...))
+	cmd, err := fs.prepareGitCommand(ctx, host, cwd, args...)
+	if err != nil {
+		return "", err
+	}
+	output, err := runCaptured(cmd)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			err = fmt.Errorf("timed out after %s", timeout)

@@ -12,11 +12,13 @@ log() {
 
 usage() {
     cat <<'EOF'
-Usage: deploy/install.sh [--source | --binary] [--dry-run] [--no-linger]
+Usage: deploy/install.sh [--source | --binary] [--backends tui|core|tui,core] [--dry-run] [--no-linger]
        curl -fsSL https://github.com/joeysys/herdrem/releases/latest/download/install.sh | bash
 
 Install herdrem for the current user, then enable its systemd user service.
-Herdr must already be installed for this user.
+When the tui backend is enabled (default), Herdr must already be installed for
+this user. For Core-only installations, pass --backends core (or set
+HERDREM_BACKENDS=core) to skip Herdr TUI lookup and omit --require-herdr.
 
 By default, the installer looks for a cloned herdrem tree — next to deploy/,
 in the script's own directory, or in the current directory (which is the only
@@ -29,7 +31,8 @@ clone's own herdrem binary is never a fallback for the build, and a piped run
 never uses a loose herdrem file (use --binary to name one explicitly).
 
 Environment:
-  HERDR_BIN             Herdr command or absolute path (default: herdr)
+  HERDREM_BACKENDS      Enabled backends: tui (default), core, or tui,core
+  HERDR_BIN             Herdr command or absolute path (default: herdr; tui only)
   HERDREM_INSTALL_DIR   herdrem install directory (default: ~/.local/bin)
   HERDREM_DOWNLOAD_URL  release asset URL override
                         (default: latest GitHub release for this OS/arch)
@@ -37,17 +40,26 @@ Environment:
                         (default: checksums.txt next to the asset URL)
 
 Options:
-  --source     require a clone and build from it (no download fallback)
-  --binary     require and install the herdrem binary next to deploy/
-  --dry-run    validate and print the plan without changing anything
-  --no-linger  do not enable user lingering
+  --source             require a clone and build from it (no download fallback)
+  --binary             require and install the herdrem binary next to deploy/
+  --backends <list>    enabled backends: tui (default), core, or tui,core
+  --dry-run            validate and print the plan without changing anything
+  --no-linger          do not enable user lingering
 EOF
 }
 
 dry_run=0
 enable_linger=1
 install_mode=auto
-for arg in "$@"; do
+backends_explicit=0
+backends_spec=""
+if [[ -n "${HERDREM_BACKENDS:-}" ]]; then
+    backends_spec="$HERDREM_BACKENDS"
+    backends_explicit=1
+fi
+while (( $# > 0 )); do
+    arg="$1"
+    shift
     case "$arg" in
         --source)
             [[ "$install_mode" == auto ]] || { usage >&2; exit 2; }
@@ -56,6 +68,16 @@ for arg in "$@"; do
         --binary)
             [[ "$install_mode" == auto ]] || { usage >&2; exit 2; }
             install_mode=binary
+            ;;
+        --backends)
+            (( $# > 0 )) || { usage >&2; exit 2; }
+            backends_spec="$1"
+            backends_explicit=1
+            shift
+            ;;
+        --backends=*)
+            backends_spec="${arg#--backends=}"
+            backends_explicit=1
             ;;
         --dry-run)
             (( dry_run == 0 )) || { usage >&2; exit 2; }
@@ -80,6 +102,70 @@ done
 (( EUID != 0 )) || die 'run this as the user who runs herdr, not as root'
 command -v systemctl >/dev/null 2>&1 || die 'systemctl is required'
 linger_user="$(id -un)"
+
+config_dir="$HOME/.config/herdrem"
+env_file="$config_dir/herdrem.env"
+unit_dir="$HOME/.config/systemd/user"
+unit_file="$unit_dir/herdrem.service"
+
+# Read the last active HERDREM_BACKENDS assignment from an env file (matching
+# systemd EnvironmentFile= / herdrem env-file precedence) so re-running
+# `./deploy/install.sh` without flags preserves an existing Core-only or
+# dual-backend deployment instead of silently reverting to TUI-only.
+read_env_backends() {
+    local file="$1" line val found=""
+    [[ -f "$file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -n "$line" && "${line:0:1}" != "#" ]] || continue
+        line="${line#export }"
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$line" == HERDREM_BACKENDS=* ]]; then
+            val="${line#HERDREM_BACKENDS=}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
+                val="${val:1:${#val}-2}"
+            elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
+                val="${val:1:${#val}-2}"
+            fi
+            found="$val"
+        fi
+    done <"$file"
+    [[ -n "$found" ]] || return 1
+    printf '%s\n' "$found"
+}
+
+if (( ! backends_explicit )); then
+    if existing_backends="$(read_env_backends "$env_file")"; then
+        backends_spec="$existing_backends"
+    else
+        backends_spec="tui"
+    fi
+fi
+
+want_tui=0
+want_core=0
+IFS=',' read -r -a backend_tokens <<<"$backends_spec"
+for tok in "${backend_tokens[@]}"; do
+    tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%"${tok##*[![:space:]]}"}"
+    tok="${tok,,}"
+    [[ -n "$tok" ]] || continue
+    case "$tok" in
+        tui) want_tui=1 ;;
+        core) want_core=1 ;;
+        *) die "invalid HERDREM_BACKENDS token '$tok' (valid: tui, core)" ;;
+    esac
+done
+(( want_tui || want_core )) || die "HERDREM_BACKENDS must include tui and/or core"
+if (( want_tui && want_core )); then
+    normalized_backends="tui,core"
+elif (( want_core )); then
+    normalized_backends="core"
+else
+    normalized_backends="tui"
+fi
 
 if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
     piped=0
@@ -112,6 +198,8 @@ Type=simple
 # This is a systemd user unit: it runs as the current user and uses that
 # user's Herdr socket/session. The installer renders this ExecStart with the
 # absolute installed Herdrem path. It does not start or supervise `herdr server`.
+# For core-only deployments (HERDREM_BACKENDS=core in herdrem.env), omit
+# `--require-herdr` (it applies only when the TUI backend is enabled).
 ExecStart=%h/.local/bin/herdrem serve --web --require-herdr
 Restart=on-failure
 RestartSec=3
@@ -208,6 +296,22 @@ HERDREM_BIND=127.0.0.1
 # this relay's direct egress to them (FCM, Mozilla, Apple) is blocked.
 # Accepts http, https, socks5, or socks5h URLs.
 # HERDREM_WEBPUSH_PROXY=http://127.0.0.1:7080
+
+# Enabled execution backends: tui (default), core, or tui,core.
+# Note: --require-herdr conflicts with core-only HERDREM_BACKENDS=core.
+# HERDREM_BACKENDS=tui
+
+# Optional local herdr-core Unix socket path (empty = auto-discover local hc socket).
+# HERDREM_CORE_SOCKET=
+
+# Optional comma-separated Core instances: id=socket or id=stdio:<cmd>.
+# HERDREM_CORE_INSTANCES=local=/run/user/1000/herdr-core/default.sock
+
+# Optional comma-separated approved root directories for Core File/Git & terminal.run.
+# HERDREM_CORE_ROOTS=/home/you/projects
+
+# Optional comma-separated machine=host mappings authorizing remote Core machines for File/Git.
+# HERDREM_CORE_HOST_MAP=rohan=user@rohan
 EMBEDDED_ENV
 }
 
@@ -345,20 +449,33 @@ resolve_executable() {
     type -P -- "$name"
 }
 
-herdr_selector="${HERDR_BIN:-herdr}"
-if ! herdr_path="$(resolve_executable "$herdr_selector")"; then
-    die "herdr was not found; install it first, add it to PATH, or set HERDR_BIN=/absolute/path/to/herdr"
+herdr_path=''
+herdr_bin_dir=''
+if (( want_tui )); then
+    herdr_selector="${HERDR_BIN:-herdr}"
+    if ! herdr_path="$(resolve_executable "$herdr_selector")"; then
+        die "herdr was not found; install it first, add it to PATH, or set HERDR_BIN=/absolute/path/to/herdr (or pass --backends core for Core-only)"
+    fi
+    herdr_bin_dir="$(cd -- "$(dirname -- "$herdr_path")" && pwd -P)"
 fi
-herdr_bin_dir="$(cd -- "$(dirname -- "$herdr_path")" && pwd -P)"
+
+core_bin_path=''
+core_bin_dir=''
+if (( want_core )); then
+    if core_bin_path="$(resolve_executable hc 2>/dev/null || resolve_executable herdr-core 2>/dev/null || true)" && [[ -n "$core_bin_path" ]]; then
+        core_bin_dir="$(cd -- "$(dirname -- "$core_bin_path")" && pwd -P)"
+    fi
+fi
 
 install_dir="${HERDREM_INSTALL_DIR:-$HOME/.local/bin}"
 [[ "$install_dir" == /* ]] || die 'HERDREM_INSTALL_DIR must be an absolute path'
 herdrem_path="$install_dir/herdrem"
 
-config_dir="$HOME/.config/herdrem"
-env_file="$config_dir/herdrem.env"
-unit_dir="$HOME/.config/systemd/user"
-unit_file="$unit_dir/herdrem.service"
+if (( want_tui )); then
+    serve_args="serve --web --require-herdr"
+else
+    serve_args="serve --web"
+fi
 
 if (( dry_run )); then
     printf 'Dry run: no files or services will be changed.\n\n'
@@ -372,8 +489,15 @@ if (( dry_run )); then
         printf 'Input mode:    download release binary\n'
         printf 'Would fetch:   %s\n' "$(release_url || printf '<no prebuilt asset for %s/%s>' "$(uname -s)" "$(uname -m)")"
     fi
+    printf 'Backends:      %s\n' "$normalized_backends"
     printf 'Would install: %s\n' "$herdrem_path"
-    printf 'Herdr:         %s\n' "$herdr_path"
+    printf 'ExecStart:     %s %s\n' "$herdrem_path" "$serve_args"
+    if (( want_tui )); then
+        printf 'Herdr:         %s\n' "$herdr_path"
+    fi
+    if (( want_core )); then
+        printf 'Herdr Core:    %s\n' "${core_bin_path:-<socket auto-discovery / HERDREM_CORE_SOCKET>}"
+    fi
     printf 'Environment:   %s (create if missing, preserve user values)\n' "$env_file"
     printf 'User unit:     %s (write absolute ExecStart, preserve custom units)\n' "$unit_file"
     printf 'Systemd:       daemon-reload, enable, restart herdrem.service\n'
@@ -428,9 +552,24 @@ systemd_quote() {
 
 path_begin='# BEGIN herdrem-install.sh managed PATH'
 path_end='# END herdrem-install.sh managed PATH'
-path_value="$install_dir:$herdr_bin_dir:/usr/local/bin:/usr/bin:/bin"
-herdr_line="HERDR_BIN=$(systemd_quote "$herdr_path")"
-path_line="PATH=$(systemd_quote "$path_value")"
+path_value="$install_dir"
+if [[ -n "$herdr_bin_dir" && ":$path_value:" != *":$herdr_bin_dir:"* ]]; then
+    path_value="$path_value:$herdr_bin_dir"
+fi
+if [[ -n "$core_bin_dir" && ":$path_value:" != *":$core_bin_dir:"* ]]; then
+    path_value="$path_value:$core_bin_dir"
+fi
+path_value="$path_value:/usr/local/bin:/usr/bin:/bin"
+
+managed_block="$path_begin"
+if [[ "$normalized_backends" != "tui" ]] || (( backends_explicit )); then
+    managed_block+=$'\n'"HERDREM_BACKENDS=$(systemd_quote "$normalized_backends")"
+fi
+if [[ -n "$herdr_path" ]]; then
+    managed_block+=$'\n'"HERDR_BIN=$(systemd_quote "$herdr_path")"
+fi
+managed_block+=$'\n'"PATH=$(systemd_quote "$path_value")"
+managed_block+=$'\n'"$path_end"
 
 if grep -qFx -- "$path_begin" "$env_file"; then
     grep -qFx -- "$path_end" "$env_file" || die "incomplete managed PATH block in $env_file"
@@ -440,17 +579,17 @@ if grep -qFx -- "$path_begin" "$env_file"; then
         skip && $0 == end { skip = 0; next }
         !skip { print }
     ' "$env_file" >"$temp_env"
-    printf '\n%s\n%s\n%s\n%s\n' "$path_begin" "$herdr_line" "$path_line" "$path_end" >>"$temp_env"
+    printf '\n%s\n' "$managed_block" >>"$temp_env"
     chmod 0600 "$temp_env"
     mv -- "$temp_env" "$env_file"
 else
-    printf '\n%s\n%s\n%s\n%s\n' "$path_begin" "$herdr_line" "$path_line" "$path_end" >>"$env_file"
+    printf '\n%s\n' "$managed_block" >>"$env_file"
     chmod 0600 "$env_file"
 fi
 
 render_unit() {
     local target="$1"
-    local exec_line="ExecStart=$(systemd_quote "$herdrem_path") serve --web --require-herdr"
+    local exec_line="ExecStart=$(systemd_quote "$herdrem_path") $serve_args"
     local sed_line
 
     sed_line="${exec_line//\\/\\\\}"
@@ -465,7 +604,7 @@ is_stock_unit() {
     sed -E \
         -e '/^[[:space:]]*#/d' \
         -e '/^[[:space:]]*$/d' \
-        -e 's|^ExecStart=.* serve --web --require-herdr$|ExecStart=__HERDREM__ serve --web --require-herdr|' \
+        -e 's|^ExecStart=.* serve --web( --require-herdr)?$|ExecStart=__HERDREM__ serve --web|' \
         "$candidate"
 }
 

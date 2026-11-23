@@ -1,0 +1,702 @@
+package coreclient
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func waitUntil(t *testing.T, timeout time.Duration, pred func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("condition not met before timeout")
+}
+
+func TestInstanceEvents_OrderMissedNullClearReconnectAndHerdrAppTree(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	// Terminals WITHOUT herdr.space/herdr.tab labels — attribution must come
+	// from traversing herdr-app 0.1.16's SharedTab.root tree + floating blocks.
+	srv.terminals["t1"] = Terminal{
+		Address:   "t1",
+		Cwd:       "/base/dir",
+		State:     "live",
+		CreatedMS: 100,
+		Labels:    map[string]string{},
+	}
+	srv.terminals["t2"] = Terminal{
+		Address:   "t2",
+		Cwd:       "/base/dir",
+		State:     "live",
+		CreatedMS: 101,
+		Labels:    map[string]string{},
+	}
+	srv.docHerdrApp = json.RawMessage(`{
+		"spaces": [{
+			"id": "sp1",
+			"name": "Work",
+			"folder": "/base/dir",
+			"tabs": [{
+				"id": "tb1",
+				"name": "Main",
+				"root": {
+					"id": "r1",
+					"type": "row",
+					"children": [
+						{
+							"id": "c1",
+							"type": "column",
+							"children": [
+								{"id": "b1", "type": "block", "content": {"terminal": "t1"}}
+							],
+							"floating": [
+								{"id": "fl1", "content": {"terminal": "t2"}}
+							]
+						}
+					]
+				}
+			}]
+		}]
+	}`)
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{
+		ID:             "local",
+		Client:         cli,
+		InitialBackoff: 30 * time.Millisecond,
+		MaxBackoff:     100 * time.Millisecond,
+	})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	// 1. Wait for initial snapshot + recursive herdr-app layout attribution (both tree & floating).
+	waitUntil(t, 2*time.Second, func() bool {
+		sessions, sources, spaces := mgr.Snapshot()
+		return len(sources) == 1 && sources[0].Health == SourceReady && len(sessions) == 2 && len(spaces) == 1
+	})
+	sessions, _, _ := mgr.Snapshot()
+	byAddr := map[string]SessionView{}
+	for _, s := range sessions {
+		byAddr[s.NativeAddress] = s
+	}
+	if byAddr["t1"].SpaceLabel != "Work" || byAddr["t1"].TabLabel != "Main" {
+		t.Fatalf("tree terminal attribution = (%q, %q), want (Work, Main)", byAddr["t1"].SpaceLabel, byAddr["t1"].TabLabel)
+	}
+	if byAddr["t2"].SpaceLabel != "Work" || byAddr["t2"].TabLabel != "Main" {
+		t.Fatalf("floating terminal attribution = (%q, %q), want (Work, Main)", byAddr["t2"].SpaceLabel, byAddr["t2"].TabLabel)
+	}
+
+	// 2. Stale seq (<= 10) ignored; Core 0.1.21 status event sets blocked; explicit null clears it.
+	srv.pushEvent(EventParams{
+		Seq:      9,
+		Type:     "status",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"status":{"state":"error"},"records":{},"reported":true}`),
+	})
+	srv.pushEvent(EventParams{
+		Seq:      11,
+		Type:     "status",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"status":{"state":"blocked","kind":"permission","msg":"allow bash?"},"records":{},"reported":true}`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		for _, v := range s {
+			if v.NativeAddress == "t1" {
+				return v.AgentState == "blocked"
+			}
+		}
+		return false
+	})
+	// Explicit {"status":null,"records":{},"reported":true} MUST clear blocked status.
+	srv.pushEvent(EventParams{
+		Seq:      12,
+		Type:     "status",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"status":null,"records":{},"reported":true}`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		for _, v := range s {
+			if v.NativeAddress == "t1" {
+				return v.RawStatus == nil && v.AgentState == "no_agent"
+			}
+		}
+		return false
+	})
+
+	// 3. Foreground event sets foreground CWD, then explicit `null` clears it and restores base CWD.
+	srv.pushEvent(EventParams{
+		Seq:      13,
+		Type:     "foreground",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"pid":99,"name":"vim","argv":["vim"],"cwd":"/sub/fg"}`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		for _, v := range s {
+			if v.NativeAddress == "t1" {
+				return v.ForegroundName == "vim" && v.Cwd == "/sub/fg"
+			}
+		}
+		return false
+	})
+	srv.pushEvent(EventParams{
+		Seq:      14,
+		Type:     "foreground",
+		Terminal: "t1",
+		Data:     json.RawMessage(`null`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		for _, v := range s {
+			if v.NativeAddress == "t1" {
+				return v.ForegroundName == "" && v.Cwd == "/base/dir"
+			}
+		}
+		return false
+	})
+
+	// 4. Core 0.1.21 top-level `method: "missed"` notification rebuilds snapshot AND refetches layout.
+	docsBeforeMissed := srv.docGetCount.Load()
+	srv.pushMissed(20, []Terminal{
+		{Address: "t5", Cwd: "/tmp", State: "live", CreatedMS: 200, Labels: map[string]string{}},
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		return len(s) == 1 && s[0].NativeAddress == "t5" && srv.docGetCount.Load() > docsBeforeMissed
+	})
+	// Event with seq <= 20 must be ignored after missed rebuild.
+	srv.pushEvent(EventParams{Seq: 19, Type: "removed", Terminal: "t5"})
+	time.Sleep(50 * time.Millisecond)
+	sessions, _, _ = mgr.Snapshot()
+	if len(sessions) != 1 || sessions[0].NativeAddress != "t5" {
+		t.Fatalf("stale event after missed modified snapshot: %+v", sessions)
+	}
+
+	// Empty `missed` snapshot (`terminals: []`) MUST clear all terminals.
+	srv.pushMissed(25, []Terminal{})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		return len(s) == 0
+	})
+
+	// 5. Disconnect -> offline -> reconnect with new seq baseline (seq=10 again on new connection).
+	srv.mu.Lock()
+	srv.terminals = map[string]Terminal{
+		"t3": {Address: "t3", Cwd: "/tmp", State: "live", CreatedMS: 300},
+	}
+	srv.mu.Unlock()
+	srv.dropSubscribers()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		s, sources, _ := mgr.Snapshot()
+		return len(sources) == 1 && sources[0].Health == SourceReady && len(s) == 1 && s[0].NativeAddress == "t3"
+	})
+	srv.pushEvent(EventParams{
+		Seq:      11,
+		Type:     "title",
+		Terminal: "t3",
+		Data:     json.RawMessage(`{"title":"after-reconnect"}`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		s, _, _ := mgr.Snapshot()
+		return len(s) == 1 && s[0].Title == "after-reconnect"
+	})
+}
+
+func TestStdioSubscription_StaysAliveHandlesEventsAndCloses(t *testing.T) {
+	// Write a tiny shell script speaking Core 0.1.21 JSON-RPC over stdin/stdout.
+	scriptPath := filepath.Join(t.TempDir(), "fake-hc-connect.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"hello"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"core":{"id":"stdio-1","name":"remotebox"},"version":"0.1.21","generation":1,"framed":false,"methods":["hello","terminal.list","terminal.get","terminal.run","terminal.read","terminal.send","terminal.keys","events.subscribe"],"features":["events"]}}\n'
+      ;;
+    *'"method":"events.subscribe"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"seq":1,"terminals":[]}}\n'
+      sleep 0.05
+      printf '{"jsonrpc":"2.0","method":"event","params":{"seq":2,"type":"created","terminal":"t1","data":{"address":"t1","argv":["sh"],"cwd":"/srv","state":"live","created_ms":100,"screen":"exact","cols":80,"rows":24,"labels":{}}}}\n'
+      sleep 30
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := NewClient(NewStdioTransport(scriptPath, false))
+	inst := NewInstance(InstanceOptions{
+		ID:             "stdio-remote",
+		Client:         cli,
+		InitialBackoff: 50 * time.Millisecond,
+		MaxBackoff:     100 * time.Millisecond,
+	})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.Run(ctx)
+	}()
+
+	waitUntil(t, 3*time.Second, func() bool {
+		sessions, sources, _ := mgr.Snapshot()
+		return len(sources) == 1 && sources[0].Health == SourceReady && len(sessions) == 1 && sessions[0].NativeAddress == "t1"
+	})
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stdio subscription did not stop cleanly on cancel")
+	}
+}
+
+func TestManagerGetAndRun_DoNotClobberNewerSubscriptionState(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.terminals["t1"] = Terminal{Address: "t1", Cwd: "/tmp", State: "live", CreatedMS: 100}
+	srv.onGetStart = make(chan struct{}, 1)
+	srv.onGetResume = make(chan struct{})
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{ID: "local", Client: cli})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	sid := EncodeSessionID("local", "local", "t1")
+	waitUntil(t, 2*time.Second, func() bool {
+		_, ok := mgr.Resolve(sid)
+		return ok
+	})
+
+	// Start a slow terminal.get; while it is in flight, push a subscription `removed` event.
+	type getRes struct {
+		view SessionView
+		rev  uint64
+		err  error
+	}
+	getDone := make(chan getRes, 1)
+	go func() {
+		v, rev, err := mgr.GetWithRev(ctx, sid)
+		getDone <- getRes{view: v, rev: rev, err: err}
+	}()
+	<-srv.onGetStart
+
+	srv.pushEvent(EventParams{Seq: 11, Type: "removed", Terminal: "t1"})
+	waitUntil(t, 2*time.Second, func() bool {
+		_, ok := mgr.Resolve(sid)
+		return !ok
+	})
+
+	// Let the stale terminal.get finish: it must NOT resurrect t1 AND must NOT
+	// return the stale SessionView (must return not_found error).
+	close(srv.onGetResume)
+	gr := <-getDone
+	if gr.err == nil {
+		t.Fatalf("stale terminal.get after removal returned view %+v (rev=%d), want error", gr.view, gr.rev)
+	}
+	if _, ok := mgr.Resolve(sid); ok {
+		t.Fatal("stale terminal.get resurrected a removed session")
+	}
+
+	// Now test delayed terminal.run racing with subscription created + status.
+	srv.onRunStart = make(chan struct{}, 1)
+	srv.onRunResume = make(chan struct{})
+	type runRes struct {
+		view SessionView
+		rev  uint64
+		err  error
+	}
+	runDone := make(chan runRes, 1)
+	go func() {
+		v, _, rev, err := mgr.RunTerminalWithRev(ctx, "local", RunParams{Argv: []string{"sh"}, Cwd: "/tmp"})
+		runDone <- runRes{view: v, rev: rev, err: err}
+	}()
+	<-srv.onRunStart
+
+	// Subscription delivers t9 created + working BEFORE terminal.run returns.
+	srv.pushEvent(EventParams{
+		Seq:      12,
+		Type:     "created",
+		Terminal: "t9",
+		Data:     json.RawMessage(`{"address":"t9","argv":["sh"],"cwd":"/tmp","state":"live","created_ms":1000,"labels":{}}`),
+	})
+	srv.pushEvent(EventParams{
+		Seq:      13,
+		Type:     "status",
+		Terminal: "t9",
+		Data:     json.RawMessage(`{"status":{"state":"working"},"records":{},"reported":true}`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		r, ok := mgr.Resolve(EncodeSessionID("local", "local", "t9"))
+		return ok && r.View.AgentState == "working"
+	})
+
+	close(srv.onRunResume)
+	rr := <-runDone
+	if rr.err != nil {
+		t.Fatalf("RunTerminalWithRev err = %v", rr.err)
+	}
+	if rr.view.AgentState != "working" || rr.rev == 0 {
+		t.Fatalf("RunTerminalWithRev returned stale view/rev = (%q, %d), want (working, >0)", rr.view.AgentState, rr.rev)
+	}
+	r, ok := mgr.Resolve(EncodeSessionID("local", "local", "t9"))
+	if !ok || r.View.AgentState != "working" {
+		t.Fatalf("stale terminal.run overwrote subscription state: %+v", r.View)
+	}
+}
+
+func TestRunTerminalReplyAfterAuthoritativeEmptyMissed(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.onRunStart = make(chan struct{}, 1)
+	srv.onRunResume = make(chan struct{})
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{ID: "local", Client: cli})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	waitUntil(t, 2*time.Second, func() bool {
+		_, sources, _ := mgr.Snapshot()
+		return len(sources) == 1 && sources[0].Health == SourceReady
+	})
+
+	type runRes struct {
+		view SessionView
+		rev  uint64
+		err  error
+	}
+	runDone := make(chan runRes, 1)
+	go func() {
+		v, _, rev, err := mgr.RunTerminalWithRev(ctx, "local", RunParams{Argv: []string{"sh"}, Cwd: "/tmp"})
+		runDone <- runRes{view: v, rev: rev, err: err}
+	}()
+	<-srv.onRunStart
+
+	sid9 := EncodeSessionID("local", "local", "t9")
+
+	// 1. Subscription observes t9 created while terminal.run reply is still in flight.
+	srv.pushEvent(EventParams{
+		Seq:      12,
+		Type:     "created",
+		Terminal: "t9",
+		Data:     json.RawMessage(`{"address":"t9","argv":["sh"],"cwd":"/tmp","state":"live","created_ms":1000,"labels":{}}`),
+	})
+	waitUntil(t, 2*time.Second, func() bool {
+		_, ok := mgr.Resolve(sid9)
+		return ok
+	})
+
+	// 2. Authoritative empty `missed` snapshot removes t9 without an explicit `removed` event.
+	srv.pushMissed(13, []Terminal{})
+	waitUntil(t, 2*time.Second, func() bool {
+		_, ok := mgr.Resolve(sid9)
+		return !ok
+	})
+
+	// 3. Delayed terminal.run reply arrives: it MUST NOT restore t9 or publish a live view.
+	close(srv.onRunResume)
+	rr := <-runDone
+	if rr.err == nil {
+		t.Fatalf("delayed run reply after authoritative empty missed succeeded with view=%+v rev=%d, want error", rr.view, rr.rev)
+	}
+	if _, ok := mgr.Resolve(sid9); ok {
+		t.Fatalf("delayed run reply restored t9 after authoritative empty missed snapshot")
+	}
+	if sessions, _, _, _ := mgr.SnapshotWithRev(); len(sessions) != 0 {
+		t.Fatalf("SnapshotWithRev after delayed run reply = %+v, want empty", sessions)
+	}
+
+	// 4. Subsequent normal terminal.run still works cleanly.
+	srv.mu.Lock()
+	srv.onRunStart = nil
+	srv.onRunResume = nil
+	srv.mu.Unlock()
+	view, _, rev, err := mgr.RunTerminalWithRev(ctx, "local", RunParams{Name: "fresh", Argv: []string{"sh"}, Cwd: "/tmp"})
+	if err != nil {
+		t.Fatalf("subsequent normal RunTerminalWithRev err = %v", err)
+	}
+	if view.Name != "fresh" || rev == 0 {
+		t.Fatalf("subsequent RunTerminalWithRev = (%+v, rev=%d), want fresh/>0", view, rev)
+	}
+}
+
+func TestManagerAuthorizationBoundary_LocalAndRemoteTargetDisagreement(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+	// Local path inside allowedDir exists locally, but remote symlink resolves outside!
+	remoteEscapedPath := filepath.Join(allowedDir, "escape-link")
+	// Remote-only path does NOT exist on relay's local FS, but remote target confirms it is inside roots.
+	remoteValidPath := "/remote-only/project"
+
+	srv.terminals["t1"] = Terminal{Address: "t1", Cwd: allowedDir, State: "live", CreatedMS: 1}
+	srv.terminals["t2"] = Terminal{Address: "t2", Cwd: outsideDir, State: "live", CreatedMS: 2}
+	srv.terminals["rohan/t3"] = Terminal{Address: "rohan/t3", Cwd: remoteValidPath, State: "live", CreatedMS: 3}
+	srv.terminals["rohan/t4"] = Terminal{Address: "rohan/t4", Cwd: remoteEscapedPath, State: "live", CreatedMS: 4}
+	srv.terminals["unmapped/t5"] = Terminal{Address: "unmapped/t5", Cwd: allowedDir, State: "live", CreatedMS: 5}
+
+	var allowRemoteValid atomic.Bool
+	allowRemoteValid.Store(true)
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{
+		ID:             "local",
+		Client:         cli,
+		AllowedRoots:   []string{allowedDir},
+		MachineHostMap: map[string]string{"rohan": "user@rohan"},
+		RemoteRootChecker: func(_ context.Context, host, path string, _ []string) bool {
+			return host == "user@rohan" && path == remoteValidPath && allowRemoteValid.Load()
+		},
+	})
+	inst.applySnapshot(srv.hello, 1, []Terminal{
+		srv.terminals["t1"],
+		srv.terminals["t2"],
+		srv.terminals["rohan/t3"],
+		srv.terminals["rohan/t4"],
+		srv.terminals["unmapped/t5"],
+	})
+	mgr := NewManager([]*Instance{inst})
+
+	// Wait for background remote probe to confirm rohan/t3.
+	waitUntil(t, 2*time.Second, func() bool {
+		sessions, _, _ := mgr.Snapshot()
+		for _, s := range sessions {
+			if s.NativeAddress == "rohan/t3" {
+				return s.Capabilities.Files && s.FileHost == "user@rohan"
+			}
+		}
+		return false
+	})
+
+	byAddr := make(map[string]SessionView)
+	sessions, _, _ := mgr.Snapshot()
+	for _, s := range sessions {
+		byAddr[s.NativeAddress] = s
+	}
+
+	if !byAddr["t1"].Capabilities.Files || byAddr["t1"].FileHost != "local" {
+		t.Errorf("local in-root session should allow files/git: %+v", byAddr["t1"])
+	}
+	if byAddr["t2"].Capabilities.Files || byAddr["t2"].Capabilities.Git {
+		t.Errorf("outside-root local session must disable files/git: %+v", byAddr["t2"])
+	}
+	if !byAddr["rohan/t3"].Capabilities.Files || byAddr["rohan/t3"].FileHost != "user@rohan" {
+		t.Errorf("remote-verified session should allow files/git even when path absent locally: %+v", byAddr["rohan/t3"])
+	}
+	if byAddr["rohan/t4"].Capabilities.Files || byAddr["rohan/t4"].Capabilities.Git {
+		t.Errorf("remote path rejected by target host must NOT be allowed just because local prefix matches: %+v", byAddr["rohan/t4"])
+	}
+	if byAddr["unmapped/t5"].Capabilities.Files || byAddr["unmapped/t5"].Capabilities.Git {
+		t.Errorf("unmapped remote machine must disable files/git: %+v", byAddr["unmapped/t5"])
+	}
+	if _, _, err := mgr.RunTerminal(context.Background(), "local", RunParams{Argv: []string{"sh"}, Cwd: outsideDir}); err == nil {
+		t.Error("RunTerminal with local cwd outside approved roots must fail")
+	}
+	if _, _, err := mgr.RunTerminal(context.Background(), "local", RunParams{Argv: []string{"sh"}, On: "rohan", Cwd: remoteEscapedPath}); err == nil {
+		t.Error("RunTerminal on remote machine must fail when remote target rejects cwd")
+	}
+	if _, _, err := mgr.RunTerminal(context.Background(), "local", RunParams{Argv: []string{"sh"}, On: "unmapped", Cwd: allowedDir}); err == nil {
+		t.Error("RunTerminal on unmapped remote machine must fail when roots are configured")
+	}
+
+	// Dynamic target change: once remote symlink retargets outside roots, an
+	// immediate RunTerminal MUST fail without reusing any cached positive verdict.
+	if _, _, err := mgr.RunTerminal(context.Background(), "local", RunParams{Argv: []string{"sh"}, On: "rohan", Cwd: remoteValidPath}); err != nil {
+		t.Fatalf("initial RunTerminal on valid remote path err = %v", err)
+	}
+	allowRemoteValid.Store(false)
+	if _, _, err := mgr.RunTerminal(context.Background(), "local", RunParams{Argv: []string{"sh"}, On: "rohan", Cwd: remoteValidPath}); err == nil {
+		t.Fatal("RunTerminal reused stale positive verdict after remote root resolution changed")
+	}
+
+	// ScopedCwdRoots must pair authorized session CWDs with configured approved roots.
+	scoped := mgr.ScopedCwdRoots("user@rohan")
+	if len(scoped) != 1 || scoped[0].Path != remoteValidPath || len(scoped[0].ApprovedRoots) != 1 || scoped[0].ApprovedRoots[0] != allowedDir {
+		t.Fatalf("ScopedCwdRoots(user@rohan) = %+v, want path=%q approved=[%q]", scoped, remoteValidPath, allowedDir)
+	}
+}
+
+func TestManagerNonBlockingRemoteCheck_HealthyInstancePublishes(t *testing.T) {
+	slowSrv := newFakeCoreServer(t)
+	slowSrv.terminals["rohan/t1"] = Terminal{Address: "rohan/t1", Cwd: "/remote/slow", State: "live", CreatedMS: 10}
+	healthySrv := newFakeCoreServer(t)
+	healthySrv.terminals["t2"] = Terminal{Address: "t2", Cwd: "/tmp", State: "live", CreatedMS: 20}
+
+	releaseSlow := make(chan struct{})
+	defer close(releaseSlow)
+	probeStarted := make(chan struct{}, 1)
+
+	slowInst := NewInstance(InstanceOptions{
+		ID:             "slow",
+		Client:         NewClient(NewUnixTransport(slowSrv.sockPath)),
+		AllowedRoots:   []string{"/remote"},
+		MachineHostMap: map[string]string{"rohan": "user@rohan"},
+		RemoteRootChecker: func(ctx context.Context, _, _ string, _ []string) bool {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseSlow:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		},
+	})
+	healthyInst := NewInstance(InstanceOptions{
+		ID:     "healthy",
+		Client: NewClient(NewUnixTransport(healthySrv.sockPath)),
+	})
+	mgr := NewManager([]*Instance{slowInst, healthyInst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	// Healthy instance MUST become ready and publish its session immediately,
+	// while the slow instance's remote root check is still blocked.
+	start := time.Now()
+	waitUntil(t, 1*time.Second, func() bool {
+		sessions, sources, _ := mgr.Snapshot()
+		var gotHealthy, gotSlowUnverified bool
+		for _, s := range sessions {
+			if s.InstanceID == "healthy" && s.NativeAddress == "t2" {
+				gotHealthy = true
+			}
+			if s.InstanceID == "slow" && s.NativeAddress == "rohan/t1" {
+				gotSlowUnverified = !s.Capabilities.Files && !s.Capabilities.Git
+			}
+		}
+		readyCount := 0
+		for _, src := range sources {
+			if src.Health == SourceReady {
+				readyCount++
+			}
+		}
+		return readyCount == 2 && gotHealthy && gotSlowUnverified
+	})
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("healthy snapshot was delayed by slow remote checker: %v", elapsed)
+	}
+	<-probeStarted
+
+	// Live events on healthy instance must ALSO publish while slow checker is blocked.
+	healthySrv.pushEvent(EventParams{
+		Seq:      11,
+		Type:     "title",
+		Terminal: "t2",
+		Data:     json.RawMessage(`{"title":"fast-update"}`),
+	})
+	waitUntil(t, 1*time.Second, func() bool {
+		r, ok := mgr.Resolve(EncodeSessionID("healthy", "local", "t2"))
+		return ok && r.View.Title == "fast-update"
+	})
+}
+
+func TestInstanceEvents_RemoteMachineHerdrAppLayoutAndDocEvent(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.terminals["t1"] = Terminal{Address: "t1", Cwd: "/local", State: "live", CreatedMS: 100}
+	srv.terminals["rohan/t7"] = Terminal{Address: "rohan/t7", Cwd: "/remote/proj", State: "live", CreatedMS: 101}
+	srv.machines = []MachineView{{Name: "rohan", State: "connected"}}
+	srv.docHerdrApp = json.RawMessage(`{
+		"spaces": [{
+			"id": "sp-local",
+			"name": "Local Space",
+			"tabs": [{
+				"id": "tb-local",
+				"name": "Local Tab",
+				"root": {"id": "b1", "type": "block", "content": {"terminal": "t1"}}
+			}]
+		}]
+	}`)
+	srv.docHerdrAppByMachine = map[string]json.RawMessage{
+		"rohan": json.RawMessage(`{
+			"spaces": [{
+				"id": "sp-rohan",
+				"name": "Rohan Space",
+				"tabs": [{
+					"id": "tb-rohan",
+					"name": "Rohan Tab",
+					"root": {
+						"id": "r1",
+						"type": "row",
+						"children": [{"id": "b7", "type": "block", "content": {"terminal": "t7"}}]
+					}
+				}]
+			}]
+		}`),
+	}
+
+	inst := NewInstance(InstanceOptions{
+		ID:     "local",
+		Client: NewClient(NewUnixTransport(srv.sockPath)),
+	})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	waitUntil(t, 2*time.Second, func() bool {
+		rLocal, okL := mgr.Resolve(EncodeSessionID("local", "local", "t1"))
+		rRemote, okR := mgr.Resolve(EncodeSessionID("local", "rohan", "t7"))
+		return okL && okR &&
+			rLocal.View.SpaceLabel == "Local Space" &&
+			rRemote.View.SpaceLabel == "Rohan Space" &&
+			rRemote.View.TabLabel == "Rohan Tab"
+	})
+
+	// Update ONLY rohan's layout via Core 0.1.21 `doc` event carrying `machine: "rohan"`.
+	srv.mu.Lock()
+	srv.docHerdrAppByMachine["rohan"] = json.RawMessage(`{
+		"spaces": [{
+			"id": "sp-rohan",
+			"name": "Rohan Renamed",
+			"tabs": [{
+				"id": "tb-rohan",
+				"name": "Rohan Tab 2",
+				"root": {"id": "b7", "type": "block", "content": {"terminal": "t7"}}
+			}]
+		}]
+	}`)
+	srv.mu.Unlock()
+	srv.pushEvent(EventParams{
+		Seq:     11,
+		Type:    "doc",
+		Machine: "rohan",
+		Data:    json.RawMessage(`{"name":"herdr-app","version":2}`),
+	})
+
+	waitUntil(t, 2*time.Second, func() bool {
+		rLocal, okL := mgr.Resolve(EncodeSessionID("local", "local", "t1"))
+		rRemote, okR := mgr.Resolve(EncodeSessionID("local", "rohan", "t7"))
+		return okL && okR &&
+			rLocal.View.SpaceLabel == "Local Space" &&
+			rRemote.View.SpaceLabel == "Rohan Renamed" &&
+			rRemote.View.TabLabel == "Rohan Tab 2"
+	})
+}

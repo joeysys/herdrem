@@ -79,7 +79,7 @@ func (fs *FileService) checkGitCwd(host, cwd string) error {
 	if cwd == "" || !filepath.IsAbs(cwd) {
 		return ErrGitInvalid
 	}
-	return isSafePath(cwd, fs.roots(host))
+	return fs.checkHostPath(host, cwd)
 }
 
 // GitStatus returns the status of cwd's subtree.
@@ -255,7 +255,10 @@ func (fs *FileService) GitCommit(ctx context.Context, host, cwd, message string)
 	defer fs.notifyGitWrite(host, cwd)
 	ctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
-	cmd := remoteGitCommand(ctx, host, cwd, "commit", "-F", "-")
+	cmd, err := fs.prepareGitCommand(ctx, host, cwd, "commit", "-F", "-")
+	if err != nil {
+		return GitCommitResult{}, err
+	}
 	cmd.Stdin = strings.NewReader(message)
 	output, err := runCaptured(cmd)
 	if err != nil {
@@ -279,6 +282,26 @@ var remoteShellCommand = func(ctx context.Context, host, cwd, command string) *e
 	return exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, script)
 }
 
+func remoteCommitShellScript(cwd string, roots []ScopedRoot, command string) string {
+	return remoteResolveScriptWithPolicy(filepath.Clean(cwd), roots, "") +
+		` cd "$r" && GIT_TERMINAL_PROMPT=0 sh -c ` + shellQuote(command)
+}
+
+// prepareShellCommand re-authorizes (host, cwd) right before spawning the
+// commit command (after any preceding headSummary call). Empty or revoked roots
+// fail closed without starting the process; remote hosts ALWAYS enforce the
+// matching ScopedRoot policies inside the SSH invocation with no unchecked fallback.
+func (fs *FileService) prepareShellCommand(ctx context.Context, host, cwd, command string) (*exec.Cmd, error) {
+	matching, err := fs.resolveAuthorizedRoots(host, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if !isLocal(host) {
+		return remotePolicySSHCommand(ctx, host, remoteCommitShellScript(cwd, matching, command)), nil
+	}
+	return remoteShellCommand(ctx, host, cwd, command), nil
+}
+
 // RunCommitCommand runs the configured commit command in cwd. It is
 // non-interactive: stdin is empty, git cannot prompt, and it is killed after
 // commitCmdTimeout. The command comes from relay prefs, never from the
@@ -295,7 +318,11 @@ func (fs *FileService) RunCommitCommand(ctx context.Context, host, cwd, command 
 	before := fs.headSummary(ctx, host, cwd).Hash
 	ctx, cancel := context.WithTimeout(ctx, commitCmdTimeout)
 	defer cancel()
-	output, err := runCaptured(remoteShellCommand(ctx, host, cwd, command))
+	cmd, err := fs.prepareShellCommand(ctx, host, cwd, command)
+	if err != nil {
+		return GitCommitResult{}, err
+	}
+	output, err := runCaptured(cmd)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			err = fmt.Errorf("timed out after %s", commitCmdTimeout)

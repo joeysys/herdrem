@@ -3,6 +3,7 @@ import { ref, computed, watch } from 'vue';
 import { ws } from '../api/ws';
 import { useTodoStore } from './todo';
 import { useRelaysStore } from './relays';
+import { useCoreSessionsStore } from './coreSessions';
 import type { ServerMessage, Pane, TodoBinding, WorkspaceGitSummary, SpaceRef } from '../api/types';
 import { safeStorage } from '../utils/storage';
 import { applyServerMessage, noteDisconnect, syncApprovalNotes } from './sendAck';
@@ -215,6 +216,7 @@ export const useConnectionStore = defineStore('connection', () => {
     const agents = useAgentsStore();
     agents.resetConnectionState();
     syncApprovalNotes([]);
+    useCoreSessionsStore().setRelayScope(url.value);
     features.value = [];
     bootId.value = '';
     if (unsubStatus) unsubStatus();
@@ -241,6 +243,7 @@ export const useConnectionStore = defineStore('connection', () => {
         useAgentsStore().resetConnectionState();
         noteDisconnect();
         notePendingDisconnect();
+        useCoreSessionsStore().noteDisconnect();
       }
     });
   }
@@ -264,6 +267,7 @@ export const useConnectionStore = defineStore('connection', () => {
     bootId.value = boot || '';
     booted.value = true;
     bootTimedOut.value = false;
+    useCoreSessionsStore().noteHello();
   }
 
   return {

@@ -9,10 +9,10 @@ import {
   canMarkRead,
   paneTitle,
   todoKey,
+  workspaceLabel,
   spaceKey,
   spaceRefOfPane,
   paneSpaceKey,
-  workspaceLabel,
   displayAgent,
   shellLabel,
   relTime,
@@ -26,6 +26,12 @@ import { useDiffStore } from './stores/diff';
 import { usePrefsStore } from './stores/prefs';
 import { useCmdHistoryStore } from './stores/cmdHistory';
 import { useTunnelsStore } from './stores/tunnels';
+import {
+  coreAgentStateMeta,
+  coreCwdBase,
+  coreSessionTitle,
+  useCoreSessionsStore,
+} from './stores/coreSessions';
 import { useRegisterSW } from 'virtual:pwa-register/vue';
 import { useRelayConnection } from './composables/useRelayConnection';
 import { pushOpenPaneId, useNotify } from './composables/useNotify';
@@ -45,13 +51,14 @@ import { ws } from './api/ws';
 import { dispatchRespond, promptChecked } from './utils/guard';
 import { applySessionMessage, operationFields } from './utils/session';
 import { approvalNotes } from './stores/sendAck';
-import type { ServerMessage, Pane, SpaceRef } from './api/types';
+import type { ServerMessage, Pane, CoreSession, SpaceRef } from './api/types';
 import { relayHostLabel, relayHttpBase, relayMatchesPageOrigin, relayNeedsToken, sessionTokenFor } from './utils/relay';
 import { createAutoHideScroll, autoHideStep, AUTO_HIDE } from './utils/autoHideHeader';
 import TermView from './components/term/TermView.vue';
+import CoreSessionView from './components/core/CoreSessionView.vue';
+import NewCoreSessionModal from './components/core/NewCoreSessionModal.vue';
 import AgentIcon from './components/agent/AgentIcon.vue';
 import AgentFilters from './components/agent/AgentFilters.vue';
-import ViewModeControls from './components/agent/ViewModeControls.vue';
 import ContextMenu from './components/agent/ContextMenu.vue';
 import SpaceView from './components/space/SpaceView.vue';
 import SettingsPanel from './components/settings/SettingsPanel.vue';
@@ -60,6 +67,7 @@ import FilePreview from './components/files/FilePreview.vue';
 import DiffPreview from './components/files/DiffPreview.vue';
 import TunnelPanel from './components/tunnel/TunnelPanel.vue';
 import TodoManager from './components/todo/TodoManager.vue';
+import ViewModeControls from './components/agent/ViewModeControls.vue';
 import ShortcutHelp from './components/common/ShortcutHelp.vue';
 import CommandPalette from './components/common/CommandPalette.vue';
 
@@ -74,6 +82,7 @@ const diff = useDiffStore();
 const prefs = usePrefsStore();
 const cmdHistory = useCmdHistoryStore();
 const tunnelsStore = useTunnelsStore();
+const coreSessions = useCoreSessionsStore();
 const { boot, switchTo } = useRelayConnection();
 const notify = useNotify();
 const { haptic } = useHaptic();
@@ -89,13 +98,17 @@ const swUpdating = ref(false);
 const { needRefresh, updateServiceWorker } = useRegisterSW({
   onNeedRefresh() {
     updateDismissed.value = false;
-    swUpdating.value = false;
   },
   onRegisteredSW(_url, r) {
     if (r) setInterval(() => r.update(), 60 * 60 * 1000);
   },
 });
 
+// workbox-window posts SKIP_WAITING only while registration.waiting exists.
+// When that worker is gone (killed or redundant in a long-lived tab) the post
+// is a silent no-op, no 'controlling' event follows, and the click looks dead.
+// The button promised a reload, so fall back to one when the event-driven
+// reload does not happen first — the timer is moot once the page unloads.
 const UPDATE_RELOAD_FALLBACK_MS = 2500;
 async function onUpdateReload() {
   if (swUpdating.value) return;
@@ -117,7 +130,10 @@ import { safeStorage } from './utils/storage';
 const appTitle = document.title || 'Herdrem';
 const view = ref<'list' | 'term'>('list');
 const activePaneId = ref('');
-const viewMode = ref<'list' | 'spaces'>((safeStorage.getItem('herdrem_viewmode') as 'list' | 'spaces') || 'list');
+const activeCoreSessionId = ref('');
+const showNewCoreModal = ref(false);
+const savedViewMode = safeStorage.getItem('herdrem_viewmode');
+const viewMode = ref<'list' | 'spaces'>(savedViewMode === 'spaces' ? 'spaces' : 'list');
 const activeSpace = ref<SpaceRef | null>(null);
 const showSettings = ref(false);
 const showHelp = ref(false);
@@ -294,6 +310,10 @@ watch([() => files.browserOpen, () => files.preview], ([browser, preview]) => {
 let pendingOpenPane: string | null = null;
 const paneFromURL = new URLSearchParams(window.location.search).get('pane');
 if (paneFromURL) pendingOpenPane = paneFromURL;
+// Core deep links use `?session=core:...`, isolated from TUI `?pane=`.
+let pendingOpenCoreSession: string | null = null;
+const sessionFromURL = new URLSearchParams(window.location.search).get('session');
+if (sessionFromURL && sessionFromURL.startsWith('core:')) pendingOpenCoreSession = sessionFromURL;
 const now = ref(Math.floor(Date.now() / 1000));
 let relativeTimeTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -353,6 +373,10 @@ function closeTopLayer(): boolean {
   }
   if (showNewPane.value) {
     showNewPane.value = false;
+    return true;
+  }
+  if (showNewCoreModal.value) {
+    showNewCoreModal.value = false;
     return true;
   }
   if (ctxOpen.value) {
@@ -590,12 +614,70 @@ watch(isEink, () => {
   if (relativeTimeTimer) startRelativeTimeTimer();
 });
 
-const splitMode = computed(() => isDesktop.value && view.value === 'term' && activePaneId.value !== '');
-// On mobile, hide the app topbar for full-screen pane views and file/diff
+const splitMode = computed(
+  () => isDesktop.value && view.value === 'term' && (activePaneId.value !== '' || activeCoreSessionId.value !== ''),
+);
+// On mobile, hide the app topbar for full-screen pane/core views and file/diff
 // overlays so previews opened from the home list cover the app header too.
 const hideTopbarOnMobile = computed(
   () => !isDesktop.value && (view.value === 'term' || Boolean(files.preview) || diff.open || files.browserOpen),
 );
+const hasCoreFeature = computed(() => conn.hasFeature('core-sessions'));
+const showTUISessions = computed(() => !hasCoreFeature.value || coreSessions.sourceFilter !== 'core');
+const showCoreSessions = computed(() => hasCoreFeature.value && coreSessions.sourceFilter !== 'tui');
+const filteredCoreSessions = computed<CoreSession[]>(() => {
+  if (!showCoreSessions.value) return [];
+  const q = agents.search.trim().toLowerCase();
+  const list = coreSessions.sessions.filter((s) => {
+    if (!q) return true;
+    const hay = [
+      coreSessionTitle(s),
+      s.session_id,
+      s.native_address,
+      s.machine_id,
+      s.cwd,
+      s.space_label,
+      s.tab_label,
+      s.agent_state,
+    ].map((v) => (v || '').toLowerCase());
+    return hay.some((v) => v.includes(q));
+  });
+  return list.slice().sort((a, b) => {
+    const ba = a.terminal_state !== 'finished' && a.agent_state === 'blocked' ? 0 : 1;
+    const bb = b.terminal_state !== 'finished' && b.agent_state === 'blocked' ? 0 : 1;
+    if (ba !== bb) return ba - bb;
+    return (b.created_ms || 0) - (a.created_ms || 0);
+  });
+});
+const coreSpaceGroups = computed(() => {
+  const groups = new Map<string, { id: string; label: string; isLayout: boolean; sessions: CoreSession[] }>();
+  for (const s of filteredCoreSessions.value) {
+    const isLayout = Boolean(s.space_id || s.space_label);
+    const id = isLayout ? `space:${s.space_id || s.space_label}` : `dir:${s.cwd || s.machine_id || 'core'}`;
+    const label = isLayout
+      ? (s.space_label || s.space_id || 'Core Space')
+      : (coreCwdBase(s) || s.machine_id || 'Core');
+    let g = groups.get(id);
+    if (!g) {
+      g = { id, label, isLayout, sessions: [] };
+      groups.set(id, g);
+    }
+    g.sessions.push(s);
+  }
+  return [...groups.values()];
+});
+const showTUISpaceView = computed(() => {
+  if (!showTUISessions.value) return false
+  // In Core-only mode (no TUI agents feature and no TUI panes), don't render
+  // an empty TUI SpaceView above Core groups.
+  if (hasCoreFeature.value && !conn.hasFeature('agents') && agents.filtered.length === 0) return false
+  return true
+})
+watch(showTUISpaceView, (shown) => {
+  // Leaving TUI SpaceView (e.g. switching sourceFilter from a TUI Space to
+  // Core-only) must clear activeSpace so Core groups render instead of a blank list.
+  if (!shown && activeSpace.value) activeSpace.value = null;
+});
 const listPaneEl = ref<HTMLElement | null>(null);
 const swUpdateEl = ref<HTMLElement | null>(null);
 const updateBarH = ref(0);
@@ -637,9 +719,9 @@ const currentRelayName = computed(() => {
 function setViewMode(m: 'list' | 'spaces') {
   viewMode.value = m;
   safeStorage.setItem('herdrem_viewmode', m);
+  if (m !== 'spaces') activeSpace.value = null;
   // Desktop split: entering spaces lands inside the workspace containing the
-  // open terminal instead of the grid. (On mobile the toggle isn't reachable
-  // while a term is open, so grid behavior there is unchanged.)
+  // open terminal instead of the grid (if still visible under current filters).
   if (m === 'spaces' && splitMode.value) {
     const pane = agents.agents.find((a) => a.pane_id === activePaneId.value);
     if (pane) {
@@ -651,6 +733,8 @@ function setViewMode(m: 'list' | 'spaces') {
 }
 
 function openTerminal(paneId: string) {
+  activeCoreSessionId.value = '';
+  coreSessions.closeSession();
   activePaneId.value = paneId;
   view.value = 'term';
   ctxOpen.value = false;
@@ -658,14 +742,36 @@ function openTerminal(paneId: string) {
   pushHistory('term');
 }
 
+function openCoreSession(sessionId: string) {
+  activePaneId.value = '';
+  activeCoreSessionId.value = sessionId;
+  view.value = 'term';
+  ctxOpen.value = false;
+  closePaneLayers();
+  pushHistory('term');
+}
+
 function closeTerminal() {
   if (term.fullscreen) term.toggleFullscreen(false);
   view.value = 'list';
   activePaneId.value = '';
+  activeCoreSessionId.value = '';
+  coreSessions.closeSession();
   // Desktop split's ‹ calls this directly instead of going through back, so
   // nothing else would close the pane's panels.
   closePaneLayers();
   // Keep activeSpace so SpaceView re-enters the same space on back
+}
+
+function openCoreFiles(s: CoreSession) {
+  if (!s.capabilities.files || !s.cwd || !conn.hasFeature('files')) return;
+  files.openBrowserAt(s.cwd, s.cwd, s.file_host || 'local', s.session_id);
+}
+
+function openCoreGit(s: CoreSession) {
+  if (!s.capabilities.git || !s.cwd || !conn.hasFeature('git-diff')) return;
+  const mode = conn.hasFeature('git-commit') ? 'status' : 'unstaged';
+  diff.openDiff(s.cwd, s.file_host || 'local', mode, '', '', s.session_id);
 }
 
 /** The file browser, file preview and diff panel all belong to the open pane. */
@@ -714,7 +820,7 @@ function onSpaceNewTab(workspaceId: string, host?: string) {
 
 function overlayOpen(): boolean {
   return showPalette.value || showHelp.value || showTodoManager.value || showSettings.value || showNewPane.value
-    || ctxOpen.value || showRelaySwitch.value || diff.open || !!files.preview || files.browserOpen;
+    || showNewCoreModal.value || ctxOpen.value || showRelaySwitch.value || diff.open || !!files.preview || files.browserOpen;
 }
 
 function isShown(el: HTMLElement): boolean {
@@ -1193,6 +1299,27 @@ onMounted(() => {
       else tunnelsStore.handleCreateError(msg.message);
       notify.push({ message: `failed to create tunnel: ${msg.message}`, type: 'info' });
     }
+    if (msg.type === 'core_sessions') {
+      coreSessions.applySnapshot(msg);
+      if (pendingOpenCoreSession && msg.sessions?.some((s) => s.session_id === pendingOpenCoreSession)) {
+        openCoreSession(pendingOpenCoreSession);
+        pendingOpenCoreSession = null;
+      }
+    }
+    if (msg.type === 'core_session_detail') coreSessions.applyDetail(msg);
+    if (msg.type === 'core_session_content') coreSessions.applyContent(msg);
+    if (msg.type === 'core_session_ack') coreSessions.applyAck(msg);
+    if (msg.type === 'core_session_started') {
+      coreSessions.applyStarted(msg);
+      if (msg.session?.session_id && coreSessions.sessions.some((s) => s.session_id === msg.session.session_id)) {
+        openCoreSession(msg.session.session_id);
+      }
+      if (msg.note) notify.push({ message: msg.note, type: 'info' });
+    }
+    if (msg.type === 'error' && msg.op.startsWith('core_')) {
+      coreSessions.applyError(msg);
+      notify.push({ message: msg.message, type: 'info' });
+    }
   });
   notify.ensurePermission();
   // PWA: intercept the back button in the installed app
@@ -1231,6 +1358,7 @@ function backDepth(): number {
     showTodoManager.value,
     showSettings.value,
     showNewPane.value,
+    showNewCoreModal.value,
     ctxOpen.value,
     showRelaySwitch.value,
     diff.open,
@@ -1401,17 +1529,24 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="conn.hasFeature('pane-create') || conn.hasFeature('tunnels')" class="new-pane-wrap">
+        <div v-if="conn.hasFeature('pane-create') || conn.hasFeature('tunnels') || hasCoreFeature" class="new-pane-wrap">
           <button
             class="top-icon"
             :class="{ 'has-badge': tunnelsStore.activeCount > 0 }"
-            aria-label="New pane or tunnel"
-            title="New pane or tunnel"
+            type="button"
+            aria-label="Create"
+            title="Create"
+            :aria-expanded="showNewPane"
+            :aria-controls="showNewPane ? 'app-create-menu' : undefined"
             @click="showNewPane = !showNewPane"
           >
             +
           </button>
-          <div v-if="showNewPane" class="new-pane-pop" @click.stop>
+          <div v-if="showNewPane" id="app-create-menu" class="new-pane-pop" @click.stop>
+            <button v-if="hasCoreFeature" type="button" class="new-pane-item" @click="showNewPane = false; showNewCoreModal = true">
+              <span class="np-icon" aria-hidden="true">◉</span>
+              <span class="np-label">New Core session</span>
+            </button>
             <button v-if="conn.hasFeature('pane-create')" class="new-pane-item" @click="createPane('workspace')">
               <span class="np-icon" aria-hidden="true">⊞</span>
               <span class="np-label">New workspace</span>
@@ -1442,7 +1577,16 @@ onUnmounted(() => {
       }"
     >
       <div v-if="view === 'term' && !splitMode" class="term-wrap" @click="onTermAreaClick">
+        <CoreSessionView
+          v-if="activeCoreSessionId"
+          :key="activeCoreSessionId"
+          :session-id="activeCoreSessionId"
+          @back="goBackFromTerm"
+          @open-files="openCoreFiles"
+          @open-git="openCoreGit"
+        />
         <TermView
+          v-else
           :pane-id="activePaneId"
           :underlay-els="termUnderlayEls"
           @back="goBackFromTerm"
@@ -1452,7 +1596,7 @@ onUnmounted(() => {
         />
       </div>
 
-      <!-- Agent list: sidebar in split mode, standalone on mobile/list view -->
+      <!-- Agent list / unified Workstream -->
       <div
         v-if="splitMode || view !== 'term'"
         ref="listPaneEl"
@@ -1488,38 +1632,161 @@ onUnmounted(() => {
 
           <AgentFilters ref="filtersRef" :class="{ 'auto-hidden': hideHeader }" />
 
+          <div v-if="hasCoreFeature" class="core-source-bar">
+            <div class="source-filter-row" role="group" aria-label="Session source filter">
+              <button
+                type="button"
+                class="src-chip"
+                :class="{ on: coreSessions.sourceFilter === 'all' }"
+                @click="coreSessions.sourceFilter = 'all'"
+              >
+                All
+              </button>
+              <button
+                type="button"
+                class="src-chip"
+                :class="{ on: coreSessions.sourceFilter === 'tui' }"
+                @click="coreSessions.sourceFilter = 'tui'"
+              >
+                TUI ({{ agents.agents.length }})
+              </button>
+              <button
+                type="button"
+                class="src-chip"
+                :class="{ on: coreSessions.sourceFilter === 'core' }"
+                @click="coreSessions.sourceFilter = 'core'"
+              >
+                Core ({{ coreSessions.sessions.length }})
+              </button>
+            </div>
+            <div
+              v-for="src in coreSessions.degradedSources"
+              :key="src.instance_id"
+              class="source-alert"
+              :class="src.health"
+              role="status"
+            >
+              Core <strong>{{ src.instance_id }}</strong>
+              {{ src.health === 'incompatible' ? 'Incompatible' : 'Offline (reconnecting)' }}
+              <span v-if="src.detail">— {{ src.detail }}</span>
+            </div>
+          </div>
+
           <div ref="listScrollEl" class="list-scroll" @scroll.passive="onListScroll">
             <p v-if="paletteNotice" class="filter-notice" role="status">{{ paletteNotice }}</p>
-            <SpaceView
-              v-if="viewMode === 'spaces'"
-              v-model="activeSpace"
-              :agents="agents.filtered"
-              :now="now"
-              :active-pane-id="splitMode ? activePaneId : ''"
-              :can-create-pane="conn.hasFeature('pane-create')"
-              :can-manage="conn.hasFeature('session-manage')"
-              :can-worktree="conn.hasFeature('worktree')"
-              :menu-space="spaceMenuRequest"
-              :uncommitted-notice="uncommittedListNotice"
-              :uncommitted-empty-message="uncommittedEmptyText"
-              @open-terminal="openTerminal"
-              @back="onSpaceBack"
-              @new-tab="onSpaceNewTab"
-              @menu-opened="spaceMenuRequest = null"
-            />
+            <template v-if="viewMode === 'spaces'">
+              <SpaceView
+                v-if="showTUISpaceView"
+                v-model="activeSpace"
+                :agents="showTUISessions ? agents.filtered : []"
+                :now="now"
+                :active-pane-id="splitMode ? activePaneId : ''"
+                :can-create-pane="conn.hasFeature('pane-create')"
+                :can-manage="conn.hasFeature('session-manage')"
+                :can-worktree="conn.hasFeature('worktree')"
+                :menu-space="spaceMenuRequest"
+                :uncommitted-notice="uncommittedListNotice"
+                :uncommitted-empty-message="uncommittedEmptyText"
+                @open-terminal="openTerminal"
+                @back="onSpaceBack"
+                @new-tab="onSpaceNewTab"
+                @menu-opened="spaceMenuRequest = null"
+              />
+              <div v-if="showCoreSessions && (!showTUISpaceView || !activeSpace) && coreSpaceGroups.length > 0" class="core-spaces-wrap">
+                <section v-for="grp in coreSpaceGroups" :key="grp.id" class="core-space-group">
+                  <header class="core-space-head">
+                    <span class="kind-tag core-src">CORE</span>
+                    <span class="core-space-title">{{ grp.label }}</span>
+                    <span v-if="!grp.isLayout" class="core-space-fallback">Directory group</span>
+                  </header>
+                  <article
+                    v-for="s in grp.sessions"
+                    :key="s.session_id"
+                    class="agent-card core-card"
+                    :class="[
+                      coreAgentStateMeta(s).tone,
+                      { active: splitMode && s.session_id === activeCoreSessionId },
+                    ]"
+                    role="button"
+                    tabindex="0"
+                    :data-session-id="s.session_id"
+                    :aria-current="splitMode && s.session_id === activeCoreSessionId ? 'true' : undefined"
+                    :aria-label="`Open Core session ${coreSessionTitle(s)}`"
+                    @click="openCoreSession(s.session_id)"
+                    @keydown.enter.self="openCoreSession(s.session_id)"
+                  >
+                    <div class="core-card-icon" aria-hidden="true">◉</div>
+                    <div class="body">
+                      <div class="name">{{ coreSessionTitle(s) }}</div>
+                      <div class="meta">
+                        <span class="kind-tag" :class="coreAgentStateMeta(s).tone">{{ coreAgentStateMeta(s).label }}</span>
+                        <span v-if="s.tab_label" class="ws-label">{{ s.tab_label }}</span>
+                        <span class="pane-id">{{ s.native_address }}</span>
+                        <span v-if="s.machine_id && s.machine_id !== 'local'" class="host">{{ s.machine_id }}</span>
+                      </div>
+                    </div>
+                  </article>
+                </section>
+              </div>
+              <div
+                v-else-if="!showTUISpaceView && coreSpaceGroups.length === 0"
+                class="empty"
+              >
+                <div class="glyph" aria-hidden="true">⌀</div>
+                <div class="title">No Core sessions match</div>
+                <div class="hint">Adjust filters or create a new Core session.</div>
+              </div>
+            </template>
 
             <div v-else class="agent-list">
-              <div v-if="uncommittedListNotice && agents.filtered.length > 0" class="filter-notice" role="status">
+              <div v-if="uncommittedListNotice && showTUISessions && agents.filtered.length > 0" class="filter-notice" role="status">
                 {{ uncommittedListNotice }}
               </div>
-              <div v-if="agents.filtered.length === 0" class="empty" role="status">
+              <div
+                v-if="(!showTUISessions || agents.filtered.length === 0) && filteredCoreSessions.length === 0"
+                class="empty"
+                role="status"
+              >
                 <div class="glyph" aria-hidden="true">⌀</div>
                 <div class="title">{{ uncommittedOnlyUnavailable ? 'Git status temporarily unavailable' : 'No agents match' }}</div>
                 <div class="hint">{{ uncommittedOnlyUnavailable ? 'Click uncommitted again to clear this filter.' : 'Adjust filters, start herdr, or install a notification plugin.' }}</div>
               </div>
 
               <article
-                v-for="a in agents.filtered"
+                v-for="s in filteredCoreSessions"
+                :key="s.session_id"
+                class="agent-card core-card"
+                :class="[
+                  coreAgentStateMeta(s).tone,
+                  { active: splitMode && s.session_id === activeCoreSessionId },
+                ]"
+                role="button"
+                tabindex="0"
+                :data-session-id="s.session_id"
+                :aria-current="splitMode && s.session_id === activeCoreSessionId ? 'true' : undefined"
+                :aria-label="`Open Core session ${coreSessionTitle(s)}`"
+                @click="openCoreSession(s.session_id)"
+                @keydown.enter.self="openCoreSession(s.session_id)"
+              >
+                <div class="core-card-icon" aria-hidden="true">◉</div>
+                <div class="body">
+                  <div class="name">{{ coreSessionTitle(s) }}</div>
+                  <div class="meta">
+                    <span class="kind-tag core-src">CORE</span>
+                    <span class="kind-tag" :class="coreAgentStateMeta(s).tone">{{ coreAgentStateMeta(s).label }}</span>
+                    <span v-if="s.space_label" class="ws-label">
+                      {{ s.space_label }}<template v-if="s.tab_label"> / {{ s.tab_label }}</template>
+                    </span>
+                    <span v-else-if="coreCwdBase(s)" class="ws-label">{{ coreCwdBase(s) }}</span>
+                    <span class="pane-id">{{ s.native_address }}</span>
+                    <span v-if="s.machine_id && s.machine_id !== 'local'" class="host">{{ s.machine_id }}</span>
+                  </div>
+                  <p v-if="s.agent_state === 'blocked' && s.raw_status?.msg" class="qa-note">{{ s.raw_status.msg }}</p>
+                </div>
+              </article>
+
+              <article
+                v-for="a in showTUISessions ? agents.filtered : []"
                 :key="a.pane_id"
                 class="agent-card"
                 :class="[
@@ -1605,7 +1872,16 @@ onUnmounted(() => {
       </div>
 
       <div v-if="splitMode" class="split-term" @click="onTermAreaClick">
+        <CoreSessionView
+          v-if="activeCoreSessionId"
+          :key="activeCoreSessionId"
+          :session-id="activeCoreSessionId"
+          @back="closeTerminal"
+          @open-files="openCoreFiles"
+          @open-git="openCoreGit"
+        />
         <TermView
+          v-else
           :key="activePaneId"
           :pane-id="activePaneId"
           :underlay-els="termUnderlayEls"
@@ -1661,6 +1937,7 @@ onUnmounted(() => {
       v-if="ctxPane"
     />
     <TunnelPanel v-if="tunnelsStore.showPanel" />
+    <NewCoreSessionModal v-if="showNewCoreModal" @close="showNewCoreModal = false" />
     <TodoManager v-if="showTodoManager" :initial-binding="todoScope" @close="showTodoManager = false" />
     <ShortcutHelp v-if="showHelp" @close="showHelp = false" />
     <CommandPalette
@@ -1696,6 +1973,82 @@ onUnmounted(() => {
 <style scoped>
 .relay-chip-wrap {
   position: relative;
+}
+.core-source-bar {
+  padding: 0 18px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.source-filter-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.src-chip {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.src-chip.on {
+  color: var(--bg);
+  background: var(--blue);
+  border-color: var(--blue);
+  font-weight: 700;
+}
+.source-alert {
+  font-size: var(--text-2xs);
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--orange);
+  background: var(--orange-soft, rgba(251, 146, 60, 0.12));
+  color: var(--text);
+}
+.source-alert.incompatible {
+  border-color: var(--red);
+  background: var(--red-soft, rgba(248, 113, 113, 0.14));
+}
+.core-card-icon {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  color: var(--blue);
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.kind-tag.core-src {
+  color: var(--blue);
+  border-color: var(--blue-border, rgba(96, 165, 250, 0.35));
+}
+.core-spaces-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 10px 18px 18px;
+}
+.core-space-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.core-space-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.core-space-fallback {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--muted);
 }
 
 /* Desktop split layout — JS-controlled via useLayoutMode; no CSS fallback needed

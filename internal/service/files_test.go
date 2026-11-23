@@ -339,3 +339,195 @@ func TestPathWithinDirMissingFileUnderSymlinkDir(t *testing.T) {
 		t.Fatal("escape above dir should stay outside")
 	}
 }
+
+func TestFileService_ScopedRootsEnforceApprovedRootsAfterSymlinkRetarget(t *testing.T) {
+	base := t.TempDir()
+	approved := filepath.Join(base, "approved")
+	realProj := filepath.Join(approved, "real-proj")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(realProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realProj, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session CWD is a symlink inside approved/ initially pointing to approved/real-proj.
+	projLink := filepath.Join(approved, "proj-link")
+	if err := os.Symlink(realProj, projLink); err != nil {
+		t.Fatal(err)
+	}
+
+	scoped := []ScopedRoot{{Path: projLink, ApprovedRoots: []string{approved}}}
+	fs := NewFileService(nil, nil)
+	fs.SetScopedRoots(func(host string) []ScopedRoot {
+		if host == "" || host == "local" || host == "user@rohan" {
+			return scoped
+		}
+		return nil
+	})
+	fs.SetAllowedHosts([]string{"local", "user@rohan"})
+
+	// 1. Before retarget: local read and remote policy script both succeed.
+	if res, err := fs.Read(context.Background(), "local", filepath.Join(projLink, "ok.txt")); err != nil || res.Content != "ok" {
+		t.Fatalf("local read before retarget = (%+v, %v), want ok", res, err)
+	}
+	scriptBefore := remoteResolveScriptWithPolicy(filepath.Join(projLink, "ok.txt"), scoped, "") + ` cat "$r"`
+	if out, err := exec.Command("sh", "-c", scriptBefore).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("remote policy script before retarget = (%q, %v), want ok", out, err)
+	}
+
+	// 2. Retarget proj-link to point OUTSIDE approved roots, while the session
+	// route still stores the unpinned CWD string `projLink`.
+	if err := os.Remove(projLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, projLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local operation boundary MUST reject reading/listing/stating through the retargeted CWD.
+	if _, err := fs.Read(context.Background(), "local", filepath.Join(projLink, "secret.txt")); err == nil {
+		t.Fatal("local Read allowed access after session CWD symlink retargeted outside approved roots")
+	}
+	if _, err := fs.List(context.Background(), "local", projLink); err == nil {
+		t.Fatal("local List allowed access after session CWD symlink retargeted outside approved roots")
+	}
+	if fs.Exists(context.Background(), "local", filepath.Join(projLink, "secret.txt")) {
+		t.Fatal("local Exists allowed access after session CWD symlink retargeted outside approved roots")
+	}
+
+	// Remote operation-time SSH policy script MUST ALSO reject after retarget.
+	scriptAfter := remoteResolveScriptWithPolicy(filepath.Join(projLink, "secret.txt"), scoped, "") + ` cat "$r"`
+	if out, err := exec.Command("sh", "-c", scriptAfter).CombinedOutput(); err == nil {
+		t.Fatalf("remote policy script allowed access after symlink retarget outside approved roots: %q", out)
+	}
+
+	// Custom commit command (both local RunCommitCommand and remote commit shell
+	// script) MUST reject after retarget and NEVER start the configured command.
+	localMarker := filepath.Join(base, "local-commit-ran")
+	if _, err := fs.RunCommitCommand(context.Background(), "local", projLink, "touch "+shellQuote(localMarker)); err == nil {
+		t.Fatal("local RunCommitCommand succeeded after symlink retarget outside approved roots")
+	}
+	if _, err := os.Stat(localMarker); err == nil {
+		t.Fatal("local custom commit command executed despite symlink retarget outside approved roots")
+	}
+
+	remoteMarker := filepath.Join(base, "remote-commit-ran")
+	commitScript := remoteCommitShellScript(projLink, scoped, "touch "+shellQuote(remoteMarker))
+	if out, err := exec.Command("sh", "-c", commitScript).CombinedOutput(); err == nil {
+		t.Fatalf("remote commit shell script succeeded after symlink retarget outside approved roots: %q", out)
+	}
+	if _, err := os.Stat(remoteMarker); err == nil {
+		t.Fatal("remote custom commit command executed despite symlink retarget outside approved roots")
+	}
+}
+
+func TestFileService_DynamicRootRevocationBlocksRemoteCommitAndGitWithoutStarting(t *testing.T) {
+	base := t.TempDir()
+	approved := filepath.Join(base, "approved")
+	repoDir := filepath.Join(approved, "proj")
+	otherDir := filepath.Join(base, "other-tui")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var activeRoots []ScopedRoot
+	fs := NewFileService(nil, nil)
+	fs.SetAllowedHosts([]string{"user@rohan"})
+	fs.SetScopedRoots(func(host string) []ScopedRoot {
+		if host == "user@rohan" {
+			return append([]ScopedRoot(nil), activeRoots...)
+		}
+		return nil
+	})
+
+	// Legacy unchecked hooks must NEVER be called for remote hosts.
+	origShell := remoteShellCommand
+	origGit := remoteGitCommand
+	origPolicySSH := remotePolicySSHCommand
+	t.Cleanup(func() {
+		remoteShellCommand = origShell
+		remoteGitCommand = origGit
+		remotePolicySSHCommand = origPolicySSH
+	})
+	remoteShellCommand = func(ctx context.Context, host, cwd, command string) *exec.Cmd {
+		t.Fatalf("legacy unchecked remoteShellCommand called for remote host=%q cwd=%q", host, cwd)
+		return nil
+	}
+	remoteGitCommand = func(ctx context.Context, host, cwd string, args ...string) *exec.Cmd {
+		if !isLocal(host) {
+			t.Fatalf("legacy unchecked remoteGitCommand called for remote host=%q cwd=%q", host, cwd)
+		}
+		return origGit(ctx, host, cwd, args...)
+	}
+
+	var sshCalls int
+	var onFirstSSH func()
+	remotePolicySSHCommand = func(ctx context.Context, host, script string) *exec.Cmd {
+		sshCalls++
+		if sshCalls == 1 && onFirstSSH != nil {
+			onFirstSSH()
+		}
+		return exec.CommandContext(ctx, "sh", "-c", script)
+	}
+
+	// Case 1: Last Core session disappears right during headSummary -> activeRoots becomes empty.
+	// prepareShellCommand MUST reject and NEVER spawn the custom commit command.
+	activeRoots = []ScopedRoot{{Path: repoDir, ApprovedRoots: []string{approved}}}
+	sshCalls = 0
+	onFirstSSH = func() {
+		activeRoots = nil
+	}
+	marker1 := filepath.Join(base, "revoked-empty-ran")
+	if _, err := fs.RunCommitCommand(context.Background(), "user@rohan", repoDir, "touch "+shellQuote(marker1)); err == nil {
+		t.Fatal("RunCommitCommand succeeded after root list became empty before execution")
+	}
+	if sshCalls != 1 {
+		t.Fatalf("remotePolicySSHCommand calls = %d, want 1 (headSummary only; commit shell must not start)", sshCalls)
+	}
+	if _, err := os.Stat(marker1); err == nil {
+		t.Fatal("custom commit command executed after root list became empty")
+	}
+
+	// Case 2: Core root is revoked during headSummary while an unrelated TUI root
+	// (without ApprovedRoots) remains on the same host -> must STILL reject without starting.
+	activeRoots = []ScopedRoot{{Path: repoDir, ApprovedRoots: []string{approved}}, {Path: otherDir}}
+	sshCalls = 0
+	onFirstSSH = func() {
+		activeRoots = []ScopedRoot{{Path: otherDir}}
+	}
+	marker2 := filepath.Join(base, "revoked-unmatched-ran")
+	if _, err := fs.RunCommitCommand(context.Background(), "user@rohan", repoDir, "touch "+shellQuote(marker2)); err == nil {
+		t.Fatal("RunCommitCommand succeeded when remaining host roots no longer match cwd")
+	}
+	if sshCalls != 1 {
+		t.Fatalf("remotePolicySSHCommand calls = %d, want 1 (commit shell must not start)", sshCalls)
+	}
+	if _, err := os.Stat(marker2); err == nil {
+		t.Fatal("custom commit command executed when remaining host roots did not match cwd")
+	}
+
+	// Case 3: Remote Git operations with empty or revoked roots fail closed before spawning SSH.
+	activeRoots = nil
+	sshCalls = 0
+	onFirstSSH = nil
+	if _, err := fs.GitDiff(context.Background(), "user@rohan", repoDir, GitDiffUnstaged, "", "", false); err == nil {
+		t.Fatal("GitDiff succeeded with empty roots")
+	}
+	if _, err := fs.GitCommit(context.Background(), "user@rohan", repoDir, "msg"); err == nil {
+		t.Fatal("GitCommit succeeded with empty roots")
+	}
+	if sshCalls != 0 {
+		t.Fatalf("remotePolicySSHCommand calls with empty roots = %d, want 0", sshCalls)
+	}
+}

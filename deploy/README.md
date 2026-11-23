@@ -9,12 +9,22 @@ below works the same way without a unit file.
 
 ### Install
 
-Install `herdr` first, then choose one of these distributions.
+For the default TUI backend, install `herdr` first, then choose one of these
+distributions. For a **Core-only** (`herdr-core`) host where `herdr` TUI is not
+installed, pass `--backends core` (or `HERDREM_BACKENDS=core`) — the installer
+skips the `herdr` lookup, records `HERDREM_BACKENDS="core"` in
+`~/.config/herdrem/herdrem.env`, and renders `ExecStart` without
+`--require-herdr`. Subsequent plain `./deploy/install.sh` re-runs automatically
+read and preserve the configured `HERDREM_BACKENDS` mode from `herdrem.env`.
 
 From a source checkout:
 
 ```bash
 ./deploy/install.sh
+# Or Core-only (no herdr TUI required):
+./deploy/install.sh --backends core
+# Or dual-backend (both TUI and herdr-core):
+./deploy/install.sh --backends tui,core
 ```
 
 From a binary bundle, with `herdrem` next to `deploy/`:
@@ -52,18 +62,22 @@ Common options:
 # Skip enabling user lingering
 ./deploy/install.sh --no-linger
 
-# Use herdr outside PATH
+# Use herdr outside PATH (TUI / dual-backend)
 HERDR_BIN=/path/to/herdr ./deploy/install.sh
+
+# Core-only deployment (no herdr TUI required; preserved on future re-runs)
+./deploy/install.sh --backends core
 ```
 
 The remaining steps describe the equivalent manual installation.
 
 ### 1. Install the binaries
 
-This deployment uses a systemd **user** unit. Install Herdrem and Herdr
-for the same login user. Their locations are not hardcoded: both commands
+This deployment uses a systemd **user** unit. Install Herdrem — and `herdr`
+(for TUI / dual-backend) or `herdr-core` / `hc` (for Core-only) — for the same
+login user. Their locations are not hardcoded: the enabled backend's commands
 must be discoverable on the current shell's PATH during installation; the
-installer persists the resolved executable and PATH for the user manager.
+installer persists the resolved executables and PATH for the user manager.
 
 From a source checkout, build first. From a binary bundle, change to the
 directory that contains `herdrem` (next to `deploy/`) and skip `make build`.
@@ -74,19 +88,20 @@ make build
 
 mkdir -p ~/.local/bin
 install -m 0755 herdrem ~/.local/bin/herdrem
-# Install Herdr separately: https://herdr.dev/docs/install/
+# TUI / dual-backend: install Herdr separately: https://herdr.dev/docs/install/
 command -v herdrem
-command -v herdr
+command -v herdr   # omit for Core-only (HERDREM_BACKENDS=core)
 ```
 
-The relay uses the current user's `HOME` and Herdr Unix socket, so it can
-see that user's existing agents. It does not start or supervise `herdr
-server`. A Herdr server and the target agents must already run in this
-same user context; another user's session is not visible. If `herdr` is
-installed outside the current PATH, add that directory to PATH before the
-`command -v` checks. For the one-command installer, you can instead pass
-`HERDR_BIN=/path/to/herdr`. See the
-[Herdr CLI reference](https://herdr.dev/docs/cli-reference/) and
+The relay uses the current user's `HOME` and Herdr / Herdr Core Unix socket, so
+it can see that user's existing sessions. It does not start or supervise `herdr
+server` or `herdr-core`. For TUI deployments, a Herdr server and target agents
+must already run in this same user context; another user's session is not
+visible. If `herdr` is installed outside the current PATH, add that directory
+to PATH before the `command -v` checks (or pass `HERDR_BIN=/path/to/herdr` to
+the installer). For Core-only deployments, set `HERDREM_BACKENDS=core` in
+`~/.config/herdrem/herdrem.env` and omit `--require-herdr` from `ExecStart`.
+See the [Herdr CLI reference](https://herdr.dev/docs/cli-reference/) and
 [socket paths](https://herdr.dev/docs/socket-api/) for details.
 
 ### 2. Configure the environment file
@@ -127,6 +142,9 @@ grep '^HERDREM_TOKEN=' ~/.config/herdrem/herdrem.env
 ```bash
 mkdir -p ~/.config/systemd/user
 cp deploy/herdrem.service ~/.config/systemd/user/herdrem.service
+# For Core-only deployments (HERDREM_BACKENDS=core in herdrem.env),
+# remove `--require-herdr` from ExecStart in ~/.config/systemd/user/herdrem.service:
+#   ExecStart=%h/.local/bin/herdrem serve --web
 systemctl --user daemon-reload
 systemctl --user enable --now herdrem.service
 ```
@@ -234,8 +252,10 @@ See [docker-compose.yml](../docker-compose.yml) for the Web-only container.
   Set `HERDREM_BIND=0.0.0.0` in the env file for LAN access — the relay
   refuses to start with a non-loopback bind and an empty token.
 - `--tunnel` also requires `HERDREM_TOKEN`.
-- The systemd unit uses `--require-herdr` so it fails loudly if the
-  `herdr` CLI is not installed, instead of silently serving fake data.
+- The stock TUI systemd unit uses `--require-herdr` so it fails loudly if the
+  `herdr` CLI is not installed, instead of silently serving fake data. Core-only
+  deployments (`HERDREM_BACKENDS=core`) omit `--require-herdr` because the TUI
+  backend is disabled.
 - The env file is required (not optional) — the user unit fails to start
   without it. It should be `chmod 600` and readable only by the user.
   `~/.config/herdrem` is created `0700`.

@@ -1113,18 +1113,26 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// Send hello
-	hello := protocol.Hello{
-		Type:          "hello",
-		V:             protocol.Version,
-		ServerVersion: version.Current,
-		Features: []string{
+	// Send hello — only advertise TUI features when the TUI backend is enabled.
+	features := []string{
+		"todo", "files", "prefs", "http-file", "tunnels",
+		"git-diff", "git-commit", "git-sync", "git-name-status", "git-log-view", "git-range",
+		"req-echo",
+	}
+	if s.svc == nil || s.svc.HasTUI() {
+		features = []string{
 			"agents", "terminal", "todo", "blocked", "multi-host",
 			"files", "prefs", "kind-override", "mark-read", "http-file", "tunnels",
 			"pane-create", "incremental-terminal", "git-diff", "git-commit", "git-sync", "git-name-status", "git-log-view", "git-range", "send-text-paste",
 			"send-ack", "prompt-guard", "secret-input", "terminal-observe", "req-echo",
 			"session-manage", "worktree",
-		},
+		}
+	}
+	hello := protocol.Hello{
+		Type:          "hello",
+		V:             protocol.Version,
+		ServerVersion: version.Current,
+		Features:      features,
 	}
 	if s.svc != nil {
 		hello.BootID = s.svc.BootID()
@@ -1141,17 +1149,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if s.svc != nil && s.svc.HasHistory() {
 		hello.Features = append(hello.Features, "input-history")
 	}
+	if s.svc != nil && s.svc.HasCore() {
+		hello.Features = append(hello.Features, "core-sessions")
+	}
 	if data, err := json.Marshal(hello); err == nil {
 		_ = conn.Write(ctx, websocket.MessageText, data)
 	}
 
-	// Send initial todo + prefs + agents snapshots
+	// Send initial todo + prefs + agents + core_sessions snapshots
 	s.sendTodoSnapshot(ctx, conn)
 	if s.svc != nil {
 		s.svc.SendPrefsSnapshot(ctx, conn)
 		s.svc.SendHistorySnapshot(ctx, conn)
 	}
 	sentRev := s.sendAgentsSnapshot(ctx, conn)
+	if s.svc != nil && s.svc.HasCore() {
+		s.svc.SendCoreSessionsSnapshot(ctx, conn)
+	}
 
 	// Handle connection lifecycle with command dispatch
 	var onMsg hub.MessageHandler

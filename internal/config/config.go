@@ -28,6 +28,27 @@ type Config struct {
 	// client when the herdr CLI is unavailable. Set for production deployments
 	// so a missing herdr binary is loud, not silent.
 	RequireHerdr bool
+	// Backends is HERDREM_BACKENDS: comma-separated list of enabled backends
+	// ("tui", "core", or "tui,core"). Empty defaults to "tui".
+	Backends string
+	// CoreSocket is HERDREM_CORE_SOCKET: optional local Unix socket (or pipe)
+	// path for the default herdr-core instance. Empty uses standard local
+	// herdr-core socket discovery.
+	CoreSocket string
+	// CoreInstanceID is HERDREM_CORE_INSTANCE: identifier for the default local
+	// herdr-core instance (defaults to "local").
+	CoreInstanceID string
+	// CoreInstances is HERDREM_CORE_INSTANCES: optional comma-separated list of
+	// "<id>=<socket-or-stdio-spec>" entries for configuring Core instances
+	// explicitly (one access path per instance).
+	CoreInstances string
+	// CoreRoots is HERDREM_CORE_ROOTS: optional comma-separated list of approved
+	// root directories for Core terminal.run cwd validation and File/Git access.
+	CoreRoots string
+	// CoreHostMap is HERDREM_CORE_HOST_MAP: optional comma-separated list of
+	// "<machine>=<host>" mappings authorizing remote Core machine aliases to use
+	// the relay's File/Git services.
+	CoreHostMap string
 	// TunnelPortsExtra is HERDREM_TUNNEL_PORTS: extra allowed forward ports
 	// on top of DefaultTunnelPorts.
 	TunnelPortsExtra string
@@ -68,6 +89,12 @@ func FromEnv() Config {
 		DataDir:           envOr("HERDREM_DATA_DIR", defaultDataDir()),
 		StaticDir:         os.Getenv("HERDREM_STATIC"),
 		PPROFAddr:         os.Getenv("HERDREM_PPROF_ADDR"),
+		Backends:          os.Getenv("HERDREM_BACKENDS"),
+		CoreSocket:        os.Getenv("HERDREM_CORE_SOCKET"),
+		CoreInstanceID:    os.Getenv("HERDREM_CORE_INSTANCE"),
+		CoreInstances:     os.Getenv("HERDREM_CORE_INSTANCES"),
+		CoreRoots:         os.Getenv("HERDREM_CORE_ROOTS"),
+		CoreHostMap:       os.Getenv("HERDREM_CORE_HOST_MAP"),
 		TunnelPortsExtra:  os.Getenv("HERDREM_TUNNEL_PORTS"),
 		AllowDirectTunnel: envTruthy("HERDREM_ALLOW_DIRECT_TUNNEL"),
 		TunnelMax:         envIntOr("HERDREM_TUNNEL_MAX", DefaultTunnelMax),
@@ -222,6 +249,12 @@ func (c Config) MaxTunnels() int {
 	return c.TunnelMax
 }
 
+// DefaultDataDir returns the built-in default data directory ignoring
+// HERDREM_DATA_DIR overrides.
+func DefaultDataDir() string {
+	return defaultDataDir()
+}
+
 func defaultDataDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -237,4 +270,121 @@ func (c Config) ParsePort() (int, error) {
 		return 0, fmt.Errorf("invalid port %q", c.Port)
 	}
 	return p, nil
+}
+
+// CoreInstanceConfig defines one configured herdr-core backend instance.
+// Each instance has exactly one access path (either Socket or StdioCmd).
+type CoreInstanceConfig struct {
+	ID       string
+	Socket   string // Unix socket path (empty means default local socket discovery)
+	StdioCmd string // Optional command line for stdio transport (e.g. "hc connect")
+}
+
+// ParseBackends parses HERDREM_BACKENDS into (tuiEnabled, coreEnabled).
+// Empty defaults to TUI-only so existing deployments keep working unchanged.
+func (c Config) ParseBackends() (tui bool, core bool, err error) {
+	raw := strings.TrimSpace(c.Backends)
+	if raw == "" {
+		return true, false, nil
+	}
+	parts := splitList(raw)
+	if len(parts) == 0 {
+		return false, false, fmt.Errorf("invalid HERDREM_BACKENDS %q: must include tui and/or core", c.Backends)
+	}
+	for _, p := range parts {
+		switch strings.ToLower(p) {
+		case "tui":
+			tui = true
+		case "core":
+			core = true
+		default:
+			return false, false, fmt.Errorf("invalid HERDREM_BACKENDS token %q: valid backends are tui, core", p)
+		}
+	}
+	return tui, core, nil
+}
+
+// ValidateBackends checks HERDREM_BACKENDS and flag interactions.
+// --require-herdr explicitly requires the TUI CLI and conflicts with core-only mode.
+func (c Config) ValidateBackends() (tui bool, core bool, err error) {
+	tui, core, err = c.ParseBackends()
+	if err != nil {
+		return false, false, err
+	}
+	if c.RequireHerdr && !tui {
+		return false, false, fmt.Errorf("configuration conflict: --require-herdr requires the tui backend, but HERDREM_BACKENDS=%q enables only core", c.Backends)
+	}
+	return tui, core, nil
+}
+
+// CoreConfigs returns the deduplicated list of configured Core instances.
+// Each instance ID maps to a single access path.
+func (c Config) CoreConfigs() []CoreInstanceConfig {
+	raw := strings.TrimSpace(c.CoreInstances)
+	if raw == "" {
+		id := strings.TrimSpace(c.CoreInstanceID)
+		if id == "" {
+			id = "local"
+		}
+		sock := strings.TrimSpace(c.CoreSocket)
+		if strings.HasPrefix(sock, "stdio:") {
+			return []CoreInstanceConfig{{
+				ID:       id,
+				StdioCmd: strings.TrimSpace(strings.TrimPrefix(sock, "stdio:")),
+			}}
+		}
+		return []CoreInstanceConfig{{
+			ID:     id,
+			Socket: sock,
+		}}
+	}
+
+	seen := make(map[string]bool)
+	var out []CoreInstanceConfig
+	for _, entry := range splitList(raw) {
+		id, target, hasEq := strings.Cut(entry, "=")
+		id = strings.TrimSpace(id)
+		target = strings.TrimSpace(target)
+		if !hasEq {
+			target = id
+			id = fmt.Sprintf("core-%d", len(out)+1)
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if strings.HasPrefix(target, "stdio:") {
+			out = append(out, CoreInstanceConfig{
+				ID:       id,
+				StdioCmd: strings.TrimSpace(strings.TrimPrefix(target, "stdio:")),
+			})
+			continue
+		}
+		out = append(out, CoreInstanceConfig{
+			ID:     id,
+			Socket: target,
+		})
+	}
+	return out
+}
+
+// CoreAllowedRoots returns the configured approved working-directory roots for Core.
+func (c Config) CoreAllowedRoots() []string {
+	return splitList(c.CoreRoots)
+}
+
+// CoreMachineHostMap returns explicit machine-alias -> relay host authorizations
+// for File/Git access on remote Core machines.
+func (c Config) CoreMachineHostMap() map[string]string {
+	out := make(map[string]string)
+	for _, entry := range splitList(c.CoreHostMap) {
+		machine, host, ok := strings.Cut(entry, "=")
+		machine = strings.TrimSpace(machine)
+		host = strings.TrimSpace(host)
+		if !ok || machine == "" || host == "" {
+			continue
+		}
+		out[machine] = host
+	}
+	return out
 }

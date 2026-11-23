@@ -726,6 +726,179 @@ export interface HistoryFavorite {
 }
 export interface HistoryImport { type: 'history_import'; entries: HistoryWireEntry[] }
 
+// --- herdr-core sessions (feature "core-sessions") ---
+// Strictly isolated from legacy TUI Pane / agents types.
+export interface CoreRawStatus {
+  state: string
+  kind?: string
+  msg?: string
+  app?: string
+  title?: string
+  progress?: number
+}
+
+export interface CoreSessionCapabilities {
+  read: boolean
+  send: boolean
+  keys: boolean
+  files: boolean
+  git: boolean
+}
+
+export interface CoreSession {
+  session_id: string
+  source: 'core'
+  instance_id: string
+  core_id?: string
+  core_name?: string
+  machine_id: string
+  native_address: string
+  name?: string
+  title?: string
+  cwd?: string
+  argv?: string[]
+  template?: string
+  labels?: Record<string, string>
+  terminal_state: 'live' | 'finished' | string
+  agent_state: 'working' | 'blocked' | 'done' | 'idle' | 'error' | 'no_agent' | 'recovered_shell' | 'finished' | string
+  raw_status?: CoreRawStatus
+  reported?: boolean
+  keep?: boolean
+  turn: number
+  exit_code?: number | null
+  signal?: number | null
+  reason?: string
+  foreground_name?: string
+  space_id?: string
+  space_label?: string
+  tab_id?: string
+  tab_label?: string
+  created_ms: number
+  status_ms?: number | null
+  finished_ms?: number | null
+  file_host?: string
+  capabilities: CoreSessionCapabilities
+}
+
+export interface CoreSourceStatus {
+  instance_id: string
+  core_id?: string
+  core_name?: string
+  version?: string
+  generation?: number
+  health: 'ready' | 'connecting' | 'offline' | 'incompatible'
+  detail?: string
+}
+
+export interface CoreSpaceTabInfo {
+  id: string
+  label?: string
+}
+
+export interface CoreSpaceInfo {
+  instance_id: string
+  machine_id: string
+  id: string
+  label: string
+  tabs?: CoreSpaceTabInfo[]
+}
+
+export interface CoreSessionsSnapshot {
+  type: 'core_sessions'
+  sessions: CoreSession[]
+  sources: CoreSourceStatus[]
+  spaces?: CoreSpaceInfo[]
+  rev?: number
+  req_id?: string
+}
+
+export interface CoreSessionDetail {
+  type: 'core_session_detail'
+  session: CoreSession
+  rev?: number
+  req_id?: string
+}
+
+export interface CoreSessionStarted {
+  type: 'core_session_started'
+  session: CoreSession
+  note?: string
+  rev?: number
+  req_id?: string
+}
+
+export interface CoreSessionContent {
+  type: 'core_session_content'
+  session_id: string
+  text: string
+  how: 'screen' | 'history' | 'stitched' | string
+  complete: boolean
+  why?: string
+  req_id?: string
+}
+
+export interface CoreSessionAck {
+  type: 'core_session_ack'
+  op: 'core_session_send' | 'core_session_keys' | string
+  session_id: string
+  started?: boolean | null
+  status?: string
+  turn: number
+  request_id?: string
+  req_id?: string
+}
+
+export interface CoreSessionsListReq {
+  type: 'core_sessions_list'
+  req_id?: string
+}
+
+export interface CoreSessionGetReq {
+  type: 'core_session_get'
+  session_id: string
+  req_id?: string
+}
+
+export interface CoreSessionRunReq {
+  type: 'core_session_run'
+  instance_id?: string
+  cwd?: string
+  argv?: string[]
+  line?: string
+  agent?: string
+  name?: string
+  space_id?: string
+  tab_id?: string
+  keep?: boolean
+  on?: string
+  req_id?: string
+}
+
+export interface CoreSessionReadReq {
+  type: 'core_session_read'
+  session_id: string
+  lines?: number
+  req_id?: string
+}
+
+export interface CoreSessionSendReq {
+  type: 'core_session_send'
+  session_id: string
+  text: string
+  submit?: boolean
+  force?: boolean
+  request_id?: string
+  req_id?: string
+}
+
+export interface CoreSessionKeysReq {
+  type: 'core_session_keys'
+  session_id: string
+  keys: string[]
+  request_id?: string
+  req_id?: string
+}
+
 export type ServerMessage =
   | GitStatusResultMsg
   | GitCommitResultMsg
@@ -756,6 +929,11 @@ export type ServerMessage =
   | SessionOK
   | WorktreesMsg
   | WorktreeReady
+  | CoreSessionsSnapshot
+  | CoreSessionDetail
+  | CoreSessionStarted
+  | CoreSessionContent
+  | CoreSessionAck
 
 export type ClientMessage =
   | GitStatusReq
@@ -796,3 +974,9 @@ export type ClientMessage =
   | WorktreeCreateReq
   | WorktreeOpenReq
   | WorktreeRemoveReq
+  | CoreSessionsListReq
+  | CoreSessionGetReq
+  | CoreSessionRunReq
+  | CoreSessionReadReq
+  | CoreSessionSendReq
+  | CoreSessionKeysReq

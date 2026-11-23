@@ -89,18 +89,18 @@ func (fs *FileService) Upload(ctx context.Context, req UploadRequest, body io.Re
 	if !fs.hostOK(req.Host) {
 		return UploadResult{}, ErrUploadForbidden
 	}
-	roots := fs.roots(req.Host)
+	roots := fs.effectiveRoots(req.Host)
 	if len(roots) == 0 {
 		return UploadResult{}, ErrUploadForbidden
 	}
 	if isLocal(req.Host) {
-		res, err := uploadLocal(req, roots, body)
+		res, err := uploadLocalScoped(req, roots, body)
 		if err == nil {
 			fs.notifyGitWrite(req.Host, filepath.Dir(res.Path))
 		}
 		return res, err
 	}
-	res, err := fs.uploadRemote(ctx, req, roots, body)
+	res, err := fs.uploadRemoteScoped(ctx, req, roots, body)
 	if err == nil {
 		fs.notifyGitWrite(req.Host, filepath.Dir(res.Path))
 	} else if !errors.Is(err, ErrUploadForbidden) && !errors.Is(err, ErrUploadInvalid) &&
@@ -116,7 +116,7 @@ func (fs *FileService) Upload(ctx context.Context, req UploadRequest, body io.Re
 // uploadLocal writes through an os.Root opened at the allowed root that
 // contains the destination: every path operation below is confined to that
 // root even if a component is (or becomes) a symlink pointing outside it.
-func uploadLocal(req UploadRequest, roots []string, body io.Reader) (UploadResult, error) {
+func uploadLocalScoped(req UploadRequest, roots []ScopedRoot, body io.Reader) (UploadResult, error) {
 	dir := filepath.Clean(req.Dir)
 	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -126,16 +126,38 @@ func uploadLocal(req UploadRequest, roots []string, body io.Reader) (UploadResul
 		return UploadResult{}, err
 	}
 	base, rel := "", ""
-	for _, root := range roots {
-		r := filepath.Clean(root)
+	for _, sr := range roots {
+		if sr.Path == "" {
+			continue
+		}
+		r := filepath.Clean(sr.Path)
 		if rr, err := filepath.EvalSymlinks(r); err == nil {
 			r = rr
+		} else if len(sr.ApprovedRoots) > 0 {
+			continue
 		}
-		if real == r || strings.HasPrefix(real, r+string(os.PathSeparator)) {
-			if rel, err = filepath.Rel(r, real); err == nil {
-				base = r
-				break
+		if real != r && !strings.HasPrefix(real, r+string(os.PathSeparator)) {
+			continue
+		}
+		if len(sr.ApprovedRoots) > 0 {
+			approvedOK := false
+			for _, ar := range sr.ApprovedRoots {
+				aa, aerr := filepath.EvalSymlinks(filepath.Clean(ar))
+				if aerr != nil {
+					continue
+				}
+				if real == aa || strings.HasPrefix(real, aa+string(os.PathSeparator)) {
+					approvedOK = true
+					break
+				}
 			}
+			if !approvedOK {
+				continue
+			}
+		}
+		if rel, err = filepath.Rel(r, real); err == nil {
+			base = r
+			break
 		}
 	}
 	if base == "" {
@@ -229,8 +251,16 @@ const (
 // only then moves the file into place — all in one ssh command, so the
 // containment check and the write see the same filesystem state.
 func remoteUploadScript(dir string, roots []string, name string, size int64, overwrite bool) string {
+	scoped := make([]ScopedRoot, 0, len(roots))
+	for _, r := range roots {
+		scoped = append(scoped, ScopedRoot{Path: r})
+	}
+	return remoteUploadScriptScoped(dir, scoped, name, size, overwrite)
+}
+
+func remoteUploadScriptScoped(dir string, roots []ScopedRoot, name string, size int64, overwrite bool) string {
 	var b strings.Builder
-	b.WriteString(remoteResolveScript(filepath.Clean(dir), roots))
+	b.WriteString(remoteResolveScriptWithPolicy(filepath.Clean(dir), roots, ""))
 	b.WriteString(fmt.Sprintf(` [ -d "$r" ] || exit %d; dst="$r"/%s; existed=0; if [ -e "$dst" ] || [ -L "$dst" ]; then existed=1; fi;`,
 		remoteUploadNotDir, shellQuote(name)))
 	if overwrite {
@@ -263,8 +293,8 @@ var remoteUploadCommand = func(ctx context.Context, host, script string) *exec.C
 	return exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, script)
 }
 
-func (fs *FileService) uploadRemote(ctx context.Context, req UploadRequest, roots []string, body io.Reader) (UploadResult, error) {
-	cmd := remoteUploadCommand(ctx, req.Host, remoteUploadScript(req.Dir, roots, req.Name, req.Size, req.Overwrite))
+func (fs *FileService) uploadRemoteScoped(ctx context.Context, req UploadRequest, roots []ScopedRoot, body io.Reader) (UploadResult, error) {
+	cmd := remoteUploadCommand(ctx, req.Host, remoteUploadScriptScoped(req.Dir, roots, req.Name, req.Size, req.Overwrite))
 	// One byte more than announced lets the remote size check catch a body
 	// that is too long; a short body (client went away) fails it too.
 	counted := &countingReader{r: io.LimitReader(body, req.Size+1)}

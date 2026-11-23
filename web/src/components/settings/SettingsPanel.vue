@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { useConnectionStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { useTheme } from '../../composables/useTheme'
 import RelayManager from './RelayManager.vue'
 import PreferencesSection from './PreferencesSection.vue'
@@ -15,6 +16,7 @@ import { buildId } from 'virtual:build-id'
 
 const conn = useConnectionStore()
 const term = useTerminalStore()
+const coreSessions = useCoreSessionsStore()
 const { theme } = useTheme()
 const isModernTheme = computed(() => theme.value === 'modern' || theme.value === 'modern-dark' || theme.value === 'modern-light')
 const props = defineProps<{ focusSection?: 'shell_cmds' | 'skills' | 'agent_cmds' | null }>()
@@ -58,9 +60,10 @@ function doClear() {
 }
 
 async function reloadPage() {
-  // Clear the terminal content cache (all panes) so a stale cached snapshot
-  // cannot survive the reload (global clear-cache action).
+  // Clear the terminal content cache (all panes + Core sessions) so a stale
+  // cached snapshot cannot survive the reload (global clear-cache action).
   term.clearAllCache()
+  coreSessions.clearAllCache()
   // Clear all SW caches and unregister, then hard reload
   try {
     if ('caches' in window) {

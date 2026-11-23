@@ -51,12 +51,16 @@ const (
 // nameStatus swaps the patch for `--name-status` (one "<status>\t<path>"
 // line per file; commit mode keeps the commit header above them).
 // commit2 is the second full hash for range mode (git diff commit commit2).
+func (fs *FileService) checkHostPath(host, path string) error {
+	_, err := fs.resolveAuthorizedRoots(host, path)
+	return err
+}
+
 func (fs *FileService) GitDiff(ctx context.Context, host, cwd string, mode GitDiffMode, commit, commit2 string, nameStatus bool) (string, error) {
 	if !fs.hostOK(host) {
 		return "", fmt.Errorf("unauthorized host %q", host)
 	}
-	roots := fs.roots(host)
-	if err := isSafePath(cwd, roots); err != nil {
+	if err := fs.checkHostPath(host, cwd); err != nil {
 		return "", err
 	}
 	// --no-ext-diff/--no-textconv pin the diff to builtin text diffing: repo
@@ -116,8 +120,7 @@ func (fs *FileService) GitLog(ctx context.Context, host, cwd string) ([]CommitEn
 	if !fs.hostOK(host) {
 		return nil, fmt.Errorf("unauthorized host %q", host)
 	}
-	roots := fs.roots(host)
-	if err := isSafePath(cwd, roots); err != nil {
+	if err := fs.checkHostPath(host, cwd); err != nil {
 		return nil, err
 	}
 	// %x1f (unit separator) delimits fields; %x1e (record separator) delimits
@@ -151,7 +154,7 @@ func (fs *FileService) GitLogView(ctx context.Context, host, cwd string, o GitLo
 	if !fs.hostOK(host) {
 		return "", false, fmt.Errorf("unauthorized host %q", host)
 	}
-	if err := isSafePath(cwd, fs.roots(host)); err != nil {
+	if err := fs.checkHostPath(host, cwd); err != nil {
 		return "", false, err
 	}
 	// Pin everything user config could change: format.pretty, log.abbrevCommit,
@@ -185,7 +188,7 @@ func (fs *FileService) GitBlame(ctx context.Context, host, path string) (string,
 	if !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n") {
 		return "", false, fmt.Errorf("git blame requires an absolute file path without line breaks")
 	}
-	roots := fs.roots(host)
+	roots := fs.effectiveRoots(host)
 	if len(roots) == 0 {
 		return "", false, fmt.Errorf("path outside allowed roots")
 	}
@@ -200,12 +203,12 @@ func (fs *FileService) GitBlame(ctx context.Context, host, path string) (string,
 	if isLocal(host) {
 		real, resolveErr := filepath.EvalSymlinks(filepath.Clean(path))
 		if resolveErr != nil {
-			if safetyErr := pathInRoots(filepath.Clean(path), roots); safetyErr != nil {
+			if safetyErr := pathInScopedRoots(filepath.Clean(path), roots); safetyErr != nil {
 				return "", false, safetyErr
 			}
 			return "", false, resolveErr
 		}
-		if safetyErr := pathInRoots(real, roots); safetyErr != nil {
+		if safetyErr := pathInScopedRoots(real, roots); safetyErr != nil {
 			return "", false, safetyErr
 		}
 		info, statErr := os.Stat(real)
@@ -220,7 +223,7 @@ func (fs *FileService) GitBlame(ctx context.Context, host, path string) (string,
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		var script strings.Builder
-		script.WriteString(remoteResolveScript(filepath.Clean(path), roots))
+		script.WriteString(remoteResolveScriptWithPolicy(filepath.Clean(path), roots, ""))
 		script.WriteString(` [ -f "$r" ] || { echo "git blame requires a regular file" >&2; exit 1; }; `)
 		remoteGitEnv(&script)
 		script.WriteString(`git -C "$rd"`)
@@ -368,12 +371,43 @@ func (fs *FileService) runGit(ctx context.Context, host, cwd string, args ...str
 	return fs.runGitT(ctx, 15*time.Second, host, cwd, args...)
 }
 
+// prepareGitCommand re-authorizes (host, cwd) at the execution boundary right
+// before spawning git. Empty or revoked roots fail closed without starting a
+// process; remote hosts ALWAYS resolve cwd and enforce matching ScopedRoot
+// policies inside the same SSH invocation (no unchecked fallback).
+func (fs *FileService) prepareGitCommand(ctx context.Context, host, cwd string, args ...string) (*exec.Cmd, error) {
+	matching, err := fs.resolveAuthorizedRoots(host, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if !isLocal(host) {
+		return remoteGitCommandWithPolicy(ctx, host, cwd, matching, args...), nil
+	}
+	return remoteGitCommand(ctx, host, cwd, args...), nil
+}
+
+func remoteGitCommandWithPolicy(ctx context.Context, host, cwd string, roots []ScopedRoot, args ...string) *exec.Cmd {
+	var remoteCmd strings.Builder
+	remoteCmd.WriteString(remoteResolveScriptWithPolicy(filepath.Clean(cwd), roots, ""))
+	remoteCmd.WriteString(" ")
+	remoteGitEnv(&remoteCmd)
+	remoteCmd.WriteString(`git -C "$r"`)
+	for _, a := range args {
+		remoteCmd.WriteString(" ")
+		remoteCmd.WriteString(shellQuote(a))
+	}
+	return remotePolicySSHCommand(ctx, host, remoteCmd.String())
+}
+
 // runGitT is runGit with an explicit timeout (staging a large tree can take
 // longer than a read).
 func (fs *FileService) runGitT(ctx context.Context, timeout time.Duration, host, cwd string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := remoteGitCommand(ctx, host, cwd, args...)
+	cmd, err := fs.prepareGitCommand(ctx, host, cwd, args...)
+	if err != nil {
+		return nil, err
+	}
 	return collectGitOutput(cmd, cancel, strings.Join(args, " "))
 }
 

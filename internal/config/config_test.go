@@ -157,3 +157,64 @@ func TestEnvTunnelPolicy(t *testing.T) {
 		t.Errorf("invalid max 0 should fall back to %d, got %d", DefaultTunnelMax, cfg.MaxTunnels())
 	}
 }
+
+func TestParseAndValidateBackends(t *testing.T) {
+	// Default: TUI only.
+	tui, core, err := (Config{}).ValidateBackends()
+	if err != nil || !tui || core {
+		t.Fatalf("default = (%v, %v, %v), want (true, false, nil)", tui, core, err)
+	}
+
+	// Core only.
+	tui, core, err = (Config{Backends: "core"}).ValidateBackends()
+	if err != nil || tui || !core {
+		t.Fatalf("core = (%v, %v, %v), want (false, true, nil)", tui, core, err)
+	}
+
+	// Both.
+	tui, core, err = (Config{Backends: "tui, core"}).ValidateBackends()
+	if err != nil || !tui || !core {
+		t.Fatalf("tui,core = (%v, %v, %v), want (true, true, nil)", tui, core, err)
+	}
+
+	// Unknown backend token fails.
+	if _, _, err := (Config{Backends: "tui,unknown"}).ValidateBackends(); err == nil {
+		t.Fatal("expected error for unknown backend token")
+	}
+
+	// --require-herdr conflicts with core-only mode.
+	if _, _, err := (Config{Backends: "core", RequireHerdr: true}).ValidateBackends(); err == nil {
+		t.Fatal("expected conflict error for --require-herdr with core-only backend")
+	}
+
+	// --require-herdr is valid when tui is also enabled.
+	if tui, core, err := (Config{Backends: "tui,core", RequireHerdr: true}).ValidateBackends(); err != nil || !tui || !core {
+		t.Fatalf("tui,core + require-herdr = (%v, %v, %v), want (true, true, nil)", tui, core, err)
+	}
+}
+
+func TestCoreConfigsAndMaps(t *testing.T) {
+	cfg := Config{
+		CoreSocket:  "/tmp/test.sock",
+		CoreRoots:   "/srv/a, /srv/b",
+		CoreHostMap: "rohan=user@rohan, badentry",
+	}
+	insts := cfg.CoreConfigs()
+	if len(insts) != 1 || insts[0].ID != "local" || insts[0].Socket != "/tmp/test.sock" {
+		t.Fatalf("CoreConfigs() = %+v", insts)
+	}
+	if roots := cfg.CoreAllowedRoots(); len(roots) != 2 || roots[0] != "/srv/a" || roots[1] != "/srv/b" {
+		t.Fatalf("CoreAllowedRoots() = %v", roots)
+	}
+	hm := cfg.CoreMachineHostMap()
+	if len(hm) != 1 || hm["rohan"] != "user@rohan" {
+		t.Fatalf("CoreMachineHostMap() = %v", hm)
+	}
+
+	// Multi-instance deduplication by instance ID (single access path per instance).
+	cfg.CoreInstances = "main=/tmp/a.sock, main=/tmp/dup.sock, remote=stdio:ssh box hc connect"
+	insts = cfg.CoreConfigs()
+	if len(insts) != 2 || insts[0].Socket != "/tmp/a.sock" || insts[1].StdioCmd != "ssh box hc connect" {
+		t.Fatalf("CoreConfigs(multi) = %+v", insts)
+	}
+}

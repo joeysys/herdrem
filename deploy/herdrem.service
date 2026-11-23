@@ -8,6 +8,8 @@ Type=simple
 # This is a systemd user unit: it runs as the current user and uses that
 # user's Herdr socket/session. The installer renders this ExecStart with the
 # absolute installed Herdrem path. It does not start or supervise `herdr server`.
+# For core-only deployments (HERDREM_BACKENDS=core in herdrem.env), omit
+# `--require-herdr` (it applies only when the TUI backend is enabled).
 ExecStart=%h/.local/bin/herdrem serve --web --require-herdr
 Restart=on-failure
 RestartSec=3

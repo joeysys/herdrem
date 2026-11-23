@@ -349,6 +349,9 @@ func (s *Service) paneHasAgent(ctx context.Context, host, paneID, kind string) b
 }
 
 func (s *Service) checkHost(host string) error {
+	if s.client == nil {
+		return &opError{key: "unavailable", msg: "tui backend is disabled"}
+	}
 	if !s.allowedHost(host) || strings.HasPrefix(host, "-") {
 		return &opError{key: "invalid", msg: "unauthorized host"}
 	}

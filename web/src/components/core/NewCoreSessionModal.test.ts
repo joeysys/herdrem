@@ -1,0 +1,97 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
+import NewCoreSessionModal from './NewCoreSessionModal.vue'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
+import { ws } from '../../api/ws'
+import type { CoreSessionRunReq } from '../../api/types'
+
+vi.mock('../../api/ws', () => ({
+  ws: {
+    send: vi.fn(() => true),
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    onMessage: vi.fn(() => () => {}),
+    onStatus: vi.fn(() => () => {}),
+    status: 'connected',
+  },
+}))
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.mocked(ws.send).mockClear()
+})
+
+describe('NewCoreSessionModal instance/machine/space linkage', () => {
+  it('scopes spaces by (instance, machine) and sends target `on` for remote spaces', async () => {
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+      spaces: [
+        {
+          instance_id: 'local',
+          machine_id: 'local',
+          id: 'sp-shared',
+          label: 'Local Work',
+          tabs: [{ id: 'tb-l1', label: 'Local Tab' }],
+        },
+        {
+          instance_id: 'local',
+          machine_id: 'rohan',
+          id: 'sp-shared',
+          label: 'Rohan Work',
+          tabs: [{ id: 'tb-r1', label: 'Rohan Tab' }],
+        },
+      ],
+    })
+
+    const wrapper = mount(NewCoreSessionModal)
+    await nextTick()
+
+    // Default machine is local -> only Local Work is listed, and submit omits `on`.
+    const spaceSelect = wrapper.find('[data-testid="core-space-select"]')
+    expect(spaceSelect.text()).toContain('Local Work')
+    expect(spaceSelect.text()).not.toContain('Rohan Work')
+
+    await spaceSelect.setValue('sp-shared')
+    await nextTick()
+    expect(wrapper.find('[data-testid="core-tab-select"]').text()).toContain('Local Tab')
+    expect(wrapper.find('[data-testid="core-tab-select"]').text()).not.toContain('Rohan Tab')
+
+    await wrapper.find('form').trigger('submit')
+    const firstCall = vi.mocked(ws.send).mock.calls[0][0] as CoreSessionRunReq
+    expect(firstCall.type).toBe('core_session_run')
+    expect(firstCall.on).toBeUndefined()
+    expect(firstCall.space_id).toBe('sp-shared')
+
+    // Switch target machine to rohan -> clears previous space/tab, lists only Rohan Work,
+    // and submits `on: "rohan"` with rohan's space_id and tab_id.
+    vi.mocked(ws.send).mockClear()
+    const machineSelect = wrapper.find('[data-testid="core-machine-select"]')
+    expect(machineSelect.exists()).toBe(true)
+    await machineSelect.setValue('rohan')
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="core-space-select"]').text()).toContain('Rohan Work')
+    expect(wrapper.find('[data-testid="core-space-select"]').text()).not.toContain('Local Work')
+    expect((wrapper.find('[data-testid="core-space-select"]').element as HTMLSelectElement).value).toBe('')
+
+    await wrapper.find('[data-testid="core-space-select"]').setValue('sp-shared')
+    await nextTick()
+    expect(wrapper.find('[data-testid="core-tab-select"]').text()).toContain('Rohan Tab')
+    await wrapper.find('[data-testid="core-tab-select"]').setValue('tb-r1')
+    await nextTick()
+
+    await wrapper.find('form').trigger('submit')
+    const secondCall = vi.mocked(ws.send).mock.calls[0][0] as CoreSessionRunReq
+    expect(secondCall.type).toBe('core_session_run')
+    expect(secondCall.instance_id).toBe('local')
+    expect(secondCall.on).toBe('rohan')
+    expect(secondCall.space_id).toBe('sp-shared')
+    expect(secondCall.tab_id).toBe('tb-r1')
+    wrapper.unmount()
+  })
+})
