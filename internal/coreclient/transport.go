@@ -97,7 +97,13 @@ func (t *StdioTransport) Dial(ctx context.Context) (io.ReadWriteCloser, error) {
 	if t.Command == "" {
 		return nil, fmt.Errorf("%w: empty stdio command", ErrOffline)
 	}
-	parts := strings.Fields(t.Command)
+	parts, err := splitCommandArgs(t.Command)
+	if err != nil || len(parts) == 0 {
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stdio command %q: %v", ErrOffline, t.Command, err)
+		}
+		return nil, fmt.Errorf("%w: empty stdio command", ErrOffline)
+	}
 	// Use explicit OS pipes instead of cmd.StdoutPipe/StdinPipe so concurrent
 	// Read/Close never races with exec.Cmd.Wait's internal pipe closing, and
 	// place the child in its own process group so Close kills descendants too.
@@ -148,4 +154,77 @@ func (c *stdioConn) Close() error {
 		}
 	})
 	return nil
+}
+
+// splitCommandArgs tokenizes a stdio transport command line (supporting single
+// quotes, double quotes, and backslash escapes) without invoking a shell.
+func splitCommandArgs(cmd string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	hasToken := false
+
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			hasToken = true
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			hasToken = true
+			continue
+		}
+		if inDouble {
+			switch ch {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 < len(cmd) && (cmd[i+1] == '"' || cmd[i+1] == '\\' || cmd[i+1] == '$' || cmd[i+1] == '`') {
+					escaped = true
+				} else {
+					cur.WriteByte(ch)
+				}
+			default:
+				cur.WriteByte(ch)
+			}
+			hasToken = true
+			continue
+		}
+		switch ch {
+		case ' ', '\t', '\r', '\n':
+			if hasToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		case '\'':
+			inSingle = true
+			hasToken = true
+		case '"':
+			inDouble = true
+			hasToken = true
+		case '\\':
+			escaped = true
+			hasToken = true
+		default:
+			cur.WriteByte(ch)
+			hasToken = true
+		}
+	}
+	if escaped || inSingle || inDouble {
+		return nil, fmt.Errorf("unterminated quote or escape")
+	}
+	if hasToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
 }

@@ -125,6 +125,12 @@ useful before first install or when setting up on a new machine.
 | `HERDREM_PORT` | `8766` | Listen port |
 | `HERDREM_BIND` | `127.0.0.1` | Listen address; non-loopback binds require a token |
 | `HERDREM_TOKEN` | _(empty = localhost same-origin only)_ | Shared secret. Empty is allowed only for loopback same-origin with no token configured; if this is set, localhost needs it too |
+| `HERDREM_BACKENDS` | `tui` | Comma-separated enabled session backends: `tui`, `core` (`herdr-core`), or `tui,core` |
+| `HERDREM_CORE_SOCKET` | _(auto-discover)_ | Local `herdr-core` Unix socket path, or `stdio:<cmd>` (e.g. `stdio:hc connect` / `stdio:ssh box hc connect`) |
+| `HERDREM_CORE_INSTANCE` | `local` | Instance ID for the default `herdr-core` source |
+| `HERDREM_CORE_INSTANCES` | — | Comma-separated `<id>=<socket-or-stdio:...>` entries (one access path per Core instance) |
+| `HERDREM_CORE_ROOTS` | — | Comma-separated approved root directories enforced for Core `terminal.run` and File/Git access |
+| `HERDREM_CORE_HOST_MAP` | — | Comma-separated `<machine>=<ssh-host>` mappings authorizing remote Core machine aliases for File/Git services |
 | `HERDR_BIN` | `herdr` | Path to herdr binary |
 | `HERDR_REMOTES` | — | Comma-separated SSH remotes (optional). Background workspace Git dirty-indicator probing uses Linux `/proc` FD-pinning and requires `python3` + `git` (`>= 2.41`, for `--attr-source`) on SSH remotes (degrading safely to `unknown` when unavailable) |
 | `HERDREM_KINDS` | — | Comma-separated agent kind filter (optional) |
@@ -190,6 +196,7 @@ make dev
 cmd/herdrem/main.go      Entry point — flags, config, server bootstrap
 internal/
   config/                Env-based config
+  coreclient/            herdr-core OpenRPC, framed attach, events & approval client
   herdr/                 herdr CLI/protocol client
   httpserver/            HTTP server, WebSocket hub, tunnel gate, file preview
   hub/                   Pub/sub hub for agent events

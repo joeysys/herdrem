@@ -83,6 +83,8 @@ type Instance struct {
 	termGen       map[string]uint64 // native address -> subGen of most recent event
 	removedGen    map[string]uint64 // native address -> subGen of most recent removed event
 	hasDocGet     bool
+	hasAttach     bool
+	machines      []MachineView
 	knownMachines map[string]struct{}
 	layouts       map[string]machineLayout // machineID -> parsed herdr-app layout
 	spaces        []SpaceInfo
@@ -373,6 +375,7 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 		Detail:     "",
 	}
 	inst.hasDocGet = hello.HasMethod("doc.get")
+	inst.hasAttach = hello.HasMethod("terminal.attach")
 	inst.lastSeq = seq
 	inst.subGen++
 	inst.snapGen = inst.subGen
@@ -847,6 +850,9 @@ func (inst *Instance) collectLayoutMachines(ctx context.Context) []string {
 	res, err := inst.client.ListTerminals(listCtx, false)
 	cancel()
 	if err == nil {
+		inst.mu.Lock()
+		inst.machines = append([]MachineView(nil), res.Machines...)
+		inst.mu.Unlock()
 		for _, mv := range res.Machines {
 			name := strings.TrimSpace(mv.Name)
 			if name != "" && !strings.EqualFold(mv.State, "disconnected") {
@@ -1046,7 +1052,11 @@ func firstNonEmpty(vals ...string) string {
 func (inst *Instance) Status() SourceStatus {
 	inst.mu.RLock()
 	defer inst.mu.RUnlock()
-	return inst.status
+	st := inst.status
+	if len(inst.machines) > 0 {
+		st.Machines = append([]MachineView(nil), inst.machines...)
+	}
+	return st
 }
 
 // Spaces returns a copy of the read-only herdr-app layout Spaces.
@@ -1239,6 +1249,7 @@ func pathWithinAllowedRoots(path string, roots []string) bool {
 
 type instanceSnapshot struct {
 	status    SourceStatus
+	hasAttach bool
 	terminals []Terminal
 	layouts   map[string]machineLayout
 	addrTab   map[string]tabMeta
@@ -1273,6 +1284,7 @@ func (inst *Instance) captureSnapshot() instanceSnapshot {
 	}
 	return instanceSnapshot{
 		status:    inst.status,
+		hasAttach: inst.hasAttach,
 		terminals: terms,
 		layouts:   layouts,
 		addrTab:   at,
@@ -1285,7 +1297,7 @@ func (inst *Instance) Sessions() []SessionView {
 	snap := inst.captureSnapshot()
 	out := make([]SessionView, 0, len(snap.terminals))
 	for _, t := range snap.terminals {
-		out = append(out, inst.buildSessionView(t, snap.status, snap.layouts, snap.addrTab))
+		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.layouts, snap.addrTab))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedMS != out[j].CreatedMS {
@@ -1299,6 +1311,7 @@ func (inst *Instance) Sessions() []SessionView {
 func (inst *Instance) buildSessionView(
 	t Terminal,
 	status SourceStatus,
+	hasAttach bool,
 	layouts map[string]machineLayout,
 	addrTab map[string]tabMeta,
 ) SessionView {
@@ -1372,6 +1385,8 @@ func (inst *Instance) buildSessionView(
 		Reported:       t.Reported,
 		Keep:           t.Keep,
 		Turn:           t.Turn,
+		Cols:           t.Cols,
+		Rows:           t.Rows,
 		ExitCode:       t.ExitCode,
 		Signal:         t.Signal,
 		Reason:         t.Reason,
@@ -1385,11 +1400,13 @@ func (inst *Instance) buildSessionView(
 		FinishedMS:     t.FinishedMS,
 		FileHost:       fileHost,
 		Capabilities: SessionCapabilities{
-			Read:  true,
-			Send:  live,
-			Keys:  live,
-			Files: fileOK,
-			Git:   fileOK,
+			Read:    true,
+			Send:    live,
+			Keys:    live,
+			Attach:  live && hasAttach,
+			Approve: live,
+			Files:   fileOK,
+			Git:     fileOK,
 		},
 	}
 }
@@ -1613,6 +1630,27 @@ func (m *Manager) Read(ctx context.Context, sessionID string, lines int) (ReadRe
 		return ReadResult{}, fmt.Errorf("unknown core session %q", sessionID)
 	}
 	return route.Instance.Client().ReadTerminal(ctx, route.NativeAddress, lines)
+}
+
+// ReadScreen reads ONLY the current visible screen (`lines: 0`) for sessionID,
+// used for approval menu parsing and secret-prompt tail verification without
+// scrollback history noise.
+func (m *Manager) ReadScreen(ctx context.Context, sessionID string) (ReadResult, error) {
+	return m.Read(ctx, sessionID, 0)
+}
+
+// Attach opens a framed `terminal.attach` VT byte stream to sessionID.
+func (m *Manager) Attach(ctx context.Context, sessionID string, params AttachParams) (*AttachStream, SessionRoute, error) {
+	route, ok := m.Resolve(sessionID)
+	if !ok {
+		return nil, SessionRoute{}, fmt.Errorf("unknown core session %q", sessionID)
+	}
+	params.Terminal = route.NativeAddress
+	stream, err := route.Instance.Client().Attach(ctx, params)
+	if err != nil {
+		return nil, SessionRoute{}, err
+	}
+	return stream, route, nil
 }
 
 // Get fetches fresh details for sessionID without allowing a delayed RPC

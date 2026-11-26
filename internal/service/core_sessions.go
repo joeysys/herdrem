@@ -109,6 +109,18 @@ func (s *Service) handleCoreSessionRead(ctx context.Context, conn *websocket.Con
 		s.sendErrorKeyReq(ctx, conn, "core_session_read", err.Error(), coreErrKey(err), msg.ReqID)
 		return
 	}
+	var approval *coreclient.ApprovalPrompt
+	if route, ok := s.coreMgr.Resolve(msg.SessionID); ok &&
+		!strings.EqualFold(route.View.TerminalState, "finished") &&
+		strings.EqualFold(route.View.AgentState, "blocked") {
+		screenText := res.Text
+		if !strings.EqualFold(res.How, "screen") {
+			if screenRes, serr := s.coreMgr.ReadScreen(ctx, msg.SessionID); serr == nil {
+				screenText = screenRes.Text
+			}
+		}
+		approval = coreclient.InspectApproval(route.View, screenText)
+	}
 	s.sendJSON(ctx, conn, protocol.CoreSessionContent{
 		Type:      "core_session_content",
 		SessionID: msg.SessionID,
@@ -116,6 +128,7 @@ func (s *Service) handleCoreSessionRead(ctx context.Context, conn *websocket.Con
 		How:       res.How,
 		Complete:  res.Complete,
 		Why:       res.Why,
+		Approval:  approval,
 		ReqID:     msg.ReqID,
 	})
 }
@@ -277,6 +290,87 @@ func (s *Service) handleCoreSessionRun(ctx context.Context, conn *websocket.Conn
 	})
 }
 
+func (s *Service) handleCoreSessionApprove(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSessionApprove
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_approve", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	s.once(ctx, conn, "core_session_approve", msg.OperationID, msg.BootID, msg.RequestID, false, func() (any, error) {
+		if s.coreMgr == nil {
+			return nil, &opError{key: "unavailable", msg: "core backend is not enabled"}
+		}
+		if !coreclient.IsCoreSessionID(msg.SessionID) {
+			return nil, &opError{key: "invalid", msg: "invalid core session_id"}
+		}
+		if strings.TrimSpace(msg.PromptID) == "" {
+			return nil, &opError{key: "invalid", msg: "prompt_id is required for Core quick approval"}
+		}
+		if msg.OptionIndex < 0 {
+			return nil, &opError{key: "invalid", msg: "invalid option_index"}
+		}
+
+		// Re-fetch authoritative session status and visible screen right before
+		// sending any input so stale approvals or non-blocked sessions fail closed.
+		view, err := s.coreMgr.Get(ctx, msg.SessionID)
+		if err != nil {
+			return nil, &opError{key: coreErrKey(err), msg: err.Error()}
+		}
+		if strings.EqualFold(view.TerminalState, "finished") || !strings.EqualFold(view.AgentState, "blocked") {
+			return nil, &opError{key: "stale", msg: "Session is no longer waiting for approval"}
+		}
+
+		screenRes, err := s.coreMgr.ReadScreen(ctx, msg.SessionID)
+		if err != nil {
+			return nil, &opError{key: coreErrKey(err), msg: err.Error()}
+		}
+		fresh := coreclient.InspectApproval(view, screenRes.Text)
+		if fresh == nil || fresh.PromptID != msg.PromptID {
+			return nil, &opError{key: "stale", msg: "Prompt changed, please confirm again"}
+		}
+		if msg.OptionIndex >= len(fresh.Options) {
+			return nil, &opError{key: "invalid", msg: "option_index out of range"}
+		}
+
+		opt := fresh.Options[msg.OptionIndex]
+		var (
+			status string
+			turn   uint64
+		)
+		switch opt.Action {
+		case "keys":
+			if len(opt.Keys) == 0 {
+				return nil, &opError{key: "invalid", msg: "empty approval key action"}
+			}
+			res, kerr := s.coreMgr.Keys(ctx, msg.SessionID, opt.Keys)
+			if kerr != nil {
+				return nil, &opError{key: coreErrKey(kerr), msg: kerr.Error()}
+			}
+			status = res.Status
+			turn = res.Turn
+		case "send":
+			res, serr := s.coreMgr.Send(ctx, msg.SessionID, opt.SendText, true)
+			if serr != nil {
+				return nil, &opError{key: coreErrKey(serr), msg: serr.Error()}
+			}
+			status = res.Status
+			turn = res.Turn
+		default:
+			return nil, &opError{key: "invalid", msg: "unsupported approval action"}
+		}
+
+		return protocol.CoreSessionAck{
+			Type:      "core_session_ack",
+			Op:        "core_session_approve",
+			SessionID: msg.SessionID,
+			Status:    status,
+			Turn:      turn,
+			RequestID: msg.RequestID,
+			ReqID:     msg.ReqID,
+		}, nil
+	})
+}
+
 func normalizeCoreKey(k string) string {
 	k = strings.TrimSpace(k)
 	if k == "" {
@@ -319,6 +413,8 @@ func coreErrKey(err error) string {
 		return "offline"
 	case errors.Is(err, coreclient.ErrIncompatible):
 		return "incompatible"
+	case errors.Is(err, coreclient.ErrObserveOnly):
+		return "unsupported"
 	}
 	var rpcErr *coreclient.RPCError
 	if errors.As(err, &rpcErr) {
@@ -329,6 +425,10 @@ func coreErrKey(err error) string {
 			return "invalid"
 		case "blocked":
 			return "blocked"
+		case "finished":
+			return "finished"
+		case "needs_framed":
+			return "incompatible"
 		case "unavailable":
 			return "unavailable"
 		}

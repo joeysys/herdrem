@@ -133,4 +133,126 @@ describe('CoreSessionView', () => {
     expect(w.text()).toContain('herdr-app')
     w.unmount()
   })
+
+  it('shows verified quick-approval bar ONLY when server returns approval prompt, and sends prompt_id', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('0.2.0', ['core-sessions', 'core-approval'], 'boot-xyz')
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ agent_state: 'blocked', turn: 3 })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+
+    const w = mount(CoreSessionView, { props: { sessionId: 'core:local:local:t1' } })
+    await nextTick()
+    // Blocked WITHOUT server-verified approval must NOT guess y/n buttons.
+    expect(w.find('.core-approve-bar').exists()).toBe(false)
+
+    // Deliver server-verified approval prompt with prompt_id.
+    core.applyContent({
+      type: 'core_session_content',
+      session_id: 'core:local:local:t1',
+      text: '1. Yes\n2. No\n',
+      how: 'screen',
+      complete: false,
+      why: 'blocked',
+      approval: {
+        prompt_id: 'sha256-prompt-1',
+        turn: 3,
+        kind: 'numbered',
+        options: [
+          { index: 0, label: 'Yes', full: 'Yes', tone: 'yes', action: 'keys' },
+          { index: 1, label: 'No', full: 'No', tone: 'no', action: 'keys' },
+        ],
+      },
+    })
+    await nextTick()
+    expect(w.find('.core-approve-bar').exists()).toBe(true)
+    expect(w.find('.qa-verified-badge').text()).toBe('Verified')
+
+    vi.mocked(ws.send).mockClear()
+    await w.findAll('.core-appr-btn')[0].trigger('click')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_session_approve',
+      session_id: 'core:local:local:t1',
+      prompt_id: 'sha256-prompt-1',
+      option_index: 0,
+      boot_id: 'boot-xyz',
+    }))
+    w.unmount()
+  })
+
+  it('supports Live interactive attach pre-fill and verified password input', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('0.2.0', ['core-sessions', 'core-attach'])
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ capabilities: { read: true, send: true, keys: true, attach: true, files: false, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+
+    const w = mount(CoreSessionView, { props: { sessionId: 'core:local:local:t1' } })
+    await nextTick()
+    const modeBtns = w.findAll('.mode-btn')
+    expect(modeBtns.map((b) => b.text())).toEqual(['Text', 'Observe', 'Live'])
+
+    vi.mocked(ws.send).mockClear()
+    await modeBtns[2].trigger('click') // Switch to Live interactive
+    const openCall = vi.mocked(ws.send).mock.calls.find((c) => (c[0] as { type: string }).type === 'core_attach_open')
+    expect(openCall).toBeTruthy()
+    const openReq = openCall![0] as { req_id?: string }
+
+    core.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-1',
+      session_id: 'core:local:local:t1',
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: openReq.req_id,
+    })
+    await nextTick()
+
+    // Controlled pre-fill button sends core_attach_input with submit=false.
+    await w.find('textarea.core-draft-input').setValue('line A\nline B')
+    await nextTick()
+    vi.mocked(ws.send).mockClear()
+    await w.find('.core-prefill-btn').trigger('click')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_attach_input',
+      attach_id: 'att-1',
+      text: 'line A\nline B',
+      paste: true,
+      submit: false,
+    }))
+
+    // When a password prompt appears on the live VT screen, switch to verified password input.
+    core.applyAttachData({
+      type: 'core_attach_data',
+      attach_id: 'att-1',
+      session_id: 'core:local:local:t1',
+      data_b64: btoa('[sudo] password for user:'),
+    })
+    await nextTick()
+    const pwInput = w.find('input.core-secret-input')
+    expect(pwInput.exists()).toBe(true)
+    await pwInput.setValue('my-secret')
+    vi.mocked(ws.send).mockClear()
+    await w.find('form.core-secret-form').trigger('submit')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_attach_input',
+      attach_id: 'att-1',
+      text: 'my-secret',
+      secret: true,
+      submit: true,
+      expect_tail: '[sudo] password for user:',
+    }))
+    // Password field clears immediately after submit.
+    expect((pwInput.element as HTMLInputElement).value).toBe('')
+    w.unmount()
+  })
 })

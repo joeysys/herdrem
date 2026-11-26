@@ -3,7 +3,15 @@ import { computed, ref, watch } from 'vue'
 import { ws } from '../api/ws'
 import { safeStorage } from '../utils/storage'
 import { uid } from '../utils/id'
+import { operationFields } from '../utils/session'
+import { bytesToBase64 } from '../utils/vtEmulator'
 import type {
+  CoreApprovalPrompt,
+  CoreAttachClosed,
+  CoreAttachData,
+  CoreAttachMode,
+  CoreAttachOpened,
+  CoreAttachResize,
   CoreSession,
   CoreSessionAck,
   CoreSessionContent,
@@ -17,6 +25,26 @@ import type {
 } from '../api/types'
 
 export type SourceFilter = 'all' | 'tui' | 'core'
+
+export interface CoreAttachSessionState {
+  status: 'opening' | 'open' | 'closed' | 'error'
+  attachId: string
+  sessionId: string
+  mode: CoreAttachMode
+  cols: number
+  rows: number
+  resizeNotifications: boolean
+  automaticInput: boolean
+  closeReason?: string
+  exitCode?: number | null
+  error?: string
+}
+
+export type CoreAttachStreamEvent =
+  | { kind: 'opened'; msg: CoreAttachOpened }
+  | { kind: 'resize'; msg: CoreAttachResize }
+  | { kind: 'data'; msg: CoreAttachData }
+  | { kind: 'closed'; msg: CoreAttachClosed }
 
 export interface CoreContentCacheEntry {
   text: string
@@ -106,8 +134,19 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   const activeSendReqBySession = ref<Record<string, string>>({})
   const sendNoteBySession = ref<Record<string, string>>({})
   const runNote = ref('')
+  // Server-verified approval prompts keyed by `${relayScope}::${sessionId}`.
+  const approvals = ref<Record<string, CoreApprovalPrompt>>({})
+  const activeApproveReqBySession = ref<Record<string, string>>({})
+  const approvalNoteBySession = ref<Record<string, string>>({})
+  // Active framed terminal.attach state keyed by sessionId.
+  const attachBySession = ref<Record<string, CoreAttachSessionState>>({})
+
   const pendingSendByReqId = new Map<string, { sessionId: string; text: string; scope: string; epoch: number }>()
   const pendingReadByReqId = new Map<string, { sessionId: string; scope: string; epoch: number }>()
+  const pendingApproveByReqId = new Map<string, { sessionId: string; promptId: string; scope: string; epoch: number }>()
+  const pendingAttachOpenByReqId = new Map<string, { sessionId: string; mode: CoreAttachMode; cols: number; rows: number; scope: string; epoch: number }>()
+  const pendingAttachInputByReqId = new Map<string, { sessionId: string; kind: 'prefill' | 'secret' | 'raw'; text?: string; scope: string; epoch: number }>()
+  const attachListeners = new Map<string, Set<(ev: CoreAttachStreamEvent) => void>>()
 
   const storedFilter = safeStorage.getItem(CORE_SOURCE_FILTER_KEY)
   const sourceFilter = ref<SourceFilter>(
@@ -190,6 +229,58 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     sendNoteBySession.value = { ...sendNoteBySession.value, [sessionId]: note }
   }
 
+  function getApproval(sessionId: string): CoreApprovalPrompt | null {
+    if (!sessionId) return null
+    return approvals.value[scopedKey(sessionId)] || null
+  }
+
+  function isApproving(sessionId: string): boolean {
+    return Boolean(activeApproveReqBySession.value[sessionId])
+  }
+
+  function approvalNote(sessionId: string): string {
+    return approvalNoteBySession.value[sessionId] || ''
+  }
+
+  function setApprovalNote(sessionId: string, note: string) {
+    approvalNoteBySession.value = { ...approvalNoteBySession.value, [sessionId]: note }
+  }
+
+  function clearApproval(sessionId: string) {
+    const key = scopedKey(sessionId)
+    if (approvals.value[key]) {
+      const next = { ...approvals.value }
+      delete next[key]
+      approvals.value = next
+    }
+  }
+
+  function getAttach(sessionId: string): CoreAttachSessionState | null {
+    if (!sessionId) return null
+    return attachBySession.value[sessionId] || null
+  }
+
+  function emitAttachEvent(sessionId: string, ev: CoreAttachStreamEvent) {
+    const set = attachListeners.get(sessionId)
+    if (!set) return
+    for (const fn of set) fn(ev)
+  }
+
+  function onAttachEvent(sessionId: string, fn: (ev: CoreAttachStreamEvent) => void): () => void {
+    let set = attachListeners.get(sessionId)
+    if (!set) {
+      set = new Set()
+      attachListeners.set(sessionId, set)
+    }
+    set.add(fn)
+    return () => {
+      const cur = attachListeners.get(sessionId)
+      if (!cur) return
+      cur.delete(fn)
+      if (cur.size === 0) attachListeners.delete(sessionId)
+    }
+  }
+
   function setRelayScope(url: string) {
     const normalized = (url || 'default').replace(/\/ws$/i, '').replace(/\/+$/, '') || 'default'
     if (normalized !== relayScope.value) {
@@ -206,6 +297,25 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     sessions.value = msg.sessions || []
     sources.value = msg.sources || []
     spaces.value = msg.spaces || []
+    // Drop cached approval prompts for any session that is no longer live+blocked
+    // or whose turn moved forward.
+    const liveBlocked = new Map<string, number>()
+    for (const s of sessions.value) {
+      if (s.terminal_state !== 'finished' && s.agent_state === 'blocked') {
+        liveBlocked.set(scopedKey(s.session_id), s.turn)
+      }
+    }
+    let changed = false
+    const nextApprovals = { ...approvals.value }
+    for (const [k, ap] of Object.entries(nextApprovals)) {
+      if (!k.startsWith(`${relayScope.value}::`)) continue
+      const turn = liveBlocked.get(k)
+      if (turn === undefined || turn !== ap.turn) {
+        delete nextApprovals[k]
+        changed = true
+      }
+    }
+    if (changed) approvals.value = nextApprovals
   }
 
   function applyDetail(msg: CoreSessionDetail) {
@@ -261,6 +371,14 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
         ts: Date.now(),
       },
     }
+    if (msg.approval && msg.approval.prompt_id && msg.approval.options?.length) {
+      approvals.value = {
+        ...approvals.value,
+        [scopedKey(msg.session_id)]: msg.approval,
+      }
+    } else {
+      clearApproval(msg.session_id)
+    }
     if (msg.session_id === activeSessionId.value) {
       loading.value = false
     }
@@ -292,10 +410,104 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       return
     }
 
+    if (msg.op === 'core_session_approve') {
+      if (!msg.request_id) return
+      const pending = pendingApproveByReqId.get(msg.request_id)
+      if (!pending) return
+      pendingApproveByReqId.delete(msg.request_id)
+      if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+      if (activeApproveReqBySession.value[pending.sessionId] === msg.request_id) {
+        const nextActive = { ...activeApproveReqBySession.value }
+        delete nextActive[pending.sessionId]
+        activeApproveReqBySession.value = nextActive
+      }
+      clearApproval(pending.sessionId)
+      setApprovalNote(pending.sessionId, '')
+      if (pending.sessionId === activeSessionId.value) {
+        setTimeout(() => requestRead(pending.sessionId), 350)
+      }
+      return
+    }
+
+    if (msg.op === 'core_attach_input') {
+      if (!msg.request_id) return
+      const pending = pendingAttachInputByReqId.get(msg.request_id)
+      if (!pending) return
+      pendingAttachInputByReqId.delete(msg.request_id)
+      if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+      if (pending.kind === 'prefill') {
+        if (pending.text !== undefined && getDraft(pending.sessionId) === pending.text) {
+          setDraft(pending.sessionId, '')
+        }
+        setSendNote(pending.sessionId, 'Pre-filled into live terminal (not submitted).')
+      } else if (pending.kind === 'secret') {
+        setSendNote(pending.sessionId, '')
+      }
+      return
+    }
+
     // Key acknowledgements (`core_session_keys`) never release a pending text send lock.
     if (sid && sid === activeSessionId.value) {
       setTimeout(() => requestRead(sid), 350)
     }
+  }
+
+  function applyAttachOpened(msg: CoreAttachOpened) {
+    if (msg.req_id) {
+      const pending = pendingAttachOpenByReqId.get(msg.req_id)
+      pendingAttachOpenByReqId.delete(msg.req_id)
+      if (pending && (pending.epoch !== connEpoch || pending.scope !== relayScope.value)) {
+        // Stale open from a previous connection epoch: close it cleanly.
+        ws.send({ type: 'core_attach_close', attach_id: msg.attach_id })
+        return
+      }
+    }
+    attachBySession.value = {
+      ...attachBySession.value,
+      [msg.session_id]: {
+        status: 'open',
+        attachId: msg.attach_id,
+        sessionId: msg.session_id,
+        mode: msg.mode,
+        cols: msg.cols,
+        rows: msg.rows,
+        resizeNotifications: msg.resize_notifications,
+        automaticInput: msg.automatic_input,
+      },
+    }
+    emitAttachEvent(msg.session_id, { kind: 'opened', msg })
+  }
+
+  function applyAttachResize(msg: CoreAttachResize) {
+    const cur = attachBySession.value[msg.session_id]
+    if (!cur || cur.attachId !== msg.attach_id) return
+    attachBySession.value = {
+      ...attachBySession.value,
+      [msg.session_id]: { ...cur, cols: msg.cols, rows: msg.rows },
+    }
+    emitAttachEvent(msg.session_id, { kind: 'resize', msg })
+  }
+
+  function applyAttachData(msg: CoreAttachData) {
+    const cur = attachBySession.value[msg.session_id]
+    if (!cur || cur.attachId !== msg.attach_id) return
+    emitAttachEvent(msg.session_id, { kind: 'data', msg })
+  }
+
+  function applyAttachClosed(msg: CoreAttachClosed) {
+    const cur = attachBySession.value[msg.session_id]
+    if (!cur || (cur.attachId && cur.attachId !== msg.attach_id)) return
+    attachBySession.value = {
+      ...attachBySession.value,
+      [msg.session_id]: {
+        ...cur,
+        status: 'closed',
+        closeReason: msg.reason,
+        exitCode: msg.exit_code,
+        error: msg.detail || undefined,
+      },
+    }
+    emitAttachEvent(msg.session_id, { kind: 'closed', msg })
   }
 
   function applyError(msg: ErrorMsg) {
@@ -339,6 +551,65 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       return
     }
 
+    if (msg.op === 'core_session_approve') {
+      if (msg.request_id) {
+        const pending = pendingApproveByReqId.get(msg.request_id)
+        if (!pending) return
+        pendingApproveByReqId.delete(msg.request_id)
+        if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+        if (activeApproveReqBySession.value[pending.sessionId] === msg.request_id) {
+          const nextActive = { ...activeApproveReqBySession.value }
+          delete nextActive[pending.sessionId]
+          activeApproveReqBySession.value = nextActive
+        }
+        if (msg.key === 'stale' || msg.key === 'stale_boot') {
+          clearApproval(pending.sessionId)
+          setApprovalNote(pending.sessionId, 'Prompt changed — refreshed. Please review before approving.')
+          requestRead(pending.sessionId)
+        } else {
+          setApprovalNote(pending.sessionId, msg.message || 'Quick approval failed.')
+        }
+      }
+      return
+    }
+
+    if (msg.op === 'core_attach_open') {
+      if (msg.req_id && pendingAttachOpenByReqId.has(msg.req_id)) {
+        const pending = pendingAttachOpenByReqId.get(msg.req_id)!
+        pendingAttachOpenByReqId.delete(msg.req_id)
+        if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+        attachBySession.value = {
+          ...attachBySession.value,
+          [pending.sessionId]: {
+            status: 'error',
+            attachId: '',
+            sessionId: pending.sessionId,
+            mode: pending.mode,
+            cols: pending.cols,
+            rows: pending.rows,
+            resizeNotifications: false,
+            automaticInput: false,
+            error: msg.message || 'Could not open live attach stream.',
+          },
+        }
+      }
+      return
+    }
+
+    if (msg.op === 'core_attach_input') {
+      if (msg.request_id && pendingAttachInputByReqId.has(msg.request_id)) {
+        const pending = pendingAttachInputByReqId.get(msg.request_id)!
+        pendingAttachInputByReqId.delete(msg.request_id)
+        if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+        if (msg.key === 'stale') {
+          setSendNote(pending.sessionId, 'Prompt changed, not sent.')
+        } else {
+          setSendNote(pending.sessionId, msg.message || 'Could not send live input.')
+        }
+      }
+      return
+    }
+
     if (msg.op === 'core_session_read') {
       if (msg.req_id && pendingReadByReqId.has(msg.req_id)) {
         const pending = pendingReadByReqId.get(msg.req_id)!
@@ -373,6 +644,29 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     connEpoch++
     lastSnapshotRev = 0
     pendingReadByReqId.clear()
+    pendingAttachOpenByReqId.clear()
+    pendingAttachInputByReqId.clear()
+    // Mark any open attach streams as closed on disconnect (client can re-attach with resumed=true).
+    if (Object.keys(attachBySession.value).length > 0) {
+      const nextAttach: Record<string, CoreAttachSessionState> = {}
+      for (const [sid, st] of Object.entries(attachBySession.value)) {
+        nextAttach[sid] = st.status === 'open' || st.status === 'opening'
+          ? { ...st, status: 'closed', closeReason: 'disconnected' }
+          : st
+      }
+      attachBySession.value = nextAttach
+    }
+    if (pendingApproveByReqId.size > 0) {
+      const nextApprove = { ...activeApproveReqBySession.value }
+      for (const [reqId, pending] of pendingApproveByReqId.entries()) {
+        if (nextApprove[pending.sessionId] === reqId) delete nextApprove[pending.sessionId]
+        if (pending.scope === relayScope.value) {
+          setApprovalNote(pending.sessionId, 'Approval unconfirmed: connection dropped. Refresh to verify.')
+        }
+      }
+      pendingApproveByReqId.clear()
+      activeApproveReqBySession.value = nextApprove
+    }
     if (pendingSendByReqId.size === 0) return
     const nextActive = { ...activeSendReqBySession.value }
     for (const [reqId, pending] of pendingSendByReqId.entries()) {
@@ -475,6 +769,175 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     })
   }
 
+  /** Executes a server-verified Core quick approval option using prompt_id + operation_id. */
+  function approveSession(sessionId: string, promptId: string, optionIndex: number): boolean {
+    if (!sessionId || !promptId || activeApproveReqBySession.value[sessionId]) return false
+    const requestId = uid()
+    activeApproveReqBySession.value = { ...activeApproveReqBySession.value, [sessionId]: requestId }
+    setApprovalNote(sessionId, 'Approving...')
+    pendingApproveByReqId.set(requestId, { sessionId, promptId, scope: relayScope.value, epoch: connEpoch })
+    const ok = ws.send({
+      type: 'core_session_approve',
+      session_id: sessionId,
+      prompt_id: promptId,
+      option_index: optionIndex,
+      ...operationFields(),
+      request_id: requestId,
+    })
+    if (!ok) {
+      pendingApproveByReqId.delete(requestId)
+      const nextActive = { ...activeApproveReqBySession.value }
+      delete nextActive[sessionId]
+      activeApproveReqBySession.value = nextActive
+      setApprovalNote(sessionId, 'Not connected. Approval was not sent.')
+      return false
+    }
+    return true
+  }
+
+  function openAttach(
+    sessionId: string,
+    mode: CoreAttachMode,
+    cols = 80,
+    rows = 24,
+    opts: { history?: number; resumed?: boolean } = {},
+  ): boolean {
+    if (!sessionId) return false
+    const existing = attachBySession.value[sessionId]
+    if (existing?.attachId && (existing.status === 'open' || existing.status === 'opening')) {
+      ws.send({ type: 'core_attach_close', attach_id: existing.attachId })
+    }
+    const reqId = uid()
+    pendingAttachOpenByReqId.set(reqId, { sessionId, mode, cols, rows, scope: relayScope.value, epoch: connEpoch })
+    attachBySession.value = {
+      ...attachBySession.value,
+      [sessionId]: {
+        status: 'opening',
+        attachId: '',
+        sessionId,
+        mode,
+        cols,
+        rows,
+        resizeNotifications: false,
+        automaticInput: false,
+      },
+    }
+    const ok = ws.send({
+      type: 'core_attach_open',
+      session_id: sessionId,
+      mode,
+      cols,
+      rows,
+      history: opts.history ?? 200,
+      resumed: opts.resumed || undefined,
+      req_id: reqId,
+    })
+    if (!ok) {
+      pendingAttachOpenByReqId.delete(reqId)
+      attachBySession.value = {
+        ...attachBySession.value,
+        [sessionId]: {
+          status: 'error',
+          attachId: '',
+          sessionId,
+          mode,
+          cols,
+          rows,
+          resizeNotifications: false,
+          automaticInput: false,
+          error: 'Not connected.',
+        },
+      }
+      return false
+    }
+    return true
+  }
+
+  function closeAttach(sessionId: string): boolean {
+    const cur = attachBySession.value[sessionId]
+    if (!cur) return false
+    const next = { ...attachBySession.value }
+    delete next[sessionId]
+    attachBySession.value = next
+    if (!cur.attachId || cur.status === 'closed' || cur.status === 'error') return true
+    return ws.send({ type: 'core_attach_close', attach_id: cur.attachId, req_id: uid() })
+  }
+
+  function sendAttachBytes(sessionId: string, bytes: Uint8Array, automatic = false): boolean {
+    const cur = attachBySession.value[sessionId]
+    if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId || !bytes.length) {
+      return false
+    }
+    return ws.send({
+      type: 'core_attach_input',
+      attach_id: cur.attachId,
+      data_b64: bytesToBase64(bytes),
+      automatic: automatic && cur.automaticInput ? true : undefined,
+    })
+  }
+
+  function sendAttachPrefill(
+    sessionId: string,
+    text: string,
+    opts: { paste?: boolean; submit?: boolean } = {},
+  ): boolean {
+    const cur = attachBySession.value[sessionId]
+    if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId || !text) {
+      return false
+    }
+    const requestId = uid()
+    pendingAttachInputByReqId.set(requestId, { sessionId, kind: 'prefill', text, scope: relayScope.value, epoch: connEpoch })
+    const ok = ws.send({
+      type: 'core_attach_input',
+      attach_id: cur.attachId,
+      text,
+      paste: opts.paste,
+      submit: opts.submit,
+      request_id: requestId,
+    })
+    if (!ok) {
+      pendingAttachInputByReqId.delete(requestId)
+      setSendNote(sessionId, 'Not connected. Pre-fill was not sent.')
+    }
+    return ok
+  }
+
+  function sendAttachSecret(sessionId: string, secretText: string, expectTail: string): boolean {
+    const cur = attachBySession.value[sessionId]
+    if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId || !secretText || !expectTail) {
+      return false
+    }
+    const requestId = uid()
+    pendingAttachInputByReqId.set(requestId, { sessionId, kind: 'secret', scope: relayScope.value, epoch: connEpoch })
+    const ok = ws.send({
+      type: 'core_attach_input',
+      attach_id: cur.attachId,
+      text: secretText,
+      secret: true,
+      submit: true,
+      expect_tail: expectTail,
+      request_id: requestId,
+    })
+    if (!ok) {
+      pendingAttachInputByReqId.delete(requestId)
+      setSendNote(sessionId, 'Not connected. Password was not sent.')
+    }
+    return ok
+  }
+
+  function resizeAttach(sessionId: string, cols: number, rows: number): boolean {
+    const cur = attachBySession.value[sessionId]
+    if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId) return false
+    if (cols < 1 || rows < 1) return false
+    return ws.send({ type: 'core_attach_resize', attach_id: cur.attachId, cols, rows })
+  }
+
+  function focusAttach(sessionId: string, focused: boolean): boolean {
+    const cur = attachBySession.value[sessionId]
+    if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId) return false
+    return ws.send({ type: 'core_attach_focus', attach_id: cur.attachId, focused })
+  }
+
   /** Clears all cached Core outputs and unsent drafts (relay switch / clear cache & reload). */
   function clearAllCache() {
     contentCache.value = {}
@@ -493,8 +956,15 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     activeSendReqBySession.value = {}
     sendNoteBySession.value = {}
     runNote.value = ''
+    approvals.value = {}
+    activeApproveReqBySession.value = {}
+    approvalNoteBySession.value = {}
+    attachBySession.value = {}
     pendingSendByReqId.clear()
     pendingReadByReqId.clear()
+    pendingApproveByReqId.clear()
+    pendingAttachOpenByReqId.clear()
+    pendingAttachInputByReqId.clear()
   }
 
   return {
@@ -513,12 +983,21 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     drafts,
     runNote,
     contentCache,
+    approvals,
+    attachBySession,
     getContent,
     getDraft,
     setDraft,
     isSending,
     sendNote,
     setSendNote,
+    getApproval,
+    isApproving,
+    approvalNote,
+    setApprovalNote,
+    clearApproval,
+    getAttach,
+    onAttachEvent,
     setRelayScope,
     noteHello,
     noteDisconnect,
@@ -527,6 +1006,10 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     applyStarted,
     applyContent,
     applyAck,
+    applyAttachOpened,
+    applyAttachResize,
+    applyAttachData,
+    applyAttachClosed,
     applyError,
     requestList,
     openSession,
@@ -535,6 +1018,14 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     sendDraft,
     sendKeys,
     runSession,
+    approveSession,
+    openAttach,
+    closeAttach,
+    sendAttachBytes,
+    sendAttachPrefill,
+    sendAttachSecret,
+    resizeAttach,
+    focusAttach,
     clearAllCache,
     reset,
   }

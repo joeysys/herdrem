@@ -94,4 +94,37 @@ describe('NewCoreSessionModal instance/machine/space linkage', () => {
     expect(secondCall.tab_id).toBe('tb-r1')
     wrapper.unmount()
   })
+
+  it('lists connected remote machines from SourceStatus.machines even without Spaces or sessions', async () => {
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [
+        {
+          instance_id: 'local',
+          health: 'ready',
+          machines: [
+            { name: 'vps-east', state: 'connected', host: 'vps-east' },
+            { name: 'offline-box', state: 'disconnected', host: 'offline-box' },
+          ],
+        },
+      ],
+      spaces: [],
+    })
+
+    const wrapper = mount(NewCoreSessionModal)
+    await nextTick()
+    const machineSelect = wrapper.find('[data-testid="core-machine-select"]')
+    expect(machineSelect.exists()).toBe(true)
+    expect(machineSelect.text()).toContain('vps-east')
+    expect(machineSelect.text()).not.toContain('offline-box')
+
+    await machineSelect.setValue('vps-east')
+    await wrapper.find('form').trigger('submit')
+    const call = vi.mocked(ws.send).mock.calls[0][0] as CoreSessionRunReq
+    expect(call.type).toBe('core_session_run')
+    expect(call.on).toBe('vps-east')
+    wrapper.unmount()
+  })
 })

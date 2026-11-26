@@ -1150,7 +1150,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		hello.Features = append(hello.Features, "input-history")
 	}
 	if s.svc != nil && s.svc.HasCore() {
-		hello.Features = append(hello.Features, "core-sessions")
+		hello.Features = append(hello.Features, "core-sessions", "core-attach", "core-approval")
 	}
 	if data, err := json.Marshal(hello); err == nil {
 		_ = conn.Write(ctx, websocket.MessageText, data)
@@ -1171,6 +1171,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	var onMsg hub.MessageHandler
 	if s.svc != nil {
 		onMsg = s.svc.HandleMessage
+		defer s.svc.CloseConn(conn)
 	}
 	var catchup func() []byte
 	if fs, ok := s.poller.(agentsFrameSnapshotter); ok {

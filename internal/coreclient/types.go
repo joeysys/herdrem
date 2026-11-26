@@ -45,6 +45,24 @@ var ErrOffline = errors.New("herdr-core offline")
 // blindly retry the mutation.
 var ErrUncertainOutcome = errors.New("herdr-core outcome uncertain")
 
+// ErrObserveOnly reports an attempt to send input, resize, or focus on a
+// read-only observe attach stream.
+var ErrObserveOnly = errors.New("herdr-core attach stream is observe-only")
+
+// Frame kinds for herdr-core framed mode (Core 0.1.21 schema/README.md).
+const (
+	FrameData           uint8 = 0
+	FrameCredit         uint8 = 1
+	FrameClose          uint8 = 2
+	FrameResize         uint8 = 3
+	FrameFocus          uint8 = 4
+	FrameFacts          uint8 = 5
+	FrameAutomaticInput uint8 = 6
+
+	MaxFramePayload     = 16 << 20  // 16 MiB protocol limit
+	AttachInitialCredit = 256 << 10 // 256 KiB initial per-stream credit
+)
+
 // UncertainOutcomeError carries reconciliation details when a write times out.
 type UncertainOutcomeError struct {
 	Op       string
@@ -109,6 +127,16 @@ type HelloResult struct {
 func (h HelloResult) HasMethod(method string) bool {
 	for _, m := range h.Methods {
 		if m == method {
+			return true
+		}
+	}
+	return false
+}
+
+// HasFeature reports whether feature is advertised in HelloResult.Features.
+func (h HelloResult) HasFeature(feature string) bool {
+	for _, f := range h.Features {
+		if f == feature {
 			return true
 		}
 	}
@@ -262,6 +290,41 @@ type EventParams struct {
 	Terminals []Terminal      `json:"terminals,omitempty"` // present on missed snapshot if top-level
 }
 
+// Display reports optional viewer display colors and cell metrics (`FACTS` / `terminal.attach`).
+type Display struct {
+	FG     string   `json:"fg,omitempty"`
+	BG     string   `json:"bg,omitempty"`
+	Cursor string   `json:"cursor,omitempty"`
+	Cell   []uint32 `json:"cell,omitempty"`
+}
+
+// AttachParams are the parameters for `terminal.attach` on a framed connection.
+type AttachParams struct {
+	Terminal            string   `json:"terminal"`
+	Cols                uint16   `json:"cols"`
+	Rows                uint16   `json:"rows"`
+	History             uint     `json:"history,omitempty"`
+	Observe             bool     `json:"observe,omitempty"`
+	ResizeNotifications bool     `json:"resize_notifications,omitempty"`
+	Resumed             bool     `json:"resumed,omitempty"`
+	Display             *Display `json:"display,omitempty"`
+}
+
+// AttachResult matches `terminal.attach`.
+type AttachResult struct {
+	Channel             uint32   `json:"channel"`
+	Terminal            Terminal `json:"terminal"`
+	ResizeNotifications bool     `json:"resize_notifications"`
+	AutomaticInput      bool     `json:"automatic_input"`
+}
+
+// AttachCloseReason decodes the optional JSON payload on a Core-sent CLOSE frame.
+type AttachCloseReason struct {
+	Reason   string `json:"reason,omitempty"`
+	ExitCode *int   `json:"exit_code,omitempty"`
+	Signal   *int   `json:"signal,omitempty"`
+}
+
 // DocGetResult matches `doc.get`.
 type DocGetResult struct {
 	Value   json.RawMessage `json:"value"`
@@ -283,13 +346,14 @@ type ProbeResult struct {
 // SourceStatus is the runtime health summary reported to the PWA for one Core
 // backend instance.
 type SourceStatus struct {
-	InstanceID string       `json:"instance_id"`
-	CoreID     string       `json:"core_id,omitempty"`
-	CoreName   string       `json:"core_name,omitempty"`
-	Version    string       `json:"version,omitempty"`
-	Generation int          `json:"generation,omitempty"`
-	Health     SourceHealth `json:"health"` // ready | connecting | offline | incompatible
-	Detail     string       `json:"detail,omitempty"`
+	InstanceID string        `json:"instance_id"`
+	CoreID     string        `json:"core_id,omitempty"`
+	CoreName   string        `json:"core_name,omitempty"`
+	Version    string        `json:"version,omitempty"`
+	Generation int           `json:"generation,omitempty"`
+	Health     SourceHealth  `json:"health"` // ready | connecting | offline | incompatible
+	Detail     string        `json:"detail,omitempty"`
+	Machines   []MachineView `json:"machines,omitempty"`
 }
 
 // SpaceTabInfo describes a herdr-app tab inside a Space (read-only).
@@ -311,11 +375,13 @@ type SpaceInfo struct {
 // session. Files/Git are disabled unless the session's machine and cwd map to
 // an authorized host/root.
 type SessionCapabilities struct {
-	Read  bool `json:"read"`
-	Send  bool `json:"send"`
-	Keys  bool `json:"keys"`
-	Files bool `json:"files"`
-	Git   bool `json:"git"`
+	Read    bool `json:"read"`
+	Send    bool `json:"send"`
+	Keys    bool `json:"keys"`
+	Attach  bool `json:"attach"`
+	Approve bool `json:"approve"`
+	Files   bool `json:"files"`
+	Git     bool `json:"git"`
 }
 
 // SessionView is the normalized Core session exposed by the relay to the PWA.
@@ -339,6 +405,8 @@ type SessionView struct {
 	Reported       bool                `json:"reported"`
 	Keep           bool                `json:"keep"`
 	Turn           uint64              `json:"turn"`
+	Cols           int                 `json:"cols,omitempty"`
+	Rows           int                 `json:"rows,omitempty"`
 	ExitCode       *int                `json:"exit_code,omitempty"`
 	Signal         *int                `json:"signal,omitempty"`
 	Reason         string              `json:"reason,omitempty"`

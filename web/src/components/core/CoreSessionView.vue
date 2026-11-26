@@ -9,7 +9,10 @@ import {
 } from '../../stores/coreSessions'
 import { useConnectionStore } from '../../stores/connection'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
-import type { CoreSession } from '../../api/types'
+import CoreLiveTerminal from '../term/CoreLiveTerminal.vue'
+import type { CoreApprovalOption, CoreSession } from '../../api/types'
+
+type CoreViewMode = 'text' | 'observe' | 'interactive'
 
 const props = defineProps<{
   sessionId: string
@@ -25,7 +28,13 @@ const coreStore = useCoreSessionsStore()
 const conn = useConnectionStore()
 
 const scrollEl = ref<HTMLElement | null>(null)
+const liveTermRef = ref<InstanceType<typeof CoreLiveTerminal> | null>(null)
 const draft = ref('')
+const secretValue = ref('')
+const capturedSecretTail = ref('')
+const viewMode = ref<CoreViewMode>('text')
+const liveScreenText = ref('')
+const liveBracketedPaste = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const session = computed<CoreSession | null>(
@@ -45,6 +54,18 @@ const isFinished = computed(() => session.value?.terminal_state === 'finished')
 const isBlocked = computed(() => !isFinished.value && session.value?.agent_state === 'blocked')
 const sending = computed(() => coreStore.isSending(props.sessionId))
 const note = computed(() => coreStore.sendNote(props.sessionId))
+const verifiedApproval = computed(() =>
+  conn.hasFeature('core-approval') && isBlocked.value ? coreStore.getApproval(props.sessionId) : null,
+)
+const approving = computed(() => coreStore.isApproving(props.sessionId))
+const approvalNote = computed(() => coreStore.approvalNote(props.sessionId))
+const attachState = computed(() => coreStore.getAttach(props.sessionId))
+const isLiveInteractiveOpen = computed(
+  () => viewMode.value === 'interactive' && attachState.value?.status === 'open',
+)
+const canAttach = computed(
+  () => conn.hasFeature('core-attach') && Boolean(session.value?.capabilities.attach) && !isFinished.value,
+)
 
 const canOpenFiles = computed(
   () => !!session.value?.capabilities.files && !!session.value?.cwd && conn.hasFeature('files'),
@@ -53,10 +74,20 @@ const canOpenGit = computed(
   () => !!session.value?.capabilities.git && !!session.value?.cwd && conn.hasFeature('git-diff'),
 )
 
-const passwordPromptDetected = computed(() => {
-  if (!contentEntry.value?.text) return false
-  return isSecretPrompt(lastNonEmptyLine(contentEntry.value.text))
+const activeScreenSource = computed(() => {
+  if (viewMode.value !== 'text' && liveScreenText.value) return liveScreenText.value
+  return contentEntry.value?.text || ''
 })
+
+const secretPromptLine = computed(() => {
+  const src = activeScreenSource.value
+  if (!src) return ''
+  const line = lastNonEmptyLine(src)
+  return isSecretPrompt(line) ? line : ''
+})
+
+const passwordPromptDetected = computed(() => secretPromptLine.value !== '')
+const canSendSecretInline = computed(() => isLiveInteractiveOpen.value && passwordPromptDetected.value)
 
 const readModeLabel = computed(() => {
   if (!contentEntry.value) return ''
@@ -80,10 +111,35 @@ watch(
   () => props.sessionId,
   (id) => {
     draft.value = coreStore.getDraft(id)
+    secretValue.value = ''
+    capturedSecretTail.value = ''
+    liveScreenText.value = ''
+    liveBracketedPaste.value = false
+    viewMode.value = 'text'
     coreStore.openSession(id)
   },
   { immediate: true },
 )
+
+watch(secretPromptLine, (line, prev) => {
+  if (line === prev) return
+  if (prev) secretValue.value = ''
+  capturedSecretTail.value = line
+}, { immediate: true })
+
+watch(viewMode, (mode) => {
+  if (mode !== 'interactive') secretValue.value = ''
+})
+
+watch(() => conn.status, (s) => {
+  if (s === 'disconnected') secretValue.value = ''
+})
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    secretValue.value = ''
+  }
+}
 
 // Keep draft purely local in the store (never sent remotely while editing).
 watch(draft, (val) => {
@@ -115,19 +171,74 @@ watch(formattedText, async () => {
 })
 
 onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
   pollTimer = setInterval(() => {
     if (props.sessionId && !isFinished.value && conn.status === 'connected') {
-      coreStore.requestRead(props.sessionId)
+      // While attached, still poll occasionally if blocked so verified approval
+      // metadata stays synced, otherwise skip redundant text polling.
+      if (viewMode.value === 'text' || isBlocked.value) {
+        coreStore.requestRead(props.sessionId)
+      }
     }
   }, 4000)
 })
 
 onUnmounted(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+  secretValue.value = ''
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
   }
 })
+
+function setViewMode(mode: CoreViewMode) {
+  if (mode !== 'text' && !canAttach.value) return
+  viewMode.value = mode
+  if (mode === 'text') {
+    coreStore.requestRead(props.sessionId)
+  }
+}
+
+function onLiveScreenChange(payload: {
+  visibleText: string
+  cols: number
+  rows: number
+  bracketedPaste: boolean
+  appCursorKeys: boolean
+}) {
+  liveScreenText.value = payload.visibleText
+  liveBracketedPaste.value = payload.bracketedPaste
+}
+
+function approveOption(opt: CoreApprovalOption) {
+  if (!verifiedApproval.value || approving.value) return
+  coreStore.approveSession(props.sessionId, verifiedApproval.value.prompt_id, opt.index)
+}
+
+function prefillDraft() {
+  if (!isLiveInteractiveOpen.value || !draft.value) return
+  const usePaste = liveBracketedPaste.value || draft.value.includes('\n') || draft.value.includes('\r')
+  coreStore.sendAttachPrefill(props.sessionId, draft.value, { paste: usePaste, submit: false })
+}
+
+function submitSecret() {
+  if (!canSendSecretInline.value || !secretValue.value) return
+  const tail = capturedSecretTail.value || secretPromptLine.value
+  if (!tail) return
+  const pw = secretValue.value
+  secretValue.value = ''
+  coreStore.sendAttachSecret(props.sessionId, pw, tail)
+}
+
+function cancelSecret() {
+  secretValue.value = ''
+  pressKey('ctrl+c')
+}
 
 function refresh() {
   coreStore.requestRead(props.sessionId, 500)
@@ -136,8 +247,8 @@ function refresh() {
 function submitDraft(force = false) {
   if (isFinished.value || sending.value) return
   if (!draft.value) {
-    // Empty input + Enter sends bare Enter key via terminal.keys.
-    coreStore.sendKeys(props.sessionId, ['enter'])
+    // Empty input + Enter sends bare Enter key via terminal.keys (or live attach).
+    pressKey('enter')
     return
   }
   coreStore.sendDraft(props.sessionId, draft.value, force)
@@ -154,6 +265,9 @@ function onTextareaKeydown(e: KeyboardEvent) {
 
 function pressKey(key: string) {
   if (isFinished.value) return
+  if (isLiveInteractiveOpen.value && liveTermRef.value?.sendKeyName(key)) {
+    return
+  }
   coreStore.sendKeys(props.sessionId, [key])
 }
 </script>
@@ -181,6 +295,40 @@ function pressKey(key: string) {
         </div>
       </div>
       <div class="core-head-actions">
+        <div
+          v-if="canAttach"
+          class="core-mode-switch"
+          role="group"
+          aria-label="Core terminal view mode"
+        >
+          <button
+            type="button"
+            class="mode-btn"
+            :class="{ active: viewMode === 'text' }"
+            :aria-pressed="viewMode === 'text'"
+            @click="setViewMode('text')"
+          >
+            Text
+          </button>
+          <button
+            type="button"
+            class="mode-btn"
+            :class="{ active: viewMode === 'observe' }"
+            :aria-pressed="viewMode === 'observe'"
+            @click="setViewMode('observe')"
+          >
+            Observe
+          </button>
+          <button
+            type="button"
+            class="mode-btn"
+            :class="{ active: viewMode === 'interactive' }"
+            :aria-pressed="viewMode === 'interactive'"
+            @click="setViewMode('interactive')"
+          >
+            Live
+          </button>
+        </div>
         <button
           v-if="canOpenFiles && session"
           type="button"
@@ -213,7 +361,23 @@ function pressKey(key: string) {
     <div v-if="isBlocked" class="core-banner blocked" role="status">
       <strong>Agent blocked: action required</strong>
       <span v-if="session?.raw_status?.msg"> — {{ session.raw_status.msg }}</span>
-      <span class="banner-hint">Use the keys below or send a reply to continue in this terminal.</span>
+      <span v-if="!verifiedApproval" class="banner-hint">Use the keys below or send a reply to continue in this terminal.</span>
+      <div v-if="verifiedApproval" class="core-approve-bar" role="group" aria-label="Verified Core quick approval">
+        <span class="qa-verified-badge" title="Server re-verifies visible screen fingerprint before sending">Verified</span>
+        <button
+          v-for="opt in verifiedApproval.options"
+          :key="`${verifiedApproval.prompt_id}:${opt.index}`"
+          type="button"
+          class="core-appr-btn"
+          :class="[opt.tone, { sticky: opt.sticky }]"
+          :title="opt.full"
+          :disabled="approving"
+          @click="approveOption(opt)"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+      <p v-if="approvalNote" class="core-approve-note" role="status">{{ approvalNote }}</p>
     </div>
 
     <div v-if="isFinished" class="core-banner info" role="status">
@@ -227,18 +391,36 @@ function pressKey(key: string) {
       The original program exited. Core restored the terminal to a shell you can keep using.
     </div>
 
-    <div v-if="contentEntry && (!contentEntry.complete || contentEntry.how === 'stitched')" class="core-banner warn" role="status">
+    <div v-if="viewMode === 'text' && contentEntry && (!contentEntry.complete || contentEntry.how === 'stitched')" class="core-banner warn" role="status">
       Showing partial or stitched output (mode: {{ contentEntry.how }}<template v-if="contentEntry.why">, reason: {{ contentEntry.why }}</template>).
     </div>
 
-    <div v-if="passwordPromptDetected" class="core-banner secret" role="alert">
+    <div v-if="passwordPromptDetected && !canSendSecretInline" class="core-banner secret" role="alert">
       <strong>Password or sensitive input prompt detected:</strong>
-      Remote password entry is not supported for Core sessions. In a terminal, run
+      Remote password entry is not supported for Core sessions in plain-text mode. In a terminal, run
       <code>hc attach {{ session?.native_address || sessionId }}</code>
       or enter it in the <strong>herdr-app</strong> desktop app.
+      <button
+        v-if="canAttach"
+        type="button"
+        class="secret-switch-btn"
+        @click="setViewMode('interactive')"
+      >
+        Switch to Live Attach
+      </button>
     </div>
 
-    <div ref="scrollEl" class="core-reader-wrap">
+    <CoreLiveTerminal
+      v-if="viewMode !== 'text'"
+      ref="liveTermRef"
+      :session-id="sessionId"
+      :mode="viewMode"
+      :initial-cols="session?.cols || 80"
+      :initial-rows="session?.rows || 24"
+      @screen-change="onLiveScreenChange"
+    />
+
+    <div v-else ref="scrollEl" class="core-reader-wrap">
       <div v-if="coreStore.loading && !formattedText" class="core-empty">Reading Core terminal output...</div>
       <pre v-else class="core-reader">{{ formattedText || '(No output yet)' }}</pre>
     </div>
@@ -260,7 +442,24 @@ function pressKey(key: string) {
 
       <p v-if="note" class="core-send-note" role="status">{{ note }}</p>
 
-      <form class="core-draft-form" @submit.prevent="submitDraft(false)">
+      <form v-if="canSendSecretInline" class="core-secret-form" @submit.prevent="submitSecret">
+        <span class="secret-prompt-pill" :title="capturedSecretTail">Password (verified prompt)</span>
+        <input
+          v-model="secretValue"
+          type="password"
+          class="core-secret-input"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          aria-label="Core secret password input"
+          placeholder="Enter password (never stored)"
+        />
+        <button type="submit" class="core-send-btn" :disabled="!secretValue">Send</button>
+        <button type="button" class="core-force-btn" @click="cancelSecret">Cancel</button>
+      </form>
+
+      <form v-else class="core-draft-form" @submit.prevent="submitDraft(false)">
         <textarea
           v-model="draft"
           class="core-draft-input"
@@ -277,6 +476,16 @@ function pressKey(key: string) {
             :disabled="isFinished || sending || !draft"
           >
             {{ sending ? 'Sending...' : 'Send' }}
+          </button>
+          <button
+            v-if="isLiveInteractiveOpen && draft"
+            type="button"
+            class="core-prefill-btn"
+            :disabled="isFinished || sending"
+            title="Paste draft into the live terminal without submitting Enter"
+            @click="prefillDraft"
+          >
+            Pre-fill
           </button>
           <button
             v-if="isBlocked && draft"
@@ -491,8 +700,106 @@ function pressKey(key: string) {
   border-color: var(--orange);
   padding: 4px 10px;
 }
-.core-send-btn:disabled, .core-force-btn:disabled {
+.core-send-btn:disabled, .core-force-btn:disabled, .core-prefill-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.core-mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.mode-btn {
+  padding: 4px 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+}
+.mode-btn.active {
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+}
+.core-approve-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+}
+.qa-verified-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--green);
+  color: var(--green);
+}
+.core-appr-btn {
+  padding: 4px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.core-appr-btn.yes { border-color: var(--green); color: var(--green); }
+.core-appr-btn.no { border-color: var(--red); color: var(--red); }
+.core-appr-btn.sticky { border-style: dashed; }
+.core-appr-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.core-approve-note {
+  margin: 5px 0 0;
+  font-size: var(--text-2xs);
+  color: var(--orange);
+}
+.secret-switch-btn {
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--blue);
+  background: var(--surface);
+  color: var(--blue);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+}
+.core-secret-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.secret-prompt-pill {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--red);
+}
+.core-secret-input {
+  flex: 1;
+  min-width: 160px;
+  padding: 7px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--red);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.core-prefill-btn {
+  padding: 4px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--blue);
+  background: transparent;
+  color: var(--blue);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
 }
 </style>

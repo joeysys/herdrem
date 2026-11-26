@@ -35,14 +35,17 @@ type CoreSessionStarted struct {
 
 // CoreSessionContent returns plain-text output from `terminal.read`
 // (type "core_session_content"), preserving Core's `how`, `complete`, and `why`.
+// When the session is blocked and explicit options are reliably detected on the
+// visible screen, Approval carries the server-verified options and prompt_id.
 type CoreSessionContent struct {
-	Type      string `json:"type"`
-	SessionID string `json:"session_id"`
-	Text      string `json:"text"`
-	How       string `json:"how"`
-	Complete  bool   `json:"complete"`
-	Why       string `json:"why,omitempty"`
-	ReqID     string `json:"req_id,omitempty"`
+	Type      string                     `json:"type"`
+	SessionID string                     `json:"session_id"`
+	Text      string                     `json:"text"`
+	How       string                     `json:"how"`
+	Complete  bool                       `json:"complete"`
+	Why       string                     `json:"why,omitempty"`
+	Approval  *coreclient.ApprovalPrompt `json:"approval,omitempty"`
+	ReqID     string                     `json:"req_id,omitempty"`
 }
 
 // CoreSessionAck acknowledges `core_session_send` or `core_session_keys`
@@ -117,4 +120,115 @@ type CoreSessionKeys struct {
 	Keys      []string `json:"keys"`
 	RequestID string   `json:"request_id,omitempty"`
 	ReqID     string   `json:"req_id,omitempty"`
+}
+
+// --- M3: Core verified quick approval (feature "core-approval") ---
+
+// CoreSessionApprove executes one server-verified approval option after
+// re-reading the visible screen and verifying PromptID.
+type CoreSessionApprove struct {
+	Type        string `json:"type"`
+	SessionID   string `json:"session_id"`
+	PromptID    string `json:"prompt_id"`
+	OptionIndex int    `json:"option_index"`
+	OperationID string `json:"operation_id,omitempty"`
+	BootID      string `json:"boot_id,omitempty"`
+	RequestID   string `json:"request_id,omitempty"`
+	ReqID       string `json:"req_id,omitempty"`
+}
+
+// --- M3: Core framed terminal.attach streams (feature "core-attach") ---
+
+// CoreAttachOpen requests opening a framed `terminal.attach` VT stream.
+// Mode must be "observe" (read-only grid follower) or "interactive".
+type CoreAttachOpen struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	Mode      string `json:"mode"` // "observe" | "interactive"
+	Cols      int    `json:"cols,omitempty"`
+	Rows      int    `json:"rows,omitempty"`
+	History   int    `json:"history,omitempty"`
+	Resumed   bool   `json:"resumed,omitempty"`
+	ReqID     string `json:"req_id,omitempty"`
+}
+
+// CoreAttachOpened acknowledges an opened `terminal.attach` stream (S→C).
+type CoreAttachOpened struct {
+	Type                string `json:"type"` // "core_attach_opened"
+	AttachID            string `json:"attach_id"`
+	SessionID           string `json:"session_id"`
+	Mode                string `json:"mode"`
+	Cols                int    `json:"cols"`
+	Rows                int    `json:"rows"`
+	ResizeNotifications bool   `json:"resize_notifications"`
+	AutomaticInput      bool   `json:"automatic_input"`
+	ReqID               string `json:"req_id,omitempty"`
+}
+
+// CoreAttachData delivers raw VT stream bytes base64-encoded in stream order (S→C).
+type CoreAttachData struct {
+	Type      string `json:"type"` // "core_attach_data"
+	AttachID  string `json:"attach_id"`
+	SessionID string `json:"session_id"`
+	DataB64   string `json:"data_b64"`
+}
+
+// CoreAttachResize notifies an observe viewer of a grid resize ahead of its
+// replacement paint (S→C).
+type CoreAttachResize struct {
+	Type      string `json:"type"` // "core_attach_resize"
+	AttachID  string `json:"attach_id"`
+	SessionID string `json:"session_id"`
+	Cols      int    `json:"cols"`
+	Rows      int    `json:"rows"`
+}
+
+// CoreAttachClosed announces that an attach stream ended (S→C).
+type CoreAttachClosed struct {
+	Type      string `json:"type"` // "core_attach_closed"
+	AttachID  string `json:"attach_id"`
+	SessionID string `json:"session_id"`
+	Reason    string `json:"reason"`
+	ExitCode  *int   `json:"exit_code,omitempty"`
+	Signal    *int   `json:"signal,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	ReqID     string `json:"req_id,omitempty"`
+}
+
+// CoreAttachClose detaches an active attach stream (C→S).
+type CoreAttachClose struct {
+	Type     string `json:"type"`
+	AttachID string `json:"attach_id"`
+	ReqID    string `json:"req_id,omitempty"`
+}
+
+// CoreAttachInput sends raw key bytes, controlled pre-fill text, or verified
+// secret input over an interactive attach stream (C→S).
+type CoreAttachInput struct {
+	Type       string `json:"type"`
+	AttachID   string `json:"attach_id"`
+	DataB64    string `json:"data_b64,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Paste      bool   `json:"paste,omitempty"`
+	Submit     bool   `json:"submit,omitempty"`
+	Automatic  bool   `json:"automatic,omitempty"`
+	ExpectTail string `json:"expect_tail,omitempty"`
+	Secret     bool   `json:"secret,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+	ReqID      string `json:"req_id,omitempty"`
+}
+
+// CoreAttachResizeReq resizes an interactive attach stream (C→S).
+type CoreAttachResizeReq struct {
+	Type     string `json:"type"`
+	AttachID string `json:"attach_id"`
+	Cols     int    `json:"cols"`
+	Rows     int    `json:"rows"`
+}
+
+// CoreAttachFocus reports viewer focus gain/loss on an interactive attach stream (C→S).
+type CoreAttachFocus struct {
+	Type     string `json:"type"`
+	AttachID string `json:"attach_id"`
+	Focused  bool   `json:"focused"`
 }

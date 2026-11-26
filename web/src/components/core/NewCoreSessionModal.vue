@@ -17,6 +17,13 @@ const tabId = ref('')
 
 const availableMachines = computed(() => {
   const seen = new Set<string>(['local'])
+  for (const src of coreStore.sources) {
+    if (!instanceId.value || src.instance_id === instanceId.value) {
+      for (const mv of src.machines || []) {
+        if (mv.name && mv.state !== 'disconnected') seen.add(mv.name)
+      }
+    }
+  }
   for (const sp of coreStore.spaces) {
     if (!instanceId.value || sp.instance_id === instanceId.value) {
       if (sp.machine_id) seen.add(sp.machine_id)

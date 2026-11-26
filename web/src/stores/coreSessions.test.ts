@@ -273,4 +273,92 @@ describe('useCoreSessionsStore', () => {
     expect(store.sessions[0].session_id).toBe(sid9)
     expect(store.sessions[0].agent_state).toBe('blocked')
   })
+
+  it('tracks verified approvals, clears on stale error or turn advance, and handles attach disconnect', () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t1'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [sampleSession({ session_id: sid, agent_state: 'blocked', turn: 2 })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.applyContent({
+      type: 'core_session_content',
+      session_id: sid,
+      text: '1. Yes\n2. No\n',
+      how: 'screen',
+      complete: false,
+      why: 'blocked',
+      approval: {
+        prompt_id: 'fp-1',
+        turn: 2,
+        kind: 'numbered',
+        options: [
+          { index: 0, label: 'Yes', full: 'Yes', tone: 'yes', action: 'keys' },
+          { index: 1, label: 'No', full: 'No', tone: 'no', action: 'keys' },
+        ],
+      },
+    })
+    expect(store.getApproval(sid)?.prompt_id).toBe('fp-1')
+
+    vi.mocked(ws.send).mockClear()
+    expect(store.approveSession(sid, 'fp-1', 0)).toBe(true)
+    const req = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+
+    // Stale error clears cached approval and triggers fresh read.
+    vi.mocked(ws.send).mockClear()
+    store.applyError({
+      type: 'error',
+      op: 'core_session_approve',
+      key: 'stale',
+      message: 'Prompt changed',
+      request_id: req.request_id,
+    })
+    expect(store.getApproval(sid)).toBeNull()
+    expect(store.isApproving(sid)).toBe(false)
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'core_session_read', session_id: sid }))
+
+    // Turn advancing in snapshot also drops stale cached approval.
+    store.applyContent({
+      type: 'core_session_content',
+      session_id: sid,
+      text: '1. Yes\n2. No\n',
+      how: 'screen',
+      complete: false,
+      approval: {
+        prompt_id: 'fp-2',
+        turn: 2,
+        kind: 'numbered',
+        options: [{ index: 0, label: 'Yes', full: 'Yes', tone: 'yes', action: 'keys' }],
+      },
+    })
+    expect(store.getApproval(sid)?.prompt_id).toBe('fp-2')
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      sessions: [sampleSession({ session_id: sid, agent_state: 'blocked', turn: 3 })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    expect(store.getApproval(sid)).toBeNull()
+
+    // Open attach -> disconnect transitions attach state to closed(disconnected).
+    store.openAttach(sid, 'interactive', 80, 24)
+    const openReq = vi.mocked(ws.send).mock.calls.find((c) => (c[0] as { type: string }).type === 'core_attach_open')![0] as { req_id: string }
+    store.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-9',
+      session_id: sid,
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: openReq.req_id,
+    })
+    expect(store.getAttach(sid)?.status).toBe('open')
+    store.noteDisconnect()
+    expect(store.getAttach(sid)?.status).toBe('closed')
+    expect(store.getAttach(sid)?.closeReason).toBe('disconnected')
+  })
 })

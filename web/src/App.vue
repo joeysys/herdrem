@@ -1309,6 +1309,10 @@ onMounted(() => {
     if (msg.type === 'core_session_detail') coreSessions.applyDetail(msg);
     if (msg.type === 'core_session_content') coreSessions.applyContent(msg);
     if (msg.type === 'core_session_ack') coreSessions.applyAck(msg);
+    if (msg.type === 'core_attach_opened') coreSessions.applyAttachOpened(msg);
+    if (msg.type === 'core_attach_resize') coreSessions.applyAttachResize(msg);
+    if (msg.type === 'core_attach_data') coreSessions.applyAttachData(msg);
+    if (msg.type === 'core_attach_closed') coreSessions.applyAttachClosed(msg);
     if (msg.type === 'core_session_started') {
       coreSessions.applyStarted(msg);
       if (msg.session?.session_id && coreSessions.sessions.some((s) => s.session_id === msg.session.session_id)) {

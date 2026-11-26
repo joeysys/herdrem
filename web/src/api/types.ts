@@ -726,6 +726,46 @@ export interface HistoryFavorite {
 }
 export interface HistoryImport { type: 'history_import'; entries: HistoryWireEntry[] }
 
+export type ServerMessage =
+  | GitStatusResultMsg
+  | GitCommitResultMsg
+  | GitSyncResultMsg
+  | HistorySnapshotMsg
+  | HistoryAddedMsg
+  | HistoryRemovedMsg
+  | HistoryClearedMsg
+  | HistoryFavoritedMsg
+  | Hello
+  | AgentsSnapshot
+  | BlockedNotify
+  | PaneContent
+  | TodoUpdated
+  | TodosSnapshot
+  | FileContent
+  | FileListing
+  | GitDiffContent
+  | GitLogResult
+  | GitLogViewResult
+  | GitBlameResult
+  | PrefsSnapshot
+  | ErrorMsg
+  | Sent
+  | TunnelsSnapshot
+  | TunnelUpdated
+  | PaneCreated
+  | SessionOK
+  | WorktreesMsg
+  | WorktreeReady
+  | CoreSessionsSnapshot
+  | CoreSessionDetail
+  | CoreSessionStarted
+  | CoreSessionContent
+  | CoreSessionAck
+  | CoreAttachOpened
+  | CoreAttachData
+  | CoreAttachResize
+  | CoreAttachClosed
+
 // --- herdr-core sessions (feature "core-sessions") ---
 // Strictly isolated from legacy TUI Pane / agents types.
 export interface CoreRawStatus {
@@ -741,8 +781,20 @@ export interface CoreSessionCapabilities {
   read: boolean
   send: boolean
   keys: boolean
+  attach?: boolean
+  approve?: boolean
   files: boolean
   git: boolean
+}
+
+export interface CoreMachineView {
+  name: string
+  target?: string
+  id?: string
+  host?: string
+  version?: string
+  state: string
+  why?: string
 }
 
 export interface CoreSession {
@@ -765,6 +817,8 @@ export interface CoreSession {
   reported?: boolean
   keep?: boolean
   turn: number
+  cols?: number
+  rows?: number
   exit_code?: number | null
   signal?: number | null
   reason?: string
@@ -788,6 +842,7 @@ export interface CoreSourceStatus {
   generation?: number
   health: 'ready' | 'connecting' | 'offline' | 'incompatible'
   detail?: string
+  machines?: CoreMachineView[]
 }
 
 export interface CoreSpaceTabInfo {
@@ -827,6 +882,22 @@ export interface CoreSessionStarted {
   req_id?: string
 }
 
+export interface CoreApprovalOption {
+  index: number
+  label: string
+  full: string
+  tone: 'yes' | 'no' | 'neutral' | string
+  sticky?: boolean
+  action: 'keys' | 'send' | string
+}
+
+export interface CoreApprovalPrompt {
+  prompt_id: string
+  turn: number
+  kind: 'numbered' | 'cursor' | 'shortcuts' | 'yn' | string
+  options: CoreApprovalOption[]
+}
+
 export interface CoreSessionContent {
   type: 'core_session_content'
   session_id: string
@@ -834,17 +905,58 @@ export interface CoreSessionContent {
   how: 'screen' | 'history' | 'stitched' | string
   complete: boolean
   why?: string
+  approval?: CoreApprovalPrompt
   req_id?: string
 }
 
 export interface CoreSessionAck {
   type: 'core_session_ack'
-  op: 'core_session_send' | 'core_session_keys' | string
+  op: 'core_session_send' | 'core_session_keys' | 'core_session_approve' | 'core_attach_input' | string
   session_id: string
   started?: boolean | null
   status?: string
   turn: number
   request_id?: string
+  req_id?: string
+}
+
+export type CoreAttachMode = 'observe' | 'interactive'
+
+export interface CoreAttachOpened {
+  type: 'core_attach_opened'
+  attach_id: string
+  session_id: string
+  mode: CoreAttachMode
+  cols: number
+  rows: number
+  resize_notifications: boolean
+  automatic_input: boolean
+  req_id?: string
+}
+
+export interface CoreAttachData {
+  type: 'core_attach_data'
+  attach_id: string
+  session_id: string
+  data_b64: string
+}
+
+export interface CoreAttachResize {
+  type: 'core_attach_resize'
+  attach_id: string
+  session_id: string
+  cols: number
+  rows: number
+}
+
+export interface CoreAttachClosed {
+  type: 'core_attach_closed'
+  attach_id: string
+  session_id: string
+  reason: string
+  exit_code?: number | null
+  signal?: number | null
+  detail?: string
   req_id?: string
 }
 
@@ -899,41 +1011,60 @@ export interface CoreSessionKeysReq {
   req_id?: string
 }
 
-export type ServerMessage =
-  | GitStatusResultMsg
-  | GitCommitResultMsg
-  | GitSyncResultMsg
-  | HistorySnapshotMsg
-  | HistoryAddedMsg
-  | HistoryRemovedMsg
-  | HistoryClearedMsg
-  | HistoryFavoritedMsg
-  | Hello
-  | AgentsSnapshot
-  | BlockedNotify
-  | PaneContent
-  | TodoUpdated
-  | TodosSnapshot
-  | FileContent
-  | FileListing
-  | GitDiffContent
-  | GitLogResult
-  | GitLogViewResult
-  | GitBlameResult
-  | PrefsSnapshot
-  | ErrorMsg
-  | Sent
-  | TunnelsSnapshot
-  | TunnelUpdated
-  | PaneCreated
-  | SessionOK
-  | WorktreesMsg
-  | WorktreeReady
-  | CoreSessionsSnapshot
-  | CoreSessionDetail
-  | CoreSessionStarted
-  | CoreSessionContent
-  | CoreSessionAck
+export interface CoreSessionApproveReq {
+  type: 'core_session_approve'
+  session_id: string
+  prompt_id: string
+  option_index: number
+  operation_id?: string
+  boot_id?: string
+  request_id?: string
+  req_id?: string
+}
+
+export interface CoreAttachOpenReq {
+  type: 'core_attach_open'
+  session_id: string
+  mode: CoreAttachMode
+  cols?: number
+  rows?: number
+  history?: number
+  resumed?: boolean
+  req_id?: string
+}
+
+export interface CoreAttachCloseReq {
+  type: 'core_attach_close'
+  attach_id: string
+  req_id?: string
+}
+
+export interface CoreAttachInputReq {
+  type: 'core_attach_input'
+  attach_id: string
+  data_b64?: string
+  text?: string
+  paste?: boolean
+  submit?: boolean
+  automatic?: boolean
+  expect_tail?: string
+  secret?: boolean
+  request_id?: string
+  req_id?: string
+}
+
+export interface CoreAttachResizeReq {
+  type: 'core_attach_resize'
+  attach_id: string
+  cols: number
+  rows: number
+}
+
+export interface CoreAttachFocusReq {
+  type: 'core_attach_focus'
+  attach_id: string
+  focused: boolean
+}
 
 export type ClientMessage =
   | GitStatusReq
@@ -980,3 +1111,9 @@ export type ClientMessage =
   | CoreSessionReadReq
   | CoreSessionSendReq
   | CoreSessionKeysReq
+  | CoreSessionApproveReq
+  | CoreAttachOpenReq
+  | CoreAttachCloseReq
+  | CoreAttachInputReq
+  | CoreAttachResizeReq
+  | CoreAttachFocusReq

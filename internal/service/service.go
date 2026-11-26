@@ -23,6 +23,7 @@ type Service struct {
 	client       herdr.Client
 	router       herdr.PaneRouter
 	coreMgr      *coreclient.Manager
+	coreAttaches *coreAttachRegistry
 	todoStore    *store.Store
 	prefsStore   *store.PrefsStore
 	historyStore *store.HistoryStore
@@ -134,7 +135,8 @@ func New(client herdr.Client, router herdr.PaneRouter, todo *store.Store, prefs 
 	}
 	return &Service{
 		client: client, router: router, todoStore: todo, prefsStore: prefs, files: files, hub: h, logger: logger,
-		bootID: newBootID(), ops: newOpCache(),
+		coreAttaches: newCoreAttachRegistry(),
+		bootID:       newBootID(), ops: newOpCache(),
 	}
 }
 
@@ -285,8 +287,28 @@ func (s *Service) HandleMessage(ctx context.Context, conn *websocket.Conn, data 
 		s.handleCoreSessionSend(ctx, conn, data)
 	case "core_session_keys":
 		s.handleCoreSessionKeys(ctx, conn, data)
+	case "core_session_approve":
+		s.handleCoreSessionApprove(ctx, conn, data)
+	case "core_attach_open":
+		s.handleCoreAttachOpen(ctx, conn, data)
+	case "core_attach_close":
+		s.handleCoreAttachClose(ctx, conn, data)
+	case "core_attach_input":
+		s.handleCoreAttachInput(ctx, conn, data)
+	case "core_attach_resize":
+		s.handleCoreAttachResize(ctx, conn, data)
+	case "core_attach_focus":
+		s.handleCoreAttachFocus(ctx, conn, data)
 	default:
 		s.sendError(ctx, conn, msgType, "unknown message type")
+	}
+}
+
+// CloseConn releases per-connection state (such as active Core attach streams)
+// when a WebSocket client disconnects.
+func (s *Service) CloseConn(conn *websocket.Conn) {
+	if s.coreAttaches != nil {
+		s.coreAttaches.closeConn(conn)
 	}
 }
 
