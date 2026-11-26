@@ -142,10 +142,23 @@ type stdioConn struct {
 	closeOnce sync.Once
 }
 
-func (c *stdioConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
-func (c *stdioConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *stdioConn) Read(p []byte) (int, error)         { return c.r.Read(p) }
+func (c *stdioConn) Write(p []byte) (int, error)        { return c.w.Write(p) }
+func (c *stdioConn) SetReadDeadline(t time.Time) error  { return c.r.SetReadDeadline(t) }
+func (c *stdioConn) SetWriteDeadline(t time.Time) error { return c.w.SetWriteDeadline(t) }
+func (c *stdioConn) SetDeadline(t time.Time) error {
+	errR := c.r.SetReadDeadline(t)
+	errW := c.w.SetWriteDeadline(t)
+	if errR != nil {
+		return errR
+	}
+	return errW
+}
 func (c *stdioConn) Close() error {
 	c.closeOnce.Do(func() {
+		now := time.Now()
+		_ = c.w.SetWriteDeadline(now)
+		_ = c.r.SetReadDeadline(now)
 		_ = c.w.Close()
 		_ = c.r.Close()
 		killProcessGroup(c.cmd)

@@ -7,10 +7,15 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -464,3 +469,396 @@ func TestAttachCloseDoesNotDeadlockWhenEventsBufferFull(t *testing.T) {
 		t.Fatal("AttachStream.Close deadlocked with full events channel")
 	}
 }
+
+type funcTransport struct {
+	dial func(ctx context.Context) (io.ReadWriteCloser, error)
+}
+
+func (f funcTransport) Dial(ctx context.Context) (io.ReadWriteCloser, error) { return f.dial(ctx) }
+func (f funcTransport) Address() string                                      { return "test-pipe" }
+func (f funcTransport) IsLocal() bool                                        { return true }
+
+// serveAttachHandshakeOnly completes hello + terminal.attach on serverConn, then
+// invokes afterAttach (e.g. to pause reading until release is closed).
+func serveAttachHandshakeOnly(serverConn io.ReadWriteCloser, afterAttach func()) {
+	defer serverConn.Close()
+	r := bufio.NewReader(serverConn)
+	line, err := readLineLimited(r, maxRPCLineBytes)
+	if err != nil {
+		return
+	}
+	var helloReq struct {
+		ID uint64 `json:"id"`
+	}
+	if json.Unmarshal(line, &helloReq) != nil {
+		return
+	}
+	methods := append(append([]string(nil), RequiredMethods...), "terminal.attach")
+	helloResp, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      helloReq.ID,
+		"result": HelloResult{
+			Core:       CoreInfo{ID: "c1", Name: "pipe-core"},
+			Version:    "0.1.21",
+			Generation: SupportedGeneration,
+			Framed:     true,
+			Methods:    methods,
+			Features:   []string{"framed", "attach", "resize_notifications", "automatic_input"},
+		},
+	})
+	if _, err := serverConn.Write(append(helloResp, '\n')); err != nil {
+		return
+	}
+
+	f, err := readFrame(r)
+	if err != nil {
+		return
+	}
+	var attachReq struct {
+		ID     uint64       `json:"id"`
+		Params AttachParams `json:"params"`
+	}
+	if json.Unmarshal(f.payload, &attachReq) != nil {
+		return
+	}
+	reply, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      attachReq.ID,
+		"result": AttachResult{
+			Channel:        3,
+			Terminal:       Terminal{Address: attachReq.Params.Terminal, State: "live", Cols: 80, Rows: 24},
+			AutomaticInput: true,
+		},
+	})
+	if err := writeFrame(serverConn, 0, FrameData, reply); err != nil {
+		return
+	}
+	if afterAttach != nil {
+		afterAttach()
+	}
+}
+
+type writeHookConn struct {
+	net.Conn
+	onWrite func()
+}
+
+func (w *writeHookConn) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite()
+	}
+	return w.Conn.Write(p)
+}
+
+func TestAttachCloseInterruptsBlockedWrite(t *testing.T) {
+	releasePeer := make(chan struct{})
+	defer close(releasePeer)
+
+	writeEntered := make(chan struct{})
+	var notifyOnce sync.Once
+	var armNotify atomic.Bool
+
+	cli := NewClient(funcTransport{
+		dial: func(context.Context) (io.ReadWriteCloser, error) {
+			clientSide, serverSide := net.Pipe()
+			go serveAttachHandshakeOnly(serverSide, func() {
+				// Pause reading so subsequent client writes block on the unbuffered pipe.
+				<-releasePeer
+			})
+			return &writeHookConn{
+				Conn: clientSide,
+				onWrite: func() {
+					if armNotify.Load() {
+						notifyOnce.Do(func() { close(writeEntered) })
+					}
+				},
+			}, nil
+		},
+	})
+
+	stream, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-pipe", Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	armNotify.Store(true)
+	sendErrCh := make(chan error, 1)
+	go func() {
+		sendErrCh <- stream.SendInput([]byte("blocked-input"))
+	}()
+
+	select {
+	case <-writeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendInput never entered underlying Write")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- stream.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Close blocked while SendInput was stalled in Write")
+	}
+
+	select {
+	case err := <-sendErrCh:
+		if err == nil {
+			t.Fatal("expected blocked SendInput to fail when interrupted by Close")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("SendInput did not unblock after Close")
+	}
+}
+
+func TestAttachWriteTimeoutClosesStreamWithUncertainOutcome(t *testing.T) {
+	ops := []struct {
+		name string
+		call func(*AttachStream) error
+	}{
+		{"SendInput", func(s *AttachStream) error { return s.SendInput([]byte("hello")) }},
+		{"AckCredit", func(s *AttachStream) error { return s.AckCredit(128) }},
+		{"Resize", func(s *AttachStream) error { return s.Resize(100, 30) }},
+	}
+
+	for _, tc := range ops {
+		t.Run(tc.name, func(t *testing.T) {
+			releasePeer := make(chan struct{})
+			defer close(releasePeer)
+
+			cli := NewClient(funcTransport{
+				dial: func(context.Context) (io.ReadWriteCloser, error) {
+					clientSide, serverSide := net.Pipe()
+					go serveAttachHandshakeOnly(serverSide, func() {
+						<-releasePeer
+					})
+					return clientSide, nil
+				},
+			})
+			cli.WriteTimeout = 100 * time.Millisecond
+
+			stream, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-timeout", Cols: 80, Rows: 24})
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			defer stream.Close()
+
+			start := time.Now()
+			err = tc.call(stream)
+			elapsed := time.Since(start)
+			if !errors.Is(err, ErrUncertainOutcome) {
+				t.Fatalf("%s err = %v, want ErrUncertainOutcome", tc.name, err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("%s took %v, want bounded timeout", tc.name, elapsed)
+			}
+
+			// Stream must be torn down after timeout so readLoop exits and later writes fail immediately.
+			select {
+			case <-stream.Done():
+			case <-time.After(1 * time.Second):
+				t.Fatal("stream readLoop did not exit after write timeout abort")
+			}
+			if err2 := stream.SendInput([]byte("after")); !errors.Is(err2, io.ErrClosedPipe) {
+				t.Fatalf("post-timeout write err = %v, want io.ErrClosedPipe", err2)
+			}
+		})
+	}
+}
+
+type failOnSecondWriteConn struct {
+	net.Conn
+	armed  atomic.Bool
+	writes atomic.Int32
+}
+
+func (c *failOnSecondWriteConn) Write(p []byte) (int, error) {
+	if c.armed.Load() && c.writes.Add(1) == 2 {
+		// Header succeeded (write #1); simulate half-frame failure during payload write.
+		return 0, errors.New("injected payload failure")
+	}
+	return c.Conn.Write(p)
+}
+
+func TestAttachHalfFrameWriteClosesStreamWithUncertainOutcome(t *testing.T) {
+	releasePeer := make(chan struct{})
+	defer close(releasePeer)
+
+	var wrapped *failOnSecondWriteConn
+	cli := NewClient(funcTransport{
+		dial: func(context.Context) (io.ReadWriteCloser, error) {
+			clientSide, serverSide := net.Pipe()
+			go serveAttachHandshakeOnly(serverSide, func() {
+				// Drain the 9-byte header so the first Write succeeds, then hold open.
+				var hdr [frameHeaderSize]byte
+				_, _ = io.ReadFull(serverSide, hdr[:])
+				<-releasePeer
+			})
+			wrapped = &failOnSecondWriteConn{Conn: clientSide}
+			return wrapped, nil
+		},
+	})
+
+	stream, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-half", Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer stream.Close()
+
+	wrapped.armed.Store(true)
+	err = stream.SendInput([]byte("payload-bytes"))
+	if !errors.Is(err, ErrUncertainOutcome) {
+		t.Fatalf("half-frame write err = %v, want ErrUncertainOutcome", err)
+	}
+	select {
+	case <-stream.Done():
+	case <-time.After(1 * time.Second):
+		t.Fatal("stream did not close after half-frame write failure")
+	}
+	if err2 := stream.SendInput([]byte("next")); !errors.Is(err2, io.ErrClosedPipe) {
+		t.Fatalf("subsequent write err = %v, want io.ErrClosedPipe", err2)
+	}
+}
+
+func TestAttachStdioBlockedWriteTimeoutAndClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix pipe stdio test")
+	}
+	// Construct a real stdioConn (os.Pipe + child process) with a helper goroutine
+	// acting as the Core peer on the opposite pipe ends, then stop draining stdin
+	// so pipe writes fill the kernel buffer and block.
+	dialPausedStdio := func(t *testing.T) (*stdioConn, chan struct{}) {
+		t.Helper()
+		inR, inW, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("in pipe: %v", err)
+		}
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
+			t.Fatalf("out pipe: %v", err)
+		}
+		// Start an idle child process in its own process group so Close exercises
+		// the full stdioConn teardown path (deadlines + pipe close + SIGKILL + Wait).
+		cmd := exec.Command("sleep", "30")
+		setProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
+			_ = outR.Close()
+			_ = outW.Close()
+			t.Fatalf("start sleep: %v", err)
+		}
+
+		release := make(chan struct{})
+		peer := struct {
+			io.Reader
+			io.Writer
+			io.Closer
+		}{
+			Reader: inR,
+			Writer: outW,
+			Closer: closerFunc(func() error {
+				_ = inR.Close()
+				_ = outW.Close()
+				return nil
+			}),
+		}
+		go serveAttachHandshakeOnly(peer, func() {
+			<-release
+		})
+
+		sc := &stdioConn{cmd: cmd, r: outR, w: inW}
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			_ = sc.Close()
+		})
+		return sc, release
+	}
+
+	t.Run("bounded_timeout", func(t *testing.T) {
+		sc, _ := dialPausedStdio(t)
+		cli := NewClient(funcTransport{
+			dial: func(context.Context) (io.ReadWriteCloser, error) { return sc, nil },
+		})
+		cli.WriteTimeout = 150 * time.Millisecond
+
+		stream, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-stdio-to", Cols: 80, Rows: 24})
+		if err != nil {
+			t.Fatalf("Attach stdio: %v", err)
+		}
+		defer stream.Close()
+
+		// Write enough data to overflow the OS pipe buffer (~64KB on Linux) so Write blocks.
+		big := bytes.Repeat([]byte("A"), 512<<10)
+		start := time.Now()
+		err = stream.SendInput(big)
+		if !errors.Is(err, ErrUncertainOutcome) {
+			t.Fatalf("stdio SendInput err = %v, want ErrUncertainOutcome", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("stdio SendInput did not respect bounded timeout (%v)", time.Since(start))
+		}
+		select {
+		case <-stream.Done():
+		case <-time.After(1 * time.Second):
+			t.Fatal("stdio stream readLoop did not exit after timeout")
+		}
+	})
+
+	t.Run("close_interrupts_blocked_write", func(t *testing.T) {
+		sc, _ := dialPausedStdio(t)
+		cli := NewClient(funcTransport{
+			dial: func(context.Context) (io.ReadWriteCloser, error) { return sc, nil },
+		})
+		cli.WriteTimeout = 5 * time.Second
+
+		stream, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-stdio-cl", Cols: 80, Rows: 24})
+		if err != nil {
+			t.Fatalf("Attach stdio: %v", err)
+		}
+
+		big := bytes.Repeat([]byte("B"), 512<<10)
+		sendErrCh := make(chan error, 1)
+		go func() {
+			sendErrCh <- stream.SendInput(big)
+		}()
+		time.Sleep(50 * time.Millisecond)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- stream.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("stdio Close err = %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("stdio Close blocked while pipe write was stalled")
+		}
+		select {
+		case err := <-sendErrCh:
+			if err == nil {
+				t.Fatal("expected blocked stdio SendInput to fail on Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("stdio SendInput did not unblock after Close")
+		}
+	})
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }

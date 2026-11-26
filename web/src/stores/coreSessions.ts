@@ -145,6 +145,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   const pendingReadByReqId = new Map<string, { sessionId: string; scope: string; epoch: number }>()
   const pendingApproveByReqId = new Map<string, { sessionId: string; promptId: string; scope: string; epoch: number }>()
   const pendingAttachOpenByReqId = new Map<string, { sessionId: string; mode: CoreAttachMode; cols: number; rows: number; scope: string; epoch: number }>()
+  const activeAttachOpenReqBySession = new Map<string, string>()
   const pendingAttachInputByReqId = new Map<string, { sessionId: string; kind: 'prefill' | 'secret' | 'raw'; text?: string; scope: string; epoch: number }>()
   const attachListeners = new Map<string, Set<(ev: CoreAttachStreamEvent) => void>>()
 
@@ -456,11 +457,26 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     if (msg.req_id) {
       const pending = pendingAttachOpenByReqId.get(msg.req_id)
       pendingAttachOpenByReqId.delete(msg.req_id)
-      if (pending && (pending.epoch !== connEpoch || pending.scope !== relayScope.value)) {
-        // Stale open from a previous connection epoch: close it cleanly.
+      const isCurrent = Boolean(
+        pending &&
+        pending.epoch === connEpoch &&
+        pending.scope === relayScope.value &&
+        pending.sessionId === msg.session_id &&
+        activeAttachOpenReqBySession.get(msg.session_id) === msg.req_id,
+      )
+      if (!isCurrent) {
+        // Stale, cancelled, or superseded open reply: close the orphaned stream cleanly.
         ws.send({ type: 'core_attach_close', attach_id: msg.attach_id })
         return
       }
+      activeAttachOpenReqBySession.delete(msg.session_id)
+    } else {
+      const cur = attachBySession.value[msg.session_id]
+      if (!cur || cur.status !== 'opening') {
+        ws.send({ type: 'core_attach_close', attach_id: msg.attach_id })
+        return
+      }
+      activeAttachOpenReqBySession.delete(msg.session_id)
     }
     attachBySession.value = {
       ...attachBySession.value,
@@ -496,7 +512,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
 
   function applyAttachClosed(msg: CoreAttachClosed) {
     const cur = attachBySession.value[msg.session_id]
-    if (!cur || (cur.attachId && cur.attachId !== msg.attach_id)) return
+    if (!cur || !cur.attachId || cur.attachId !== msg.attach_id) return
     attachBySession.value = {
       ...attachBySession.value,
       [msg.session_id]: {
@@ -577,7 +593,14 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       if (msg.req_id && pendingAttachOpenByReqId.has(msg.req_id)) {
         const pending = pendingAttachOpenByReqId.get(msg.req_id)!
         pendingAttachOpenByReqId.delete(msg.req_id)
-        if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+        if (
+          pending.epoch !== connEpoch ||
+          pending.scope !== relayScope.value ||
+          activeAttachOpenReqBySession.get(pending.sessionId) !== msg.req_id
+        ) {
+          return
+        }
+        activeAttachOpenReqBySession.delete(pending.sessionId)
         attachBySession.value = {
           ...attachBySession.value,
           [pending.sessionId]: {
@@ -601,6 +624,9 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
         const pending = pendingAttachInputByReqId.get(msg.request_id)!
         pendingAttachInputByReqId.delete(msg.request_id)
         if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+        if (msg.key === 'unsupported' && pending.kind === 'prefill' && pending.text) {
+          keepAttachPrefillDraft(pending.sessionId, pending.text)
+        }
         if (msg.key === 'stale') {
           setSendNote(pending.sessionId, 'Prompt changed, not sent.')
         } else {
@@ -645,6 +671,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     lastSnapshotRev = 0
     pendingReadByReqId.clear()
     pendingAttachOpenByReqId.clear()
+    activeAttachOpenReqBySession.clear()
     pendingAttachInputByReqId.clear()
     // Mark any open attach streams as closed on disconnect (client can re-attach with resumed=true).
     if (Object.keys(attachBySession.value).length > 0) {
@@ -808,6 +835,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       ws.send({ type: 'core_attach_close', attach_id: existing.attachId })
     }
     const reqId = uid()
+    activeAttachOpenReqBySession.set(sessionId, reqId)
     pendingAttachOpenByReqId.set(reqId, { sessionId, mode, cols, rows, scope: relayScope.value, epoch: connEpoch })
     attachBySession.value = {
       ...attachBySession.value,
@@ -834,6 +862,9 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     })
     if (!ok) {
       pendingAttachOpenByReqId.delete(reqId)
+      if (activeAttachOpenReqBySession.get(sessionId) === reqId) {
+        activeAttachOpenReqBySession.delete(sessionId)
+      }
       attachBySession.value = {
         ...attachBySession.value,
         [sessionId]: {
@@ -854,8 +885,9 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   }
 
   function closeAttach(sessionId: string): boolean {
+    const hadActiveOpen = activeAttachOpenReqBySession.delete(sessionId)
     const cur = attachBySession.value[sessionId]
-    if (!cur) return false
+    if (!cur) return hadActiveOpen
     const next = { ...attachBySession.value }
     delete next[sessionId]
     attachBySession.value = next
@@ -876,6 +908,12 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     })
   }
 
+  function keepAttachPrefillDraft(sessionId: string, text: string) {
+    const existing = getDraft(sessionId)
+    if (`\n${existing}\n`.includes(`\n${text}\n`)) return
+    setDraft(sessionId, existing ? `${existing}\n${text}` : text)
+  }
+
   function sendAttachPrefill(
     sessionId: string,
     text: string,
@@ -883,6 +921,11 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   ): boolean {
     const cur = attachBySession.value[sessionId]
     if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId || !text) {
+      return false
+    }
+    if (!opts.submit && /[\r\n]/.test(text)) {
+      keepAttachPrefillDraft(sessionId, text)
+      setSendNote(sessionId, 'Multi-line pre-fill stays in your local draft. Use Send to submit it.')
       return false
     }
     const requestId = uid()
@@ -964,6 +1007,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     pendingReadByReqId.clear()
     pendingApproveByReqId.clear()
     pendingAttachOpenByReqId.clear()
+    activeAttachOpenReqBySession.clear()
     pendingAttachInputByReqId.clear()
   }
 

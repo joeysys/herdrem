@@ -217,15 +217,56 @@ describe('CoreSessionView', () => {
     })
     await nextTick()
 
-    // Controlled pre-fill button sends core_attach_input with submit=false.
+    // 1. Multi-line pre-fill stays local with zero WS frames and an explanatory button hint.
     await w.find('textarea.core-draft-input').setValue('line A\nline B')
+    await nextTick()
+    expect(w.find('.core-prefill-btn').attributes('title')).toContain('Multi-line pre-fill is not supported')
+    vi.mocked(ws.send).mockClear()
+    await w.find('.core-prefill-btn').trigger('click')
+    await nextTick()
+    expect(ws.send).not.toHaveBeenCalled()
+    expect((w.find('textarea.core-draft-input').element as HTMLTextAreaElement).value).toBe('line A\nline B')
+    expect(w.find('.core-send-note').text()).toBe('Multi-line pre-fill stays in your local draft. Use Send to submit it.')
+
+    // Single-line pre-fill before ?2004h sends paste=false, submit=false.
+    await w.find('textarea.core-draft-input').setValue('single line')
     await nextTick()
     vi.mocked(ws.send).mockClear()
     await w.find('.core-prefill-btn').trigger('click')
     expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'core_attach_input',
       attach_id: 'att-1',
-      text: 'line A\nline B',
+      text: 'single line',
+      paste: false,
+      submit: false,
+    }))
+
+    // 2. Even after ?2004h mode-on output, multi-line pre-fill STILL stays local with zero WS frames.
+    core.applyAttachData({
+      type: 'core_attach_data',
+      attach_id: 'att-1',
+      session_id: 'core:local:local:t1',
+      data_b64: btoa('\x1b[?2004h'),
+    })
+    await nextTick()
+    await w.find('textarea.core-draft-input').setValue('line A\nline B')
+    await nextTick()
+    vi.mocked(ws.send).mockClear()
+    await w.find('.core-prefill-btn').trigger('click')
+    await nextTick()
+    expect(ws.send).not.toHaveBeenCalled()
+    expect((w.find('textarea.core-draft-input').element as HTMLTextAreaElement).value).toBe('line A\nline B')
+    expect(w.find('.core-send-note').text()).toBe('Multi-line pre-fill stays in your local draft. Use Send to submit it.')
+
+    // Single-line pre-fill after ?2004h wraps with paste=true, submit=false.
+    await w.find('textarea.core-draft-input').setValue('single wrapped')
+    await nextTick()
+    vi.mocked(ws.send).mockClear()
+    await w.find('.core-prefill-btn').trigger('click')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_attach_input',
+      attach_id: 'att-1',
+      text: 'single wrapped',
       paste: true,
       submit: false,
     }))

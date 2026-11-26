@@ -102,11 +102,11 @@ func (rc *rpcConn) call(ctx context.Context, method string, params any, out any)
 	}
 	payload = append(payload, '\n')
 
-	// Apply context deadline to underlying net.Conn when available.
-	if nc, ok := rc.rw.(net.Conn); ok {
+	// Apply context deadline to underlying connection/pipe when available.
+	if dlr, ok := rc.rw.(interface{ SetDeadline(time.Time) error }); ok {
 		if dl, has := ctx.Deadline(); has {
-			_ = nc.SetDeadline(dl)
-			defer func() { _ = nc.SetDeadline(time.Time{}) }()
+			_ = dlr.SetDeadline(dl)
+			defer func() { _ = dlr.SetDeadline(time.Time{}) }()
 		}
 	}
 

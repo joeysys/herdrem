@@ -143,4 +143,186 @@ describe('CoreLiveTerminal', () => {
     }))
     w.unmount()
   })
+
+  it('keeps multi-line viewport paste in local draft without sending even after ?2004h, while allowing single-line pre-fill', async () => {
+    const core = useCoreSessionsStore()
+    const sid = 'core:local:local:t-paste'
+    const w = mount(CoreLiveTerminal, {
+      props: { sessionId: sid, mode: 'interactive', initialCols: 80, initialRows: 24 },
+    })
+    const openReq = vi.mocked(ws.send).mock.calls[0][0] as { req_id?: string }
+    core.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-paste',
+      session_id: sid,
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: openReq.req_id,
+    })
+    await nextTick()
+
+    const vp = w.find('.core-live-viewport')
+    const firePaste = async (text: string) => {
+      await vp.trigger('paste', {
+        clipboardData: { getData: (type: string) => (type === 'text/plain' ? text : '') },
+      })
+      await nextTick()
+    }
+
+    // 1. Before ?2004h: multi-line paste sends zero WS requests, retains draft, sets store note.
+    vi.mocked(ws.send).mockClear()
+    await firePaste('first line\nsecond line')
+    expect(ws.send).not.toHaveBeenCalled()
+    expect(core.getDraft(sid)).toBe('first line\nsecond line')
+    expect(core.sendNote(sid)).toBe('Multi-line pre-fill stays in your local draft. Use Send to submit it.')
+
+    // Single-line paste while bracketed paste is off sends paste=false, submit=false.
+    vi.mocked(ws.send).mockClear()
+    await firePaste('echo hi')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_attach_input',
+      attach_id: 'att-paste',
+      text: 'echo hi',
+      paste: false,
+      submit: false,
+    }))
+
+    // 2. Even after ?2004h mode-on output, multi-line paste STILL sends zero WS requests
+    //    and preserves existing draft without overwriting or duplicating.
+    core.applyAttachData({
+      type: 'core_attach_data',
+      attach_id: 'att-paste',
+      session_id: sid,
+      data_b64: bytesToBase64(new TextEncoder().encode('\x1b[?2004h')),
+    })
+    await nextTick()
+    expect(w.text()).toContain('bracketed-paste')
+
+    vi.mocked(ws.send).mockClear()
+    await firePaste('alpha\nbeta')
+    expect(ws.send).not.toHaveBeenCalled()
+    expect(core.getDraft(sid)).toBe('first line\nsecond line\nalpha\nbeta')
+    expect(core.sendNote(sid)).toBe('Multi-line pre-fill stays in your local draft. Use Send to submit it.')
+
+    // Re-pasting the same multiline text does not duplicate it.
+    await firePaste('alpha\nbeta')
+    expect(core.getDraft(sid)).toBe('first line\nsecond line\nalpha\nbeta')
+
+    // Single-line paste with bracketed paste observed on sends paste=true, submit=false.
+    vi.mocked(ws.send).mockClear()
+    await firePaste('single wrapped')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_attach_input',
+      attach_id: 'att-paste',
+      text: 'single wrapped',
+      paste: true,
+      submit: false,
+    }))
+    w.unmount()
+  })
+
+  it('measures browser viewport grid on initial interactive mount, syncs resize-during-open, and preserves resumed/observe semantics', async () => {
+    const core = useCoreSessionsStore()
+    let mockW = 824
+    let mockH = 396
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => mockW })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => mockH })
+    try {
+      // 1. Initial interactive mount uses measured 100x20 grid instead of default 80x24.
+      const w1 = mount(CoreLiveTerminal, {
+        props: { sessionId: 'core:local:local:t-size', mode: 'interactive', initialCols: 80, initialRows: 24 },
+      })
+      const open1 = vi.mocked(ws.send).mock.calls[0][0] as { cols: number; rows: number; req_id: string }
+      expect(open1.cols).toBe(100)
+      expect(open1.rows).toBe(20)
+
+      // Viewport changes BEFORE core_attach_opened arrives -> opened triggers compensatory resize.
+      mockW = 984 // floor((984 - 24) / 8) = 120
+      mockH = 586 // floor((586 - 16) / 19) = 30
+      vi.mocked(ws.send).mockClear()
+      core.applyAttachOpened({
+        type: 'core_attach_opened',
+        attach_id: 'att-size-1',
+        session_id: 'core:local:local:t-size',
+        mode: 'interactive',
+        cols: 100,
+        rows: 20,
+        resize_notifications: false,
+        automatic_input: true,
+        req_id: open1.req_id,
+      })
+      await nextTick()
+      expect(ws.send).toHaveBeenCalledWith({
+        type: 'core_attach_resize',
+        attach_id: 'att-size-1',
+        cols: 120,
+        rows: 30,
+      })
+      expect(w1.text()).toContain('120×30')
+
+      // 2. Resumed reconnect preserves Core's returned grid without pushing a browser resize on opened.
+      core.applyAttachClosed({
+        type: 'core_attach_closed',
+        attach_id: 'att-size-1',
+        session_id: 'core:local:local:t-size',
+        reason: 'disconnected',
+      })
+      await nextTick()
+      vi.mocked(ws.send).mockClear()
+      await w1.find('.live-reconnect-btn').trigger('click')
+      const openResumed = vi.mocked(ws.send).mock.calls[0][0] as { req_id: string; resumed?: boolean }
+      expect(openResumed.resumed).toBe(true)
+      vi.mocked(ws.send).mockClear()
+      core.applyAttachOpened({
+        type: 'core_attach_opened',
+        attach_id: 'att-size-2',
+        session_id: 'core:local:local:t-size',
+        mode: 'interactive',
+        cols: 88,
+        rows: 26,
+        resize_notifications: false,
+        automatic_input: true,
+        req_id: openResumed.req_id,
+      })
+      await nextTick()
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
+      expect(w1.text()).toContain('88×26')
+      w1.unmount()
+
+      // 3. Observe mode keeps initialCols/Rows on open and follows Core's returned grid.
+      vi.mocked(ws.send).mockClear()
+      const wObs = mount(CoreLiveTerminal, {
+        props: { sessionId: 'core:local:local:t-obs', mode: 'observe', initialCols: 80, initialRows: 24 },
+      })
+      const openObs = vi.mocked(ws.send).mock.calls[0][0] as { cols: number; rows: number; req_id: string }
+      expect(openObs.cols).toBe(80)
+      expect(openObs.rows).toBe(24)
+      vi.mocked(ws.send).mockClear()
+      core.applyAttachOpened({
+        type: 'core_attach_opened',
+        attach_id: 'att-obs-size',
+        session_id: 'core:local:local:t-obs',
+        mode: 'observe',
+        cols: 70,
+        rows: 22,
+        resize_notifications: true,
+        automatic_input: true,
+        req_id: openObs.req_id,
+      })
+      await nextTick()
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
+      expect(wObs.text()).toContain('70×22')
+      wObs.unmount()
+    } finally {
+      if (origW) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origW)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth
+      if (origH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origH)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+    }
+  })
 })

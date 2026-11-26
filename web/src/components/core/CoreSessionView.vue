@@ -128,7 +128,10 @@ watch(secretPromptLine, (line, prev) => {
 }, { immediate: true })
 
 watch(viewMode, (mode) => {
-  if (mode !== 'interactive') secretValue.value = ''
+  if (mode !== 'interactive') {
+    secretValue.value = ''
+    liveBracketedPaste.value = false
+  }
 })
 
 watch(() => conn.status, (s) => {
@@ -222,8 +225,7 @@ function approveOption(opt: CoreApprovalOption) {
 
 function prefillDraft() {
   if (!isLiveInteractiveOpen.value || !draft.value) return
-  const usePaste = liveBracketedPaste.value || draft.value.includes('\n') || draft.value.includes('\r')
-  coreStore.sendAttachPrefill(props.sessionId, draft.value, { paste: usePaste, submit: false })
+  coreStore.sendAttachPrefill(props.sessionId, draft.value, { paste: liveBracketedPaste.value, submit: false })
 }
 
 function submitSecret() {
@@ -482,7 +484,9 @@ function pressKey(key: string) {
             type="button"
             class="core-prefill-btn"
             :disabled="isFinished || sending"
-            title="Paste draft into the live terminal without submitting Enter"
+            :title="/[\r\n]/.test(draft)
+              ? 'Multi-line pre-fill is not supported; keep editing in the local draft and use Send to submit it'
+              : 'Pre-fill single-line draft into the live terminal without submitting Enter'"
             @click="prefillDraft"
           >
             Pre-fill

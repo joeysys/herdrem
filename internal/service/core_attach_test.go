@@ -448,12 +448,22 @@ func TestCoreAttach_ObserveInteractivePrefillSecretAndOwnership(t *testing.T) {
 		Rows:    30,
 	}
 	fc := startM3FakeCore(t, term, "[sudo] password for user:")
+	var (
+		interactiveConnMu sync.Mutex
+		interactiveConn   net.Conn
+		interactiveCh     uint32
+	)
 	fc.onAttachOpened = func(conn net.Conn, ch uint32, p coreclient.AttachParams) {
 		if p.Observe {
 			var rb [4]byte
 			binary.LittleEndian.PutUint16(rb[0:2], 100)
 			binary.LittleEndian.PutUint16(rb[2:4], 30)
 			_ = writeTestFrame(conn, ch, coreclient.FrameResize, rb[:])
+		} else {
+			interactiveConnMu.Lock()
+			interactiveConn = conn
+			interactiveCh = ch
+			interactiveConnMu.Unlock()
 		}
 		_ = writeTestFrame(conn, ch, coreclient.FrameData, []byte("INIT_VT"))
 	}
@@ -538,17 +548,89 @@ func TestCoreAttach_ObserveInteractivePrefillSecretAndOwnership(t *testing.T) {
 		t.Fatalf("expected not_found for foreign conn, got %v", e)
 	}
 
-	// Controlled multi-line pre-fill (submit=false, paste=true) wraps in bracketed paste without trailing Enter.
+	// Multi-line pre-fill (submit=false) must fail closed with key="unsupported" and ZERO bytes
+	// both with paste=true and paste=false, before any bracketed-paste mode output.
 	wsSendJSON(t, connA, map[string]any{
 		"type":       "core_attach_input",
 		"attach_id":  attID,
-		"text":       "line1\nline2\x1b[201~injected",
+		"text":       "line1\nline2",
 		"paste":      true,
 		"submit":     false,
-		"request_id": "prefill1",
+		"request_id": "prefill-ml-paste-before",
 	})
-	if ack := wsReadJSON(t, connA); ack["type"] != "core_session_ack" || ack["op"] != "core_attach_input" {
-		t.Fatalf("prefill ack = %v", ack)
+	if e := wsReadJSON(t, connA); e["type"] != "error" || e["key"] != "unsupported" {
+		t.Fatalf("expected unsupported error for multi-line pre-fill (paste=true), got %v", e)
+	}
+	wsSendJSON(t, connA, map[string]any{
+		"type":       "core_attach_input",
+		"attach_id":  attID,
+		"text":       "line1\r\nline2",
+		"paste":      false,
+		"submit":     false,
+		"request_id": "prefill-ml-plain-before",
+	})
+	if e := wsReadJSON(t, connA); e["type"] != "error" || e["key"] != "unsupported" {
+		t.Fatalf("expected unsupported error for multi-line pre-fill (paste=false), got %v", e)
+	}
+
+	// Single-line pre-fill (paste=false, submit=false) succeeds without trailing Enter.
+	wsSendJSON(t, connA, map[string]any{
+		"type":       "core_attach_input",
+		"attach_id":  attID,
+		"text":       "single-line",
+		"paste":      false,
+		"submit":     false,
+		"request_id": "prefill-single",
+	})
+	if ack := wsReadJSON(t, connA); ack["type"] != "core_session_ack" || ack["request_id"] != "prefill-single" {
+		t.Fatalf("single-line prefill ack = %v", ack)
+	}
+
+	// Even after observed bracketed-paste mode-on output (?2004h), relay must STILL reject
+	// multi-line pre-fill (submit=false) regardless of paste, because Core 0.1.21 cannot
+	// atomically guard the foreground mode at write time.
+	interactiveConnMu.Lock()
+	ic, ich := interactiveConn, interactiveCh
+	interactiveConnMu.Unlock()
+	if err := writeTestFrame(ic, ich, coreclient.FrameData, []byte("\x1b[?2004h")); err != nil {
+		t.Fatalf("write ?2004h: %v", err)
+	}
+	_ = wsReadJSON(t, connA) // consume ?2004h core_attach_data
+
+	wsSendJSON(t, connA, map[string]any{
+		"type":       "core_attach_input",
+		"attach_id":  attID,
+		"text":       "line1\nline2",
+		"paste":      true,
+		"submit":     false,
+		"request_id": "prefill-ml-paste-after-on",
+	})
+	if e := wsReadJSON(t, connA); e["type"] != "error" || e["key"] != "unsupported" {
+		t.Fatalf("expected unsupported error for multi-line pre-fill after ?2004h (paste=true), got %v", e)
+	}
+	wsSendJSON(t, connA, map[string]any{
+		"type":       "core_attach_input",
+		"attach_id":  attID,
+		"text":       "line1\nline2",
+		"paste":      false,
+		"submit":     false,
+		"request_id": "prefill-ml-plain-after-on",
+	})
+	if e := wsReadJSON(t, connA); e["type"] != "error" || e["key"] != "unsupported" {
+		t.Fatalf("expected unsupported error for multi-line pre-fill after ?2004h (paste=false), got %v", e)
+	}
+
+	// Single-line paste=true still wraps in bracketed paste and strips embedded end markers.
+	wsSendJSON(t, connA, map[string]any{
+		"type":       "core_attach_input",
+		"attach_id":  attID,
+		"text":       "single\x1b[201~paste",
+		"paste":      true,
+		"submit":     false,
+		"request_id": "prefill-single-paste",
+	})
+	if ack := wsReadJSON(t, connA); ack["type"] != "core_session_ack" || ack["request_id"] != "prefill-single-paste" {
+		t.Fatalf("single-line paste ack = %v", ack)
 	}
 
 	// Secret input with wrong expect_tail fails closed with "stale" and writes ZERO bytes.
@@ -597,14 +679,17 @@ func TestCoreAttach_ObserveInteractivePrefillSecretAndOwnership(t *testing.T) {
 	if fc.attachClosed < 2 {
 		t.Fatalf("expected disconnect cleanup to close attach stream on Core (closed=%d)", fc.attachClosed)
 	}
-	if len(fc.attachInputs) != 2 {
-		t.Fatalf("attachInputs = %d, want 2 (%q)", len(fc.attachInputs), fc.attachInputs)
+	if len(fc.attachInputs) != 3 {
+		t.Fatalf("attachInputs = %d, want 3 (%q)", len(fc.attachInputs), fc.attachInputs)
 	}
-	wantPrefill := "\x1b[200~line1\rline2injected\x1b[201~"
-	if string(fc.attachInputs[0]) != wantPrefill {
-		t.Fatalf("prefill bytes = %q, want %q", string(fc.attachInputs[0]), wantPrefill)
+	if string(fc.attachInputs[0]) != "single-line" {
+		t.Fatalf("single-line bytes = %q, want %q", string(fc.attachInputs[0]), "single-line")
 	}
-	if string(fc.attachInputs[1]) != "s3cr3t!\r" {
-		t.Fatalf("secret bytes = %q, want %q", string(fc.attachInputs[1]), "s3cr3t!\r")
+	wantSinglePaste := "\x1b[200~singlepaste\x1b[201~"
+	if string(fc.attachInputs[1]) != wantSinglePaste {
+		t.Fatalf("single-line paste bytes = %q, want %q", string(fc.attachInputs[1]), wantSinglePaste)
+	}
+	if string(fc.attachInputs[2]) != "s3cr3t!\r" {
+		t.Fatalf("secret bytes = %q, want %q", string(fc.attachInputs[2]), "s3cr3t!\r")
 	}
 }

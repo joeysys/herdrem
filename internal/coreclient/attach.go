@@ -8,16 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	frameHeaderSize       = 9
-	attachEventBufferSize = 64
-	attachInputChunkSize  = 32 << 10
+	frameHeaderSize           = 9
+	attachEventBufferSize     = 64
+	attachInputChunkSize      = 32 << 10
+	defaultAttachWriteTimeout = 5 * time.Second
+	attachCloseWriteTimeout   = 500 * time.Millisecond
 )
+
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
+type connDeadliner interface {
+	SetDeadline(time.Time) error
+}
 
 // AttachEventKind identifies one ordered item emitted by an AttachStream.
 type AttachEventKind uint8
@@ -51,12 +61,14 @@ type AttachStream struct {
 	resizeNotifications bool
 	automaticInput      bool
 
-	writeMu   sync.Mutex
-	events    chan AttachEvent
-	stopCh    chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
-	closed    bool
+	writeMu      sync.Mutex
+	writeTimeout time.Duration
+	events       chan AttachEvent
+	stopCh       chan struct{}
+	done         chan struct{}
+	closeOnce    sync.Once
+	closed       atomic.Bool
+	userClosed   atomic.Bool
 }
 
 // Channel returns the Core framed stream channel number.
@@ -116,20 +128,23 @@ func (s *AttachStream) SendAutomaticInput(data []byte) error {
 func (s *AttachStream) writeDataChunks(kind uint8, data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.closed {
-		return io.ErrClosedPipe
-	}
-	for len(data) > 0 {
-		n := len(data)
-		if n > attachInputChunkSize {
-			n = attachInputChunkSize
+	return s.writeLocked("terminal.attach.input", func() (int, error) {
+		total := 0
+		rem := data
+		for len(rem) > 0 {
+			n := len(rem)
+			if n > attachInputChunkSize {
+				n = attachInputChunkSize
+			}
+			w, err := writeFrameCount(s.rc.rw, s.channel, kind, rem[:n])
+			total += w
+			if err != nil {
+				return total, err
+			}
+			rem = rem[n:]
 		}
-		if err := writeFrame(s.rc.rw, s.channel, kind, data[:n]); err != nil {
-			return err
-		}
-		data = data[n:]
-	}
-	return nil
+		return total, nil
+	})
 }
 
 // Resize sends a viewer→core RESIZE frame (kind 3: cols u16 LE, rows u16 LE).
@@ -183,24 +198,120 @@ func (s *AttachStream) AckCredit(n uint32) error {
 func (s *AttachStream) writeControlFrame(kind uint8, payload []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.closed {
-		return io.ErrClosedPipe
-	}
-	return writeFrame(s.rc.rw, s.channel, kind, payload)
+	return s.writeLocked("terminal.attach.control", func() (int, error) {
+		return writeFrameCount(s.rc.rw, s.channel, kind, payload)
+	})
 }
 
-// Close detaches cleanly by sending an empty CLOSE frame (kind 2) on the stream
-// channel and closing the underlying connection. Safe to call multiple times.
+func (s *AttachStream) writeLocked(op string, fn func() (int, error)) error {
+	if s.closed.Load() {
+		return io.ErrClosedPipe
+	}
+	timeout := s.writeTimeout
+	if timeout <= 0 {
+		timeout = defaultAttachWriteTimeout
+	}
+	deadline := time.Now().Add(timeout)
+
+	wd, hasWD := s.rc.rw.(writeDeadliner)
+	deadlineApplied := false
+	if hasWD && wd.SetWriteDeadline(deadline) == nil {
+		deadlineApplied = true
+	}
+
+	// Re-check after arming the deadline so a concurrent Close() cannot have its
+	// past deadline overwritten before closing the transport.
+	if s.closed.Load() {
+		if deadlineApplied {
+			_ = wd.SetWriteDeadline(time.Now())
+		}
+		return io.ErrClosedPipe
+	}
+
+	var fallbackTimedOut atomic.Bool
+	var timer *time.Timer
+	if !deadlineApplied {
+		timer = time.AfterFunc(timeout, func() {
+			fallbackTimedOut.Store(true)
+			s.abort()
+		})
+	}
+
+	written, err := fn()
+
+	if timer != nil {
+		timer.Stop()
+	}
+	if deadlineApplied && !s.closed.Load() {
+		_ = wd.SetWriteDeadline(time.Time{})
+	}
+	if err == nil {
+		return nil
+	}
+
+	timedOut := fallbackTimedOut.Load() || isTimeoutErr(err)
+	s.abort()
+	if timedOut {
+		return &UncertainOutcomeError{
+			Op:     op,
+			Detail: "attach stream write timed out; stream closed",
+			Cause:  err,
+		}
+	}
+	if written > 0 {
+		return &UncertainOutcomeError{
+			Op:     op,
+			Detail: "attach stream write failed mid-frame; stream closed",
+			Cause:  err,
+		}
+	}
+	if s.userClosed.Load() {
+		return io.ErrClosedPipe
+	}
+	return err
+}
+
+func (s *AttachStream) abort() {
+	s.closed.Store(true)
+	if wd, ok := s.rc.rw.(writeDeadliner); ok {
+		_ = wd.SetWriteDeadline(time.Now())
+	}
+	_ = s.rc.Close()
+}
+
+// Close detaches by attempting a bounded CLOSE frame (kind 2) when no write is
+// in progress, or interrupting any blocked in-flight write immediately, then
+// closing the underlying connection. Safe to call multiple times.
 func (s *AttachStream) Close() error {
 	s.closeOnce.Do(func() {
-		s.writeMu.Lock()
-		s.closed = true
+		s.userClosed.Store(true)
+		s.closed.Store(true)
 		close(s.stopCh)
-		if nc, ok := s.rc.rw.(net.Conn); ok {
-			_ = nc.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+
+		if s.writeMu.TryLock() {
+			closeTimeout := attachCloseWriteTimeout
+			if s.writeTimeout > 0 && s.writeTimeout < closeTimeout {
+				closeTimeout = s.writeTimeout
+			}
+			wd, hasWD := s.rc.rw.(writeDeadliner)
+			deadlineApplied := false
+			if hasWD && wd.SetWriteDeadline(time.Now().Add(closeTimeout)) == nil {
+				deadlineApplied = true
+			}
+			var timer *time.Timer
+			if !deadlineApplied {
+				timer = time.AfterFunc(closeTimeout, func() {
+					_ = s.rc.Close()
+				})
+			}
+			_ = writeFrame(s.rc.rw, s.channel, FrameClose, nil)
+			if timer != nil {
+				timer.Stop()
+			}
+			s.writeMu.Unlock()
+		} else if wd, ok := s.rc.rw.(writeDeadliner); ok {
+			_ = wd.SetWriteDeadline(time.Now())
 		}
-		_ = writeFrame(s.rc.rw, s.channel, FrameClose, nil)
-		s.writeMu.Unlock()
 		_ = s.rc.Close()
 	})
 	<-s.done
@@ -279,9 +390,9 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 		return nil, fmt.Errorf("marshal terminal.attach: %w", err)
 	}
 
-	if nc, ok := rc.rw.(net.Conn); ok {
+	if dlr, ok := rc.rw.(connDeadliner); ok {
 		if dl, has := setupCtx.Deadline(); has {
-			_ = nc.SetDeadline(dl)
+			_ = dlr.SetDeadline(dl)
 		}
 	}
 	stopWatch := make(chan struct{})
@@ -337,8 +448,8 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 
 	close(stopWatch)
 	<-watchDone
-	if nc, ok := rc.rw.(net.Conn); ok {
-		_ = nc.SetDeadline(time.Time{})
+	if dlr, ok := rc.rw.(connDeadliner); ok {
+		_ = dlr.SetDeadline(time.Time{})
 	}
 	if writeErr != nil {
 		_ = rc.Close()
@@ -353,6 +464,11 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 		return nil, fmt.Errorf("core returned invalid attach channel 0")
 	}
 
+	writeTimeout := defaultAttachWriteTimeout
+	if c.WriteTimeout > 0 && c.WriteTimeout < writeTimeout {
+		writeTimeout = c.WriteTimeout
+	}
+
 	// Core 0.1.21 requires BOTH hello.features and terminal.attach result to
 	// confirm automatic_input before sending kind 6, and resize_notifications
 	// before relying on core→observer RESIZE frames.
@@ -363,6 +479,7 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 		observe:             params.Observe,
 		resizeNotifications: params.Observe && hello.HasFeature("resize_notifications") && attachRes.ResizeNotifications,
 		automaticInput:      hello.HasFeature("automatic_input") && attachRes.AutomaticInput,
+		writeTimeout:        writeTimeout,
 		events:              make(chan AttachEvent, attachEventBufferSize),
 		stopCh:              make(chan struct{}),
 		done:                make(chan struct{}),
@@ -427,10 +544,7 @@ func (s *AttachStream) readLoop(initial []rawFrame) {
 	for {
 		f, err := readFrame(s.rc.r)
 		if err != nil {
-			s.writeMu.Lock()
-			wasClosed := s.closed
-			s.writeMu.Unlock()
-			if wasClosed {
+			if s.userClosed.Load() {
 				return
 			}
 			reason := AttachCloseReason{Reason: "disconnected"}
@@ -456,22 +570,36 @@ func parseAttachCloseReason(payload []byte) AttachCloseReason {
 }
 
 func writeFrame(w io.Writer, channel uint32, kind uint8, payload []byte) error {
+	_, err := writeFrameCount(w, channel, kind, payload)
+	return err
+}
+
+func writeFrameCount(w io.Writer, channel uint32, kind uint8, payload []byte) (int, error) {
 	if len(payload) > MaxFramePayload {
-		return fmt.Errorf("frame payload %d exceeds limit %d", len(payload), MaxFramePayload)
+		return 0, fmt.Errorf("frame payload %d exceeds limit %d", len(payload), MaxFramePayload)
 	}
 	var hdr [frameHeaderSize]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], channel)
 	hdr[4] = kind
 	binary.LittleEndian.PutUint32(hdr[5:9], uint32(len(payload)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
+	n1, err := w.Write(hdr[:])
+	if err != nil {
+		return n1, err
+	}
+	if n1 != len(hdr) {
+		return n1, io.ErrShortWrite
 	}
 	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
+		n2, err := w.Write(payload)
+		if err != nil {
+			return n1 + n2, err
 		}
+		if n2 != len(payload) {
+			return n1 + n2, io.ErrShortWrite
+		}
+		return n1 + n2, nil
 	}
-	return nil
+	return n1, nil
 }
 
 func readFrame(r io.Reader) (rawFrame, error) {

@@ -650,21 +650,83 @@ const filteredCoreSessions = computed<CoreSession[]>(() => {
   });
 });
 const coreSpaceGroups = computed(() => {
-  const groups = new Map<string, { id: string; label: string; isLayout: boolean; sessions: CoreSession[] }>();
+  type CoreSpaceGroup = {
+    id: string;
+    label: string;
+    origin: string;
+    isLayout: boolean;
+    instanceId: string;
+    machineId: string;
+    spaceId: string;
+    cwd: string;
+    sessions: CoreSession[];
+  };
+  const groups = new Map<string, CoreSpaceGroup>();
   for (const s of filteredCoreSessions.value) {
+    const instanceId = s.instance_id || 'local';
+    const machineId = s.machine_id || 'local';
     const isLayout = Boolean(s.space_id || s.space_label);
-    const id = isLayout ? `space:${s.space_id || s.space_label}` : `dir:${s.cwd || s.machine_id || 'core'}`;
-    const label = isLayout
+    const spaceKey = s.space_id || s.space_label || '';
+    const cwdKey = s.cwd || '';
+    const id = isLayout
+      ? JSON.stringify(['space', instanceId, machineId, spaceKey])
+      : JSON.stringify(['dir', instanceId, machineId, cwdKey]);
+    const baseLabel = isLayout
       ? (s.space_label || s.space_id || 'Core Space')
-      : (coreCwdBase(s) || s.machine_id || 'Core');
+      : (coreCwdBase(s) || 'Core');
     let g = groups.get(id);
     if (!g) {
-      g = { id, label, isLayout, sessions: [] };
+      g = {
+        id,
+        label: baseLabel,
+        origin: '',
+        isLayout,
+        instanceId,
+        machineId,
+        spaceId: s.space_id || '',
+        cwd: cwdKey,
+        sessions: [],
+      };
       groups.set(id, g);
+    } else if (isLayout && s.space_label && g.label === g.spaceId) {
+      g.label = s.space_label;
     }
     g.sessions.push(s);
   }
-  return [...groups.values()];
+
+  const list = [...groups.values()];
+  const distinctInstances = new Set(list.map((g) => g.instanceId));
+  const distinctMachines = new Set(list.map((g) => g.machineId));
+  const showInstance =
+    coreSessions.sources.length > 1 ||
+    distinctInstances.size > 1 ||
+    [...distinctInstances].some((id) => id !== 'local');
+  const showMachine =
+    distinctMachines.size > 1 ||
+    [...distinctMachines].some((m) => m !== 'local');
+
+  const sameOriginLabelCounts = new Map<string, number>();
+  for (const g of list) {
+    const k = JSON.stringify([g.instanceId, g.machineId, g.isLayout, g.label]);
+    sameOriginLabelCounts.set(k, (sameOriginLabelCounts.get(k) || 0) + 1);
+  }
+
+  for (const g of list) {
+    const originParts: string[] = [];
+    if (showInstance) originParts.push(g.instanceId);
+    if (showMachine) originParts.push(g.machineId);
+    g.origin = originParts.join(' / ');
+
+    const k = JSON.stringify([g.instanceId, g.machineId, g.isLayout, g.label]);
+    if ((sameOriginLabelCounts.get(k) || 0) > 1) {
+      if (!g.isLayout && g.cwd) {
+        g.label = g.cwd;
+      } else if (g.isLayout && g.spaceId && g.spaceId !== g.label) {
+        g.label = `${g.label} (${g.spaceId})`;
+      }
+    }
+  }
+  return list;
 });
 const showTUISpaceView = computed(() => {
   if (!showTUISessions.value) return false
@@ -1024,18 +1086,14 @@ function onCtxAction(action: string, pane: Pane) {
       break;
     case 'diff':
       if (conn.hasFeature('git-diff') && pane.cwd) {
-        activePaneId.value = pane.pane_id;
-        view.value = 'term';
+        openTerminal(pane.pane_id);
         diff.openDiff(pane.cwd, pane.host || 'local', 'unstaged', '', '', pane.pane_id);
-        pushHistory('term');
       }
       break;
     case 'status':
       if (conn.hasFeature('git-commit') && pane.cwd) {
-        activePaneId.value = pane.pane_id;
-        view.value = 'term';
+        openTerminal(pane.pane_id);
         diff.openDiff(pane.cwd, pane.host || 'local', 'status', '', '', pane.pane_id);
-        pushHistory('term');
       }
       break;
   }
@@ -1700,7 +1758,9 @@ onUnmounted(() => {
                 <section v-for="grp in coreSpaceGroups" :key="grp.id" class="core-space-group">
                   <header class="core-space-head">
                     <span class="kind-tag core-src">CORE</span>
-                    <span class="core-space-title">{{ grp.label }}</span>
+                    <span class="core-space-title">
+                      {{ grp.label }}<span v-if="grp.origin" class="core-space-origin"> · {{ grp.origin }}</span>
+                    </span>
                     <span v-if="!grp.isLayout" class="core-space-fallback">Directory group</span>
                   </header>
                   <article
@@ -2049,9 +2109,11 @@ onUnmounted(() => {
   font-weight: 600;
   color: var(--text-dim);
 }
-.core-space-fallback {
+.core-space-fallback,
+.core-space-origin {
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
+  font-weight: 400;
   color: var(--muted);
 }
 

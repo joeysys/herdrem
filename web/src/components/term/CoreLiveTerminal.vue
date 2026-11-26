@@ -136,12 +136,20 @@ function startAttach(resumed = false) {
   emulator = new VtEmulator(cols, rows)
   gridCols.value = cols
   gridRows.value = rows
+  bracketedPaste.value = false
   renderedSgr.value = ''
 
   unsubEvents = coreStore.onAttachEvent(sid, (ev) => {
     if (ev.kind === 'opened') {
       emulator.reset()
       emulator.resize(ev.msg.cols || cols, ev.msg.rows || rows)
+      if (isInteractive.value && !resumed) {
+        const current = measureCellMetrics()
+        if (current && (current.cols !== emulator.cols || current.rows !== emulator.rows)) {
+          emulator.resize(current.cols, current.rows)
+          coreStore.resizeAttach(sid, current.cols, current.rows)
+        }
+      }
       flushPaint()
       return
     }
@@ -235,8 +243,7 @@ function onPaste(e: ClipboardEvent) {
   if (!text) return
   e.preventDefault()
   e.stopPropagation()
-  const useBracketed = emulator.bracketedPaste || text.includes('\n') || text.includes('\r')
-  coreStore.sendAttachPrefill(props.sessionId, text, { paste: useBracketed, submit: false })
+  coreStore.sendAttachPrefill(props.sessionId, text, { paste: emulator.bracketedPaste, submit: false })
 }
 
 function sendKeyName(key: string): boolean {
@@ -262,7 +269,6 @@ watch(
   () => {
     startAttach(false)
   },
-  { immediate: true },
 )
 
 onMounted(() => {
@@ -270,6 +276,7 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => handleInteractiveResize())
     resizeObserver.observe(viewportEl.value)
   }
+  startAttach(false)
 })
 
 onUnmounted(() => {

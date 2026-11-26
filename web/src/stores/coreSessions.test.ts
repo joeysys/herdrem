@@ -361,4 +361,169 @@ describe('useCoreSessionsStore', () => {
     expect(store.getAttach(sid)?.status).toBe('closed')
     expect(store.getAttach(sid)?.closeReason).toBe('disconnected')
   })
+
+  it('closes late attach replies after cancel/supersede and ignores stale open errors and old close events', () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t-race'
+
+    // 1. openAttach -> closeAttach before reply -> late core_attach_opened must send core_attach_close.
+    store.openAttach(sid, 'interactive', 80, 24)
+    const open1 = vi.mocked(ws.send).mock.calls[0][0] as { req_id: string }
+    store.closeAttach(sid)
+    expect(store.getAttach(sid)).toBeNull()
+
+    vi.mocked(ws.send).mockClear()
+    store.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-late-1',
+      session_id: sid,
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: open1.req_id,
+    })
+    expect(store.getAttach(sid)).toBeNull()
+    expect(ws.send).toHaveBeenCalledWith({
+      type: 'core_attach_close',
+      attach_id: 'att-late-1',
+    })
+
+    // 2. openAttach #A -> superseded by openAttach #B before #A replies:
+    //    late opened for #A closes #A and leaves #B opening; late error for #A is ignored; #B opens cleanly.
+    vi.mocked(ws.send).mockClear()
+    store.openAttach(sid, 'observe', 80, 24)
+    const reqA = (vi.mocked(ws.send).mock.calls[0][0] as { req_id: string }).req_id
+    store.openAttach(sid, 'interactive', 100, 30)
+    const reqB = (vi.mocked(ws.send).mock.calls[1][0] as { req_id: string }).req_id
+
+    vi.mocked(ws.send).mockClear()
+    store.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-stale-a',
+      session_id: sid,
+      mode: 'observe',
+      cols: 80,
+      rows: 24,
+      resize_notifications: true,
+      automatic_input: true,
+      req_id: reqA,
+    })
+    expect(ws.send).toHaveBeenCalledWith({
+      type: 'core_attach_close',
+      attach_id: 'att-stale-a',
+    })
+    expect(store.getAttach(sid)?.status).toBe('opening')
+    expect(store.getAttach(sid)?.mode).toBe('interactive')
+
+    // Late close for an unrelated previous attach_id while #B is still opening must NOT clobber #B.
+    store.applyAttachClosed({
+      type: 'core_attach_closed',
+      attach_id: 'att-stale-a',
+      session_id: sid,
+      reason: 'detached',
+    })
+    expect(store.getAttach(sid)?.status).toBe('opening')
+
+    // Also verify late error from another superseded request does not overwrite #B.
+    store.openAttach(sid, 'interactive', 100, 30)
+    const reqC = (vi.mocked(ws.send).mock.calls[vi.mocked(ws.send).mock.calls.length - 1][0] as { req_id: string }).req_id
+    store.applyError({
+      type: 'error',
+      op: 'core_attach_open',
+      message: 'stale failure for B',
+      req_id: reqB,
+    })
+    expect(store.getAttach(sid)?.status).toBe('opening')
+
+    store.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-live-c',
+      session_id: sid,
+      mode: 'interactive',
+      cols: 100,
+      rows: 30,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: reqC,
+    })
+    expect(store.getAttach(sid)?.status).toBe('open')
+    expect(store.getAttach(sid)?.attachId).toBe('att-live-c')
+  })
+
+  it('refuses multi-line attach pre-fill locally and retains clipboard paste on unsupported replies without overwriting or duplicating draft', () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t-prefill'
+
+    store.openAttach(sid, 'interactive', 80, 24)
+    const openReq = vi.mocked(ws.send).mock.calls[0][0] as { req_id: string }
+    store.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-pf',
+      session_id: sid,
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: openReq.req_id,
+    })
+
+    // 1. Multi-line pre-fill refuses locally with zero WS sends and preserves existing draft.
+    store.setDraft(sid, 'existing work')
+    vi.mocked(ws.send).mockClear()
+    expect(store.sendAttachPrefill(sid, 'line 1\nline 2', { paste: true, submit: false })).toBe(false)
+    expect(ws.send).not.toHaveBeenCalled()
+    expect(store.getDraft(sid)).toBe('existing work\nline 1\nline 2')
+    expect(store.sendNote(sid)).toBe('Multi-line pre-fill stays in your local draft. Use Send to submit it.')
+
+    // Calling again with already-present multiline text does not duplicate it.
+    expect(store.sendAttachPrefill(sid, 'line 1\nline 2', { paste: true, submit: false })).toBe(false)
+    expect(store.getDraft(sid)).toBe('existing work\nline 1\nline 2')
+
+    // 2. Successful single-line pre-fill sends request and clears matching draft on ack.
+    store.setDraft(sid, 'one line')
+    vi.mocked(ws.send).mockClear()
+    expect(store.sendAttachPrefill(sid, 'one line', { paste: false, submit: false })).toBe(true)
+    const okReq = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+    store.applyAck({
+      type: 'core_session_ack',
+      op: 'core_attach_input',
+      session_id: sid,
+      turn: 1,
+      request_id: okReq.request_id,
+    })
+    expect(store.getDraft(sid)).toBe('')
+
+    // 3. Explicit unsupported error for an unsubmitted single-line clipboard paste retains
+    //    the pasted line without overwriting existing draft or duplicating it.
+    store.setDraft(sid, 'unsent draft')
+    vi.mocked(ws.send).mockClear()
+    expect(store.sendAttachPrefill(sid, 'clipped command', { paste: true, submit: false })).toBe(true)
+    const rejReq = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+    store.applyError({
+      type: 'error',
+      op: 'core_attach_input',
+      key: 'unsupported',
+      message: 'Pre-fill rejected by relay.',
+      request_id: rejReq.request_id,
+    })
+    expect(store.getDraft(sid)).toBe('unsent draft\nclipped command')
+    expect(store.sendNote(sid)).toBe('Pre-fill rejected by relay.')
+
+    // If the same single-line paste is rejected again while already present in draft, do not duplicate.
+    vi.mocked(ws.send).mockClear()
+    expect(store.sendAttachPrefill(sid, 'clipped command', { paste: true, submit: false })).toBe(true)
+    const rejReq2 = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+    store.applyError({
+      type: 'error',
+      op: 'core_attach_input',
+      key: 'unsupported',
+      message: 'Pre-fill rejected by relay.',
+      request_id: rejReq2.request_id,
+    })
+    expect(store.getDraft(sid)).toBe('unsent draft\nclipped command')
+    expect(ws.send).toHaveBeenCalledTimes(1)
+  })
 })

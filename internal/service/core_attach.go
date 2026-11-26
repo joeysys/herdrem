@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -480,16 +481,12 @@ func (s *Service) handleCoreAttachInput(ctx context.Context, conn *websocket.Con
 			return
 		}
 		text := msg.Text
-		if msg.Paste {
-			// Controlled pre-fill / paste: wrap in bracketed paste so multi-line
-			// content is inserted without premature Enter execution, stripping
-			// any embedded end-of-paste sequence.
-			text = bracketedPaste(text)
-		} else if !msg.Submit && strings.ContainsAny(text, "\r\n") {
-			// Guard against accidental command execution when pre-filling
-			// multi-line text without bracketed paste enabled.
-			fail("multi-line pre-fill requires paste=true", "invalid")
+		if !msg.Submit && strings.ContainsAny(text, "\r\n") {
+			fail("Multi-line pre-fill is not supported. Edit the local draft and use Send to submit it.", "unsupported")
 			return
+		}
+		if msg.Paste {
+			text = bracketedPaste(text)
 		}
 		if msg.Submit {
 			text += "\r"
@@ -505,7 +502,11 @@ func (s *Service) handleCoreAttachInput(ctx context.Context, conn *websocket.Con
 	}
 	if sendErr != nil {
 		if isSecret {
-			fail("Send failed, not delivered", coreErrKey(sendErr))
+			if errors.Is(sendErr, coreclient.ErrUncertainOutcome) {
+				fail("Send unconfirmed, stream closed", coreErrKey(sendErr))
+			} else {
+				fail("Send failed, not delivered", coreErrKey(sendErr))
+			}
 		} else {
 			fail(sendErr.Error(), coreErrKey(sendErr))
 		}
