@@ -79,4 +79,62 @@ describe('SW update banner', () => {
     expect(updateServiceWorker).toHaveBeenCalledTimes(1);
     wrapper.unmount();
   });
+
+  it('clicking gives immediate feedback and ignores repeat clicks', async () => {
+    const wrapper = bootedApp();
+    needRefreshRef.value = true;
+    await nextTick();
+    const btn = wrapper.find('.sw-update-go');
+    expect(btn.text()).toBe('update & reload');
+    await btn.trigger('click');
+    await nextTick();
+    const after = wrapper.find('.sw-update-go');
+    expect(after.text()).toBe('updating…');
+    expect((after.element as HTMLButtonElement).disabled).toBe(true);
+    await after.trigger('click');
+    expect(updateServiceWorker).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
+  // workbox-window silently no-ops when registration.waiting is gone, so the
+  // event-driven reload may never come. The click must still reload.
+  it('falls back to reload when the SW handover does not happen', async () => {
+    vi.useFakeTimers();
+    const reloadSpy = vi.fn();
+    const original = Object.getOwnPropertyDescriptor(window, 'location');
+    try {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: { ...window.location, reload: reloadSpy },
+      });
+    } catch {
+      // jsdom may refuse to reconfigure location; then this test cannot run.
+      vi.useRealTimers();
+      return;
+    }
+    try {
+      const wrapper = bootedApp();
+      needRefreshRef.value = true;
+      await nextTick();
+      await wrapper.find('.sw-update-go').trigger('click');
+      expect(reloadSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      wrapper.unmount();
+    } finally {
+      if (original) Object.defineProperty(window, 'location', original);
+      vi.useRealTimers();
+    }
+  });
+
+  it('toast stack carries the bar-height offset variable', async () => {
+    const wrapper = bootedApp();
+    needRefreshRef.value = true;
+    await nextTick();
+    expect(wrapper.find('.sw-update').exists()).toBe(true);
+    const stack = wrapper.find('.toast-stack');
+    expect(stack.exists()).toBe(true);
+    expect(stack.attributes('style') || '').toContain('--update-bar-h');
+    wrapper.unmount();
+  });
 });

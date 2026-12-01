@@ -82,14 +82,28 @@ const { toasts, justDonePanes } = notify;
 // SKIP_WAITING only happens when the user taps the banner (user-initiated,
 // not the forced mid-session reload we removed).
 const updateDismissed = ref(false);
+const swUpdating = ref(false);
 const { needRefresh, updateServiceWorker } = useRegisterSW({
   onNeedRefresh() {
     updateDismissed.value = false;
+    swUpdating.value = false;
   },
   onRegisteredSW(_url, r) {
     if (r) setInterval(() => r.update(), 60 * 60 * 1000);
   },
 });
+
+const UPDATE_RELOAD_FALLBACK_MS = 2500;
+async function onUpdateReload() {
+  if (swUpdating.value) return;
+  swUpdating.value = true;
+  try {
+    await updateServiceWorker();
+  } catch {
+    // The explicit user action still gets its reload below.
+  }
+  setTimeout(() => window.location.reload(), UPDATE_RELOAD_FALLBACK_MS);
+}
 
 let unsubMsg: (() => void) | null = null;
 
@@ -522,6 +536,27 @@ watch(isEink, () => {
 const splitMode = computed(() => isDesktop.value && view.value === 'term' && activePaneId.value !== '');
 const listPaneEl = ref<HTMLElement | null>(null);
 const swUpdateEl = ref<HTMLElement | null>(null);
+const updateBarH = ref(0);
+watch(
+  swUpdateEl,
+  (el, _prev, onCleanup) => {
+    if (!el) {
+      updateBarH.value = 0;
+      return;
+    }
+    const measure = () => {
+      updateBarH.value = el.getBoundingClientRect().height;
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(el);
+    }
+    onCleanup(() => ro?.disconnect());
+  },
+  { flush: 'post' },
+);
 const termUnderlayEls = computed<HTMLElement[]>(() => [
   ...(splitMode.value && listPaneEl.value ? [listPaneEl.value] : []),
   ...(swUpdateEl.value ? [swUpdateEl.value] : []),
@@ -1514,7 +1549,9 @@ onUnmounted(() => {
 
     <div v-if="needRefresh && !updateDismissed" ref="swUpdateEl" class="sw-update" role="status">
       <span>new version available</span>
-      <button class="sw-update-go" type="button" @click="updateServiceWorker()">update &amp; reload</button>
+      <button class="sw-update-go" type="button" :disabled="swUpdating" @click="onUpdateReload">
+        {{ swUpdating ? 'updating…' : 'update & reload' }}
+      </button>
       <button
         class="sw-update-x"
         type="button"
@@ -1548,7 +1585,7 @@ onUnmounted(() => {
       @workspace-menu="onPaletteWorkspaceMenu"
     />
 
-    <div class="toast-stack" aria-live="polite">
+    <div class="toast-stack" :style="{ '--update-bar-h': updateBarH + 'px' }" aria-live="polite">
       <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type" @click="notify.dismissToast(t.id)">
         {{ t.message }}
       </div>
@@ -1934,7 +1971,7 @@ onUnmounted(() => {
 
 .toast-stack {
   position: fixed;
-  bottom: 18px;
+  bottom: calc(18px + var(--update-bar-h, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 90;
@@ -2004,8 +2041,12 @@ onUnmounted(() => {
   align-items: center;
   cursor: pointer;
 }
-.sw-update-go:hover {
+.sw-update-go:hover:not(:disabled) {
   background: var(--border-strong);
+}
+.sw-update-go:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 .sw-update-x {
   font: inherit;
