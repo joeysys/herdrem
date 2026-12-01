@@ -67,7 +67,6 @@ export default defineConfig(({ mode }) => {
           short_name: pwaName,
           description: 'Monitor and approve herdr agents from your phone',
           display: 'standalone',
-          orientation: 'portrait',
           background_color: '#0a0e13',
           theme_color: '#0a0e13',
           icons: [

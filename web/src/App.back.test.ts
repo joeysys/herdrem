@@ -610,6 +610,28 @@ describe('system back in the installed PWA under Chrome history skipping', () =>
     (window as unknown as { __setStandalone: (v: boolean) => void }).__setStandalone(false);
   }
 
+  it('leaves screen rotation to the device on launch and first touch', async () => {
+    const lock = vi.fn().mockResolvedValue(undefined);
+    const unlock = vi.fn();
+    vi.stubGlobal('screen', { orientation: { lock, unlock } });
+    try {
+      const { chrome, wrapper } = await setup();
+      try {
+        const card = wrapper.get('.agent-card').element;
+        card.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+        chrome.tap(card);
+        await flush();
+        expect(wrapper.find('.term-wrap').exists()).toBe(true);
+        expect(lock).not.toHaveBeenCalled();
+        expect(unlock).not.toHaveBeenCalled();
+      } finally {
+        teardown(chrome, wrapper);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('status → file diff, then back: status, git closed, term, toast — then exit', async () => {
     const { chrome, wrapper } = await setup();
     useConnectionStore().setHello('t', ['git-diff', 'git-commit']);

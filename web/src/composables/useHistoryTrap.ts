@@ -32,18 +32,6 @@ export function isStandalone(): boolean {
   )
 }
 
-/** lockPortrait tries to lock orientation to portrait (needs a user gesture). */
-export function tryLockPortrait() {
-  try {
-    const so = screen.orientation as unknown as { lock?: (o: string) => Promise<void> }
-    if (so && typeof so.lock === 'function') {
-      so.lock('portrait').catch(() => {})
-    }
-  } catch {
-    /* not supported */
-  }
-}
-
 export function useHistoryTrap() {
   let armed = false
   let handler: (() => boolean) | null = null

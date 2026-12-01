@@ -27,7 +27,7 @@ import { useRegisterSW } from 'virtual:pwa-register/vue';
 import { useRelayConnection } from './composables/useRelayConnection';
 import { pushOpenPaneId, useNotify } from './composables/useNotify';
 import { useHaptic } from './composables/useHaptic';
-import { useHistoryTrap, isStandalone, tryLockPortrait } from './composables/useHistoryTrap';
+import { useHistoryTrap, isStandalone } from './composables/useHistoryTrap';
 import {
   register,
   setShortcutContext,
@@ -48,6 +48,7 @@ import { createAutoHideScroll, autoHideStep, AUTO_HIDE } from './utils/autoHideH
 import TermView from './components/term/TermView.vue';
 import AgentIcon from './components/agent/AgentIcon.vue';
 import AgentFilters from './components/agent/AgentFilters.vue';
+import ViewModeControls from './components/agent/ViewModeControls.vue';
 import ContextMenu from './components/agent/ContextMenu.vue';
 import SpaceView from './components/space/SpaceView.vue';
 import SettingsPanel from './components/settings/SettingsPanel.vue';
@@ -1075,13 +1076,8 @@ onMounted(() => {
     }
   });
   notify.ensurePermission();
-  // PWA: lock portrait on first gesture + intercept back button
+  // PWA: intercept the back button in the installed app
   if (isStandalone()) {
-    const lockOnce = () => {
-      tryLockPortrait();
-      document.removeEventListener('pointerdown', lockOnce);
-    };
-    document.addEventListener('pointerdown', lockOnce, { once: true });
     // a tap that refills the trap makes the next back show the toast again
     trap.arm(backHandler, backDepth, clearExitToast);
     // Opening a layer happens inside the tap that opened it, so the entries
@@ -1363,32 +1359,11 @@ onUnmounted(() => {
             </div>
             <div class="head-actions">
               <span v-if="agents.counts.blocked" class="blocked-note">⚠ {{ agents.counts.blocked }}</span>
-              <div class="vm-toggle" role="group" aria-label="View and Todo controls">
-                <button
-                  :class="{ on: viewMode === 'list' }"
-                  aria-label="List view"
-                  title="List view"
-                  @click="setViewMode('list')"
-                >
-                  ☰
-                </button>
-                <button
-                  :class="{ on: viewMode === 'spaces' }"
-                  aria-label="Spaces view"
-                  title="Spaces view"
-                  @click="setViewMode('spaces')"
-                >
-                  ⊞
-                </button>
-                <button
-                  class="todo-manager-trigger"
-                  aria-label="Manage todos"
-                  title="Todo manager"
-                  @click.stop="showTodoManager = true"
-                >
-                  ☑
-                </button>
-              </div>
+              <ViewModeControls
+                :mode="viewMode"
+                @change="setViewMode"
+                @manage-todos="showTodoManager = true"
+              />
             </div>
           </div>
 
@@ -1869,33 +1844,6 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.vm-toggle {
-  display: flex;
-  gap: 4px;
-}
-.vm-toggle button {
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  background: var(--surface);
-  border: var(--ui-bw, 1px) solid var(--border);
-  border-radius: var(--radius);
-  font-size: var(--text-sm);
-}
-.vm-toggle button.on {
-  color: var(--blue);
-  border-color: var(--blue-border, rgba(96, 165, 250, 0.5));
-  background: var(--blue-soft);
-}
-.todo-manager-trigger {
-  /* Layout and default visual state come from .vm-toggle button. */
-}
-.todo-manager-trigger:hover {
-  color: var(--green);
-  border-color: var(--green-border, rgba(52, 211, 153, 0.5));
 }
 
 .host {
