@@ -1,9 +1,12 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ShellKeys from './ShellKeys.vue'
+import { useConnectionStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
 import { useCmdHistoryStore } from '../../stores/cmdHistory'
+
+const setCoarsePointer = (v: boolean) => (window as unknown as { __setCoarsePointer: (v: boolean) => void }).__setCoarsePointer(v)
 
 vi.mock('../../api/ws', () => ({
   ws: {
@@ -24,6 +27,10 @@ beforeEach(() => {
   localStorage.clear()
   safeStorage.removeItem('herdrem_key_row_shell')
   resetKeyRowState('shell')
+})
+
+afterEach(() => {
+  setCoarsePointer(false)
 })
 
 describe('ShellKeys', () => {
@@ -242,5 +249,24 @@ describe('ShellKeys', () => {
     expect(labels[1]).toBe('Enter')
     // Esc is hidden
     expect(labels.includes('Esc')).toBe(false)
+  })
+
+  it('supports multiline Return on mobile when send-text-paste is available and Ctrl+Enter submit', async () => {
+    setCoarsePointer(true)
+    useConnectionStore().setHello('t', ['send-text-paste'])
+    localStorage.setItem('herdrem_shell_input', 'true')
+    const wrapper = mount(ShellKeys, {
+      props: { pane: { pane_id: 'p1', status: 'idle' }, modelValue: 'echo line1' },
+    })
+    const box = wrapper.get('textarea[aria-label="Command to send to shell"]')
+    expect(box.attributes('enterkeyhint')).toBe('enter')
+
+    const softReturn = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+    box.element.dispatchEvent(softReturn)
+    expect(softReturn.defaultPrevented).toBe(false)
+    expect(wrapper.emitted('submit')).toBeFalsy()
+
+    await box.trigger('keydown', { key: 'Enter', ctrlKey: true })
+    expect(wrapper.emitted('submit')).toHaveLength(1)
   })
 })

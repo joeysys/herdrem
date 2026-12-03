@@ -31,6 +31,7 @@ const blockedPane = {
 import { resetKeyRowState } from '../../composables/useKeyRowConfig'
 
 const setStandalone = (v: boolean) => (window as unknown as { __setStandalone: (v: boolean) => void }).__setStandalone(v)
+const setCoarsePointer = (v: boolean) => (window as unknown as { __setCoarsePointer: (v: boolean) => void }).__setCoarsePointer(v)
 
 beforeEach(() => {
   safeStorage.removeItem('herdrem_cmd_history')
@@ -42,6 +43,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setStandalone(false)
+  setCoarsePointer(false)
   resetSendAck()
 })
 
@@ -114,6 +116,27 @@ describe('TermInput', () => {
     box.element.dispatchEvent(enter)
     expect(enter.defaultPrevented).toBe(true)
     expect(sendText).toHaveBeenCalledWith('line one\nline two', false)
+  })
+
+  it('on mobile touch keyboards Return inserts a newline when multiline is supported and submit button sends', async () => {
+    setCoarsePointer(true)
+    useConnectionStore().setHello('t', ['send-text-paste'])
+    const term = useTerminalStore()
+    term.activePane = 'p1'
+    const sendText = vi.spyOn(term, 'sendText').mockReturnValue(true)
+    const wrapper = mount(TermInput, { props: { pane } })
+    const box = wrapper.get('textarea.cmd')
+    expect(box.attributes('enterkeyhint')).toBe('enter')
+
+    await box.setValue('first line')
+    const softReturn = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+    box.element.dispatchEvent(softReturn)
+    expect(softReturn.defaultPrevented).toBe(false)
+    expect(sendText).not.toHaveBeenCalled()
+
+    await box.setValue('first line\nsecond line')
+    await wrapper.get('form.input-row').trigger('submit')
+    expect(sendText).toHaveBeenCalledWith('first line\nsecond line', false)
   })
 
   it('without relay support Shift+Enter sends, as before', async () => {

@@ -372,10 +372,12 @@ function onArrowKey(key: string) {
         autocapitalize="off"
         autocorrect="off"
         spellcheck="false"
-        enterkeyhint="send"
+        :enterkeyhint="wrap.enterKeyHint.value"
         aria-label="Command to send to shell"
         @beforeinput="wrap.onBeforeInput"
         @input="wrap.onInput"
+        @keydown.ctrl.enter.prevent="submitOrEnter"
+        @keydown.meta.enter.prevent="submitOrEnter"
         @keydown="onBoxKeydown"
         @focus="emit('inputFocus', true)"
         @blur="emit('inputFocus', false)"
@@ -492,19 +494,25 @@ function onArrowKey(key: string) {
 
 .input-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 9px;
   background: var(--term-bg);
   border: var(--ui-bw, 1px) solid var(--border);
   border-radius: var(--radius);
-  padding: 8px 10px;
+  padding: 6px 10px;
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 .input-row:focus-within {
   border-color: var(--blue-border, rgba(96, 165, 250, 0.5));
   box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.12);
 }
-.prompt { color: var(--green); font-family: var(--font-mono); font-weight: 700; }
+.prompt {
+  color: var(--green);
+  font-family: var(--font-mono);
+  font-weight: 700;
+  align-self: flex-start;
+  line-height: 28px;
+}
 .cmd {
   flex: 1; min-width: 0;
   background: transparent; border: none; outline: none;
@@ -515,10 +523,11 @@ function onArrowKey(key: string) {
   /* a textarea that wraps long text and grows up to six lines */
   display: block;
   margin: 0;
-  padding: 0;
+  padding: 4px 0;
+  min-height: 28px;
   resize: none;
   line-height: 1.45;
-  max-height: calc(1.45em * 6);
+  max-height: calc(1.45em * 6 + 8px);
   overflow-y: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

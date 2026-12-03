@@ -1032,7 +1032,7 @@ onUnmounted(() => {
 
       <!-- Mobile: collapse into dropdown menu -->
       <div class="head-actions mobile-only">
-        <button class="icon-btn" :class="{ active: showMenu }" aria-label="More actions" title="More" @click.stop="showMenu = !showMenu"><TermIcon name="more" /></button>
+        <button class="icon-btn" :class="{ active: showMenu }" aria-label="More actions" title="More" aria-haspopup="menu" :aria-expanded="showMenu" @click.stop="showMenu = !showMenu"><TermIcon name="more" /></button>
         <div v-if="showMenu" class="head-menu" role="menu" aria-label="Terminal actions" @click.stop>
           <button type="button" role="menuitem" aria-label="Browse files" @click.stop="openFiles(); showMenu = false"><TermIcon name="files" />Files</button>
           <button v-if="conn.hasFeature('git-diff')" type="button" role="menuitem" aria-label="Git diff" @click.stop="openDiff(); showMenu = false"><TermIcon name="diff" />Diff</button>
