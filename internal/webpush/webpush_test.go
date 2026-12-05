@@ -185,7 +185,7 @@ func TestBlockedPushConfirmsAndOmitsTerminalText(t *testing.T) {
 	n.delay = 20 * time.Millisecond
 	var status atomic.Value
 	status.Store("blocked")
-	n.lookup = func(string) (herdr.Pane, bool) {
+	n.lookup = func(host, id string) (herdr.Pane, bool) {
 		return herdr.Pane{
 			PaneID: "demo:0.1", Project: "herdrem", Status: status.Load().(string),
 			Prompt: "SECRET TERMINAL LINE",
@@ -244,7 +244,7 @@ func TestDoneLongKeepsClockAcrossBlocked(t *testing.T) {
 	start := time.Now()
 	var status atomic.Value
 	status.Store("working")
-	n.lookup = func(string) (herdr.Pane, bool) {
+	n.lookup = func(host, id string) (herdr.Pane, bool) {
 		return herdr.Pane{PaneID: "p", Project: "app", Status: status.Load().(string)}, true
 	}
 	n.now = func() time.Time { return start }
@@ -275,7 +275,7 @@ func TestDoneLongSkipsShortRounds(t *testing.T) {
 	n.delay = 15 * time.Millisecond
 	start := time.Now()
 	n.now = func() time.Time { return start }
-	n.lookup = func(string) (herdr.Pane, bool) {
+	n.lookup = func(host, id string) (herdr.Pane, bool) {
 		return herdr.Pane{PaneID: "p", Project: "app", Status: "done"}, true
 	}
 	n.OnTransition(herdr.Pane{PaneID: "p", Status: "working"}, "idle", "working")
@@ -347,7 +347,7 @@ func TestDisabledNotifierDoesNotSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.delay = 10 * time.Millisecond
-	n.lookup = func(string) (herdr.Pane, bool) {
+	n.lookup = func(host, id string) (herdr.Pane, bool) {
 		return herdr.Pane{PaneID: "p", Status: "blocked"}, true
 	}
 	n.OnTransition(herdr.Pane{PaneID: "p"}, "working", "blocked")
@@ -653,6 +653,38 @@ func TestProxiedPostRefusesDeniedLiteral(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "not allowed") {
 			t.Fatalf("endpoint %q: err=%v, want endpoint address is not allowed", ep, err)
 		}
+	}
+}
+
+func TestFireRejectsMismatchedHostOrPaneID(t *testing.T) {
+	cases := []struct {
+		name     string
+		returned herdr.Pane
+	}{
+		{
+			name:     "mismatched host",
+			returned: herdr.Pane{Host: "other-host", PaneID: "p1", Project: "demo", Status: "blocked"},
+		},
+		{
+			name:     "mismatched pane id",
+			returned: herdr.Pane{Host: "box-a", PaneID: "p2", Project: "demo", Status: "blocked"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ua, auth, hits, srv := pushServer(t, http.StatusCreated)
+			defer srv.Close()
+			n := testNotifier(t, srv.URL+"/p", ua, auth, true, "always")
+			n.delay = 20 * time.Millisecond
+			n.lookup = func(host, id string) (herdr.Pane, bool) {
+				return tc.returned, true
+			}
+			n.OnTransition(herdr.Pane{Host: "box-a", PaneID: "p1", Status: "blocked"}, "working", "blocked")
+			time.Sleep(60 * time.Millisecond)
+			if len(hits()) != 0 {
+				t.Fatalf("unexpected push sent for %s: got %d, want 0", tc.name, len(hits()))
+			}
+		})
 	}
 }
 

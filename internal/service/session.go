@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 	"herdrem/internal/herdr"
+	"herdrem/internal/herdrop"
 	"herdrem/internal/protocol"
 )
 
@@ -282,38 +283,17 @@ func (s *Service) handleWorktreeRemove(ctx context.Context, conn *websocket.Conn
 }
 
 func validateAgent(kind string) error {
-	kind = strings.ToLower(strings.TrimSpace(kind))
-	if kind == "" || kind == "shell" {
-		return nil
-	}
-	if _, ok := agentKinds[kind]; !ok {
+	if err := herdrop.ValidateAgentKind(kind); err != nil {
 		return &opError{key: "invalid", msg: "unsupported agent"}
 	}
 	return nil
 }
 
 func (s *Service) startAgent(ctx context.Context, host, paneID, kind string) error {
-	kind = strings.ToLower(strings.TrimSpace(kind))
 	if err := validateAgent(kind); err != nil {
 		return err
 	}
-	if kind == "" || kind == "shell" {
-		return nil
-	}
-	if paneID == "" {
-		return fmt.Errorf("worktree was created but the agent did not start: missing pane id")
-	}
-	name, err := newAgentName()
-	if err != nil {
-		return fmt.Errorf("worktree was created but the agent did not start: %w", err)
-	}
-	if err := s.client.AgentStart(ctx, host, paneID, name, kind); err != nil {
-		// herdr aborts agent start on the first process label that is not the
-		// requested kind. Pi's node launcher is briefly reported as another
-		// agent (kiro) and then settles on pi, with the process already running.
-		if agentStartKindMismatch(err, kind) && s.paneAgentSettles(ctx, host, paneID, kind) {
-			return nil
-		}
+	if err := herdrop.StartAgent(ctx, s.client, host, paneID, kind, agentKindSettleFor); err != nil {
 		return fmt.Errorf("worktree was created but the agent did not start: %w", err)
 	}
 	return nil

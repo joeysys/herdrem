@@ -136,6 +136,33 @@ func (c *CLIClient) AgentStart(ctx context.Context, host, paneID, name, kind str
 	return err
 }
 
+// AgentStartWithArgs runs `herdr agent start` forwarding extra argv verbatim
+// after `--` (e.g. `--session-id <uuid>`). Used only for server-generated
+// controlled-launch arguments; arbitrary user input must never reach it.
+func (c *CLIClient) AgentStartWithArgs(ctx context.Context, host, paneID, name, kind string, args []string) error {
+	argv := []string{"agent", "start", name, "--kind", kind, "--pane", paneID, "--timeout", "45000"}
+	if len(args) > 0 {
+		argv = append(argv, "--")
+		argv = append(argv, args...)
+	}
+	_, err := c.execTimeout(ctx, sessionExecTimeout, host, argv...)
+	return err
+}
+
+// PaneProcessInfo queries `herdr pane process-info --pane <paneID>` for the
+// live shell PID and foreground process metadata of a pane.
+func (c *CLIClient) PaneProcessInfo(ctx context.Context, host, paneID string) (PaneProcessInfo, error) {
+	paneID = strings.TrimSpace(paneID)
+	if paneID == "" {
+		return PaneProcessInfo{}, fmt.Errorf("pane process-info: empty pane_id")
+	}
+	out, err := c.exec(ctx, host, "pane", "process-info", "--pane", paneID)
+	if err != nil {
+		return PaneProcessInfo{}, err
+	}
+	return parsePaneProcessInfo(out)
+}
+
 // MoveWorkspace calls workspace.move on the herdr socket. There is no CLI
 // for it. Local uses a unix dial. A remote host runs python3 against the
 // socket path from `status server` on that host. send-text does not use this.
@@ -305,6 +332,34 @@ func parseRPCLine(line []byte) error {
 		return fmt.Errorf("workspace.move: empty result")
 	}
 	return nil
+}
+
+func parsePaneProcessInfo(out []byte) (PaneProcessInfo, error) {
+	if msg := rpcErrorMessage(out); msg != "" {
+		return PaneProcessInfo{}, fmt.Errorf("%s", msg)
+	}
+	var env struct {
+		Result struct {
+			ProcessInfo *PaneProcessInfo `json:"process_info"`
+			PaneID      string           `json:"pane_id"`
+			ShellPID    int              `json:"shell_pid"`
+			TTY         string           `json:"tty"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return PaneProcessInfo{}, fmt.Errorf("parse pane process-info: %w", err)
+	}
+	if env.Result.ProcessInfo != nil {
+		return *env.Result.ProcessInfo, nil
+	}
+	if env.Result.PaneID != "" || env.Result.ShellPID > 0 {
+		return PaneProcessInfo{
+			PaneID:   env.Result.PaneID,
+			ShellPID: env.Result.ShellPID,
+			TTY:      env.Result.TTY,
+		}, nil
+	}
+	return PaneProcessInfo{}, fmt.Errorf("parse pane process-info: empty result")
 }
 
 func bytesTrim(b []byte) []byte {

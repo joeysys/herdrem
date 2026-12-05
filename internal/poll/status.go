@@ -338,34 +338,43 @@ func (p *Poller) ingest(ctx context.Context, host string, snap *herdr.Snapshot, 
 	return hostPanes
 }
 
-func (p *Poller) statusByID() map[string]string {
+// statusPaneKey is the host-qualified pane identity for status bookkeeping —
+// pane IDs are only unique per host.
+type statusPaneKey struct{ host, id string }
+
+func statusKeyFor(pane herdr.Pane) statusPaneKey {
+	return statusPaneKey{hostLabel(pane.Host), pane.PaneID}
+}
+
+func (p *Poller) statusByID() map[statusPaneKey]string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	m := make(map[string]string, len(p.latest))
+	m := make(map[statusPaneKey]string, len(p.latest))
 	for _, pane := range p.latest {
-		m[pane.PaneID] = pane.Status
+		m[statusKeyFor(pane)] = pane.Status
 	}
 	return m
 }
 
 // agentsNeedBroadcast is the event-path rule: a status string changed, or a
 // pane was created or closed. A revision-only snapshot does not broadcast.
-func agentsNeedBroadcast(before map[string]string, panes []herdr.Pane) bool {
+func agentsNeedBroadcast(before map[statusPaneKey]string, panes []herdr.Pane) bool {
 	if len(before) != len(panes) {
 		return true
 	}
-	seen := make(map[string]bool, len(panes))
+	seen := make(map[statusPaneKey]bool, len(panes))
 	for _, pane := range panes {
-		prev, ok := before[pane.PaneID]
+		k := statusKeyFor(pane)
+		prev, ok := before[k]
 		if !ok || prev != pane.Status {
 			return true
 		}
-		seen[pane.PaneID] = true
+		seen[k] = true
 	}
 	return len(seen) != len(before)
 }
 
-func (p *Poller) deliverStatusChanges(before map[string]string, panes []herdr.Pane) {
+func (p *Poller) deliverStatusChanges(before map[statusPaneKey]string, panes []herdr.Pane) {
 	p.statusMu.Lock()
 	fn := p.statusWatcher
 	p.statusMu.Unlock()
@@ -376,7 +385,7 @@ func (p *Poller) deliverStatusChanges(before map[string]string, panes []herdr.Pa
 		if panes[i].Stale {
 			continue
 		}
-		prev, ok := before[panes[i].PaneID]
+		prev, ok := before[statusKeyFor(panes[i])]
 		if !ok || prev == "" || prev == panes[i].Status {
 			continue
 		}

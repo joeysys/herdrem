@@ -228,9 +228,16 @@ func main() {
 	if wp, err := store.OpenWebPush(cfg.DataDir + "/webpush.json"); err != nil {
 		logger.Error("webpush store", "err", err)
 	} else {
-		pushNote = webpush.NewNotifier(wp, func(id string) (herdr.Pane, bool) {
+		pushNote = webpush.NewNotifier(wp, func(host, id string) (herdr.Pane, bool) {
+			if host == "" {
+				host = "local"
+			}
 			for _, pane := range poller.Snapshot() {
-				if pane.PaneID == id {
+				paneHost := pane.Host
+				if paneHost == "" {
+					paneHost = "local"
+				}
+				if paneHost == host && pane.PaneID == id {
 					return pane, true
 				}
 			}

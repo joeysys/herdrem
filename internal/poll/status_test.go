@@ -453,7 +453,7 @@ func labelOf(p *Poller, id string) string {
 }
 
 func TestAgentsNeedBroadcastIgnoresRevision(t *testing.T) {
-	before := map[string]string{"L": "working"}
+	before := map[statusPaneKey]string{statusKeyFor(herdr.Pane{PaneID: "L"}): "working"}
 	if agentsNeedBroadcast(before, []herdr.Pane{{PaneID: "L", Status: "working", Revision: 99}}) {
 		t.Fatal("revision-only change would broadcast")
 	}

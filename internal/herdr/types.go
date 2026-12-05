@@ -7,37 +7,50 @@ import "context"
 // which only exist at protocol >= 22.
 const MinProtocol = 22
 
+// AgentSessionRef is the structured session binding a backend may report for a
+// pane/agent: a provider session id ("kind":"id") or a transcript path
+// ("kind":"path"), tagged with the agent kind and its reporting source. It is
+// metadata only — the value is never trusted as an authorization source.
+type AgentSessionRef struct {
+	Agent  string `json:"agent"`
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+	Value  string `json:"value"`
+}
+
 // Pane represents a single tmux pane / agent session.
 type Pane struct {
-	PaneID                string      `json:"pane_id"`
-	Agent                 string      `json:"agent,omitempty"`
-	DisplayAgent          string      `json:"display_agent,omitempty"` // after kind_override
-	Project               string      `json:"project,omitempty"`
-	Cwd                   string      `json:"cwd,omitempty"`
-	Host                  string      `json:"host,omitempty"`
-	Status                string      `json:"status,omitempty"`
-	AgentStatus           string      `json:"agent_status,omitempty"` // herdr 0.9+ field; mapped onto Status
-	WorkspaceID           string      `json:"workspace_id,omitempty"`
-	WorkspaceLabel        string      `json:"workspace_label,omitempty"`
-	Kind                  string      `json:"kind,omitempty"` // "agent" | "shell"
-	TerminalTitle         string      `json:"terminal_title,omitempty"`
-	TerminalTitleStripped string      `json:"terminal_title_stripped,omitempty"`
-	Branch                string      `json:"branch,omitempty"`
-	Prompt                string      `json:"prompt,omitempty"`
-	Options               []string    `json:"options,omitempty"`       // approval payloads
-	OptionLabels          []string    `json:"option_labels,omitempty"` // approval display labels
-	PromptID              string      `json:"prompt_id,omitempty"`     // sha256 of the visible screen at menu parse; feature prompt-guard
-	TabID                 string      `json:"tab_id,omitempty"`
-	Label                 string      `json:"label,omitempty"`
-	TabLabel              string      `json:"tab_label,omitempty"`        // filled from the snapshot tabs[], not a herdr pane field
-	WorkspaceOrder        *int        `json:"workspace_order,omitempty"`  // herdr workspace number; nil when this poll did not see the workspace
-	WorkspaceLinked       bool        `json:"workspace_linked,omitempty"` // worktree.is_linked_worktree; false is a primary checkout
-	LastActive            int64       `json:"last_active,omitempty"`      // epoch seconds of last content change
-	Revision              int         `json:"revision,omitempty"`         // herdr pane revision (content version)
-	StateChangeSeq        int         `json:"state_change_seq,omitempty"` // herdr agent state change sequence; in 0.9+ it lives on AgentInfo and is merged onto Pane from the api snapshot
-	Stale                 bool        `json:"stale,omitempty"`            // retained from the last successful poll of a currently unreachable host
-	ValidPaths            []string    `json:"valid_paths"`                // file paths in last content that exist on disk
-	Scroll                *ScrollInfo `json:"scroll,omitempty"`           // terminal scrollback/offset info
+	PaneID                string           `json:"pane_id"`
+	TerminalID            string           `json:"terminal_id,omitempty"`
+	Agent                 string           `json:"agent,omitempty"`
+	AgentSession          *AgentSessionRef `json:"agent_session,omitempty"`
+	DisplayAgent          string           `json:"display_agent,omitempty"` // after kind_override
+	Project               string           `json:"project,omitempty"`
+	Cwd                   string           `json:"cwd,omitempty"`
+	Host                  string           `json:"host,omitempty"`
+	Status                string           `json:"status,omitempty"`
+	AgentStatus           string           `json:"agent_status,omitempty"` // herdr 0.9+ field; mapped onto Status
+	WorkspaceID           string           `json:"workspace_id,omitempty"`
+	WorkspaceLabel        string           `json:"workspace_label,omitempty"`
+	Kind                  string           `json:"kind,omitempty"` // "agent" | "shell"
+	TerminalTitle         string           `json:"terminal_title,omitempty"`
+	TerminalTitleStripped string           `json:"terminal_title_stripped,omitempty"`
+	Branch                string           `json:"branch,omitempty"`
+	Prompt                string           `json:"prompt,omitempty"`
+	Options               []string         `json:"options,omitempty"`       // approval payloads
+	OptionLabels          []string         `json:"option_labels,omitempty"` // approval display labels
+	PromptID              string           `json:"prompt_id,omitempty"`     // sha256 of the visible screen at menu parse; feature prompt-guard
+	TabID                 string           `json:"tab_id,omitempty"`
+	Label                 string           `json:"label,omitempty"`
+	TabLabel              string           `json:"tab_label,omitempty"`        // filled from the snapshot tabs[], not a herdr pane field
+	WorkspaceOrder        *int             `json:"workspace_order,omitempty"`  // herdr workspace number; nil when this poll did not see the workspace
+	WorkspaceLinked       bool             `json:"workspace_linked,omitempty"` // worktree.is_linked_worktree; false is a primary checkout
+	LastActive            int64            `json:"last_active,omitempty"`      // epoch seconds of last content change
+	Revision              int              `json:"revision,omitempty"`         // herdr pane revision (content version)
+	StateChangeSeq        int              `json:"state_change_seq,omitempty"` // herdr agent state change sequence; in 0.9+ it lives on AgentInfo and is merged onto Pane from the api snapshot
+	Stale                 bool             `json:"stale,omitempty"`            // retained from the last successful poll of a currently unreachable host
+	ValidPaths            []string         `json:"valid_paths"`                // file paths in last content that exist on disk
+	Scroll                *ScrollInfo      `json:"scroll,omitempty"`           // terminal scrollback/offset info
 }
 
 // ScrollInfo carries herdr's terminal scroll state. max_offset_from_bottom
@@ -53,15 +66,17 @@ type ScrollInfo struct {
 // `herdr agent list` (herdr 0.9+). It carries state_change_seq, which PaneInfo
 // no longer returns — the poller merges it back onto Pane by pane_id.
 type Agent struct {
-	PaneID         string `json:"pane_id"`
-	Agent          string `json:"agent,omitempty"`
-	AgentStatus    string `json:"agent_status,omitempty"`
-	StateChangeSeq int    `json:"state_change_seq,omitempty"`
-	Revision       int    `json:"revision,omitempty"`
-	WorkspaceID    string `json:"workspace_id,omitempty"`
-	TabID          string `json:"tab_id,omitempty"`
-	Cwd            string `json:"cwd,omitempty"`
-	Focused        bool   `json:"focused,omitempty"`
+	PaneID         string           `json:"pane_id"`
+	TerminalID     string           `json:"terminal_id,omitempty"`
+	Agent          string           `json:"agent,omitempty"`
+	AgentSession   *AgentSessionRef `json:"agent_session,omitempty"`
+	AgentStatus    string           `json:"agent_status,omitempty"`
+	StateChangeSeq int              `json:"state_change_seq,omitempty"`
+	Revision       int              `json:"revision,omitempty"`
+	WorkspaceID    string           `json:"workspace_id,omitempty"`
+	TabID          string           `json:"tab_id,omitempty"`
+	Cwd            string           `json:"cwd,omitempty"`
+	Focused        bool             `json:"focused,omitempty"`
 }
 
 // Tab is one entry of the tabs[] array in `herdr api snapshot` (herdr 0.9+).
@@ -213,7 +228,73 @@ type Client interface {
 	AgentStart(ctx context.Context, host, paneID, name, kind string) error
 }
 
+// AgentPrompter submits a prepared prompt to an agent pane — `agent prompt
+// PANE_ID TEXT` queues the text and Enter in order (herdr 0.9.5+).
+// SendText alone only stages the input editor: the model never receives it.
+// Optional: callers verify support and otherwise use a separately gated
+// send-text + Enter pair or fail closed.
+type AgentPrompter interface {
+	AgentPrompt(ctx context.Context, host, paneID, text string) error
+}
+
+// InstanceTarget is the expected binding, not a wire request. In particular,
+// a terminal ID outlives individual agent processes in that terminal.
+type InstanceTarget struct {
+	WorkspaceID, Cwd, CheckoutKey string
+	PaneID, TerminalID            string
+	Session                       AgentSessionRef
+}
+
+// InstancePrompter must reject a changed receiver or target, or a receiver
+// that is no longer ready, before writing anything. A resumed conversation
+// is not proof of the same live receiver. Herdr 0.9.5's CLIClient deliberately
+// does not implement this interface: agent.prompt only orders PTY writes.
+type InstancePrompter interface {
+	SupportsInstancePrompt(host, agent string) bool
+	PromptInstance(ctx context.Context, host string, target InstanceTarget, text string) error
+}
+
+// ArgsStarter is an optional Client extension that forwards extra agent
+// argv after `--` (e.g. `--session-id <uuid>` for controlled local launches).
+// Implemented by *CLIClient. Callers must only pass server-generated args —
+// never arbitrary user input.
+type ArgsStarter interface {
+	AgentStartWithArgs(ctx context.Context, host, paneID, name, kind string, args []string) error
+}
+
 // PaneRouter resolves which host a pane lives on, for command routing.
 type PaneRouter interface {
 	RemoteForPane(paneID string) string
+}
+
+// TextReader is an optional Client extension for plain-text pane reads using
+// `--format text` and `--source <visible|recent-unwrapped>` (herdr >= 0.9.5).
+type TextReader interface {
+	ReadPaneText(ctx context.Context, host, paneID, source string, lines int) (string, error)
+}
+
+// PaneProcessInfoProcess is one foreground process entry reported by
+// `herdr pane process-info`.
+type PaneProcessInfoProcess struct {
+	PID     int      `json:"pid"`
+	Name    string   `json:"name"`
+	Argv0   string   `json:"argv0,omitempty"`
+	Argv    []string `json:"argv,omitempty"`
+	Cmdline string   `json:"cmdline,omitempty"`
+	Cwd     string   `json:"cwd,omitempty"`
+}
+
+// PaneProcessInfo is the parsed payload of `herdr pane process-info`.
+type PaneProcessInfo struct {
+	PaneID                   string                   `json:"pane_id"`
+	ShellPID                 int                      `json:"shell_pid,omitempty"`
+	ForegroundProcessGroupID int                      `json:"foreground_process_group_id,omitempty"`
+	ForegroundProcesses      []PaneProcessInfoProcess `json:"foreground_processes,omitempty"`
+	TTY                      string                   `json:"tty,omitempty"`
+}
+
+// PaneProcessInspector is an optional Client extension for querying live
+// process ownership of a pane via `herdr pane process-info`.
+type PaneProcessInspector interface {
+	PaneProcessInfo(ctx context.Context, host, paneID string) (PaneProcessInfo, error)
 }

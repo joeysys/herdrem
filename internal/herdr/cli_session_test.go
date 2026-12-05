@@ -132,3 +132,53 @@ func TestMoveWorkspaceDialsLocalSocket(t *testing.T) {
 		t.Fatal("timed out waiting for socket rpc")
 	}
 }
+
+func TestTaskAgentStartWithArgsArgv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake requires POSIX")
+	}
+	dir := t.TempDir()
+	argv := filepath.Join(dir, "argv")
+	bin := filepath.Join(dir, "herdr")
+	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$HERDR_ARGV_FILE\"\nexit 0\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERDR_ARGV_FILE", argv)
+	c, err := NewCLIClient(bin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.AgentStartWithArgs(ctx, "", "pane-9", "agent-1", "claude", []string{"--session-id", "11111111-2222-4333-8444-555555555555"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimRight(string(body), "\n"), "\n")
+	want := []string{"agent", "start", "agent-1", "--kind", "claude", "--pane", "pane-9", "--timeout", "45000", "--", "--session-id", "11111111-2222-4333-8444-555555555555"}
+	if len(got) != len(want) {
+		t.Fatalf("argv = %q", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("argv = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestParsePaneProcessInfo(t *testing.T) {
+	info, err := parsePaneProcessInfo([]byte(`{"id":"p1","result":{"type":"pane_process_info","process_info":{"pane_id":"w1:p2","shell_pid":4242,"foreground_process_group_id":4243,"tty":"/dev/pts/9","foreground_processes":[{"pid":4243,"name":"claude"}]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.PaneID != "w1:p2" || info.ShellPID != 4242 || info.ForegroundProcessGroupID != 4243 || info.TTY != "/dev/pts/9" || len(info.ForegroundProcesses) != 1 {
+		t.Fatalf("info = %+v", info)
+	}
+	if _, err := parsePaneProcessInfo([]byte(`{"id":"p2","error":{"code":"not_found","message":"pane not found"}}`)); err == nil || !strings.Contains(err.Error(), "pane not found") {
+		t.Fatalf("expected error, got %v", err)
+	}
+}

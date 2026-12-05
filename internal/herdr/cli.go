@@ -111,12 +111,13 @@ func (c *CLIClient) execTimeout(ctx context.Context, timeout time.Duration, host
 	return stdout.Bytes(), nil
 }
 
-// redactArgs hides the positional text of `pane send-text`. herdr 0.9.3 has
-// no other send form, so a failed command's error must not keep the secret.
+// redactArgs hides the positional text of `pane send-text` and `agent
+// prompt` — a failed command's error must never keep the prompt.
 func redactArgs(args []string) []string {
 	out := append([]string(nil), args...)
 	for i := 0; i+3 < len(out); i++ {
-		if out[i] == "pane" && out[i+1] == "send-text" {
+		if (out[i] == "pane" && out[i+1] == "send-text") ||
+			(out[i] == "agent" && out[i+1] == "prompt") {
 			out[i+3] = "<redacted>"
 			return out
 		}
@@ -311,6 +312,23 @@ func (c *CLIClient) ReadPane(ctx context.Context, host, paneID string, lines int
 	return string(out), nil
 }
 
+// ReadPaneText returns plain-text pane content using `--format text` and an
+// optional `--source` (e.g. "visible", "recent-unwrapped") on herdr >= 0.9.5.
+func (c *CLIClient) ReadPaneText(ctx context.Context, host, paneID, source string, lines int) (string, error) {
+	if lines <= 0 {
+		lines = 30
+	}
+	args := []string{"pane", "read", paneID, "--lines", fmt.Sprintf("%d", lines), "--format", "text"}
+	if source != "" {
+		args = append(args, "--source", source)
+	}
+	out, err := c.exec(ctx, host, args...)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
 // SendText sends raw text to a pane.
 // herdr's subcommand is `send-text` with positional PANE_ID and TEXT args
 // (no `--text` flag, no `send` subcommand).
@@ -322,6 +340,14 @@ func (c *CLIClient) SendText(ctx context.Context, host, paneID, text string) err
 // SendKeys sends key sequences to a pane.
 func (c *CLIClient) SendKeys(ctx context.Context, host, paneID, keys string) error {
 	_, err := c.exec(ctx, host, "pane", "send-keys", paneID, keys)
+	return err
+}
+
+// AgentPrompt submits a prompt to an agent pane: `agent prompt PANE_ID TEXT`
+// pastes AND submits in one operation (herdr 0.9.5+). It carries no --wait
+// flag; the caller observes the turn through the normal inspect/report paths.
+func (c *CLIClient) AgentPrompt(ctx context.Context, host, paneID, text string) error {
+	_, err := c.exec(ctx, host, "agent", "prompt", paneID, text)
 	return err
 }
 

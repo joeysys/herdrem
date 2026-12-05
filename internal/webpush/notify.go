@@ -42,10 +42,24 @@ type note struct {
 	PaneID string `json:"paneId,omitempty"`
 }
 
+// pushPaneKey is the host-qualified pane identity used for pending timers and
+// run-duration bookkeeping — pane IDs are only unique per host.
+type pushPaneKey struct {
+	host, id string
+}
+
+// pushKeyFor normalizes an empty host to the local pane set.
+func pushKeyFor(host, id string) pushPaneKey {
+	if host == "" {
+		host = "local"
+	}
+	return pushPaneKey{host, id}
+}
+
 // Notifier sends Web Push from confirmed status transitions.
 type Notifier struct {
 	store       *store.WebPushStore
-	lookup      func(id string) (herdr.Pane, bool)
+	lookup      func(host, id string) (herdr.Pane, bool)
 	logger      *slog.Logger
 	client      *http.Client
 	proxied     bool // posts go through a proxy; dialPush IP checks do not apply
@@ -54,12 +68,13 @@ type Notifier struct {
 	now         func() time.Time
 
 	mu    sync.Mutex
-	since map[string]time.Time
-	gen   map[string]uint64
+	since map[pushPaneKey]time.Time
+	gen   map[pushPaneKey]uint64
 }
 
-// NewNotifier builds a sender. lookup reports the latest snapshot of a pane.
-func NewNotifier(st *store.WebPushStore, lookup func(string) (herdr.Pane, bool), logger *slog.Logger) *Notifier {
+// NewNotifier builds a sender. lookup reports the latest snapshot of a pane on
+// the given normalized host.
+func NewNotifier(st *store.WebPushStore, lookup func(host, id string) (herdr.Pane, bool), logger *slog.Logger) *Notifier {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -71,8 +86,8 @@ func NewNotifier(st *store.WebPushStore, lookup func(string) (herdr.Pane, bool),
 		delay:       ConfirmDelay,
 		postTimeout: 20 * time.Second,
 		now:         time.Now,
-		since:       make(map[string]time.Time),
-		gen:         make(map[string]uint64),
+		since:       make(map[pushPaneKey]time.Time),
+		gen:         make(map[pushPaneKey]uint64),
 	}
 }
 
@@ -86,7 +101,8 @@ func (n *Notifier) OnTransition(pane herdr.Pane, from, to string) {
 	if n == nil || n.store == nil || !n.store.Enabled() || pane.PaneID == "" {
 		return
 	}
-	kind, ran, known, gen := n.observe(pane.PaneID, from, to)
+	key := pushKeyFor(pane.Host, pane.PaneID)
+	kind, ran, known, gen := n.observe(key, from, to)
 	if kind == "" {
 		return
 	}
@@ -95,32 +111,32 @@ func (n *Notifier) OnTransition(pane herdr.Pane, from, to string) {
 		delay = ConfirmDelay
 	}
 	time.AfterFunc(delay, func() {
-		n.fire(pane.PaneID, kind, gen, ran, known)
+		n.fire(key, kind, gen, ran, known)
 	})
 }
 
-func (n *Notifier) observe(id, from, to string) (kind string, ran time.Duration, known bool, gen uint64) {
+func (n *Notifier) observe(key pushPaneKey, from, to string) (kind string, ran time.Duration, known bool, gen uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	// blocked→working is the same round resuming after an approval. Resetting
 	// the clock there makes a long task look short, so done=long never fires.
 	if working(to) && !working(from) && !blocked(from) {
-		n.since[id] = n.clock()
+		n.since[key] = n.clock()
 	}
 	if enteredBlocked(from, to) {
 		kind = "blocked"
 	} else if roundEnded(from, to) {
 		kind = "done"
-		start, ok := n.since[id]
+		start, ok := n.since[key]
 		if ok && !start.IsZero() {
 			known = true
 			ran = n.clock().Sub(start)
 		}
-		delete(n.since, id)
+		delete(n.since, key)
 	}
 	if kind != "" {
-		n.gen[id]++
-		gen = n.gen[id]
+		n.gen[key]++
+		gen = n.gen[key]
 	}
 	return kind, ran, known, gen
 }
@@ -132,9 +148,9 @@ func (n *Notifier) clock() time.Time {
 	return time.Now()
 }
 
-func (n *Notifier) fire(id, kind string, gen uint64, ran time.Duration, known bool) {
+func (n *Notifier) fire(key pushPaneKey, kind string, gen uint64, ran time.Duration, known bool) {
 	n.mu.Lock()
-	if n.gen[id] != gen {
+	if n.gen[key] != gen {
 		n.mu.Unlock()
 		return
 	}
@@ -142,8 +158,8 @@ func (n *Notifier) fire(id, kind string, gen uint64, ran time.Duration, known bo
 	if n.store == nil || !n.store.Enabled() || n.lookup == nil {
 		return
 	}
-	pane, ok := n.lookup(id)
-	if !ok {
+	pane, ok := n.lookup(key.host, key.id)
+	if !ok || pane.PaneID != key.id || pushKeyFor(pane.Host, pane.PaneID) != key {
 		return
 	}
 	switch kind {

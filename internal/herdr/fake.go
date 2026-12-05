@@ -36,6 +36,8 @@ type FakeClient struct {
 	RemoveErr       error
 	WorktreeErr     error
 	AgentStartErr   error
+	ProcessInfos    map[string]PaneProcessInfo
+	ProcessInfoErr  error
 }
 
 func (f *FakeClient) Alive(ctx context.Context, host string) (bool, error) {
@@ -73,7 +75,9 @@ func (f *FakeClient) Snapshot(ctx context.Context, host string) (*Snapshot, erro
 		if p.Kind == "agent" || p.Agent != "" {
 			agents = append(agents, Agent{
 				PaneID:         p.PaneID,
+				TerminalID:     p.TerminalID,
 				Agent:          p.Agent,
+				AgentSession:   p.AgentSession,
 				AgentStatus:    p.AgentStatus,
 				StateChangeSeq: p.StateChangeSeq,
 				Revision:       p.Revision,
@@ -94,6 +98,13 @@ func (f *FakeClient) ServerStatus(ctx context.Context, host string) (StatusServe
 func (f *FakeClient) ReadPane(ctx context.Context, host, paneID string, lines int) (string, error) {
 	if f.ReadContent != "" {
 		return f.ReadContent, nil
+	}
+	return "$ echo hello\nhello\n$ ", nil
+}
+
+func (f *FakeClient) ReadPaneText(ctx context.Context, host, paneID, source string, lines int) (string, error) {
+	if f.ReadContent != "" {
+		return StripANSI(f.ReadContent), nil
 	}
 	return "$ echo hello\nhello\n$ ", nil
 }
@@ -271,4 +282,34 @@ func (f *FakeClient) AgentStart(ctx context.Context, host, paneID, name, kind st
 	err := f.AgentStartErr
 	f.lastSentTextMu.Unlock()
 	return err
+}
+
+func (f *FakeClient) PaneProcessInfo(ctx context.Context, host, paneID string) (PaneProcessInfo, error) {
+	f.lastSentTextMu.RLock()
+	defer f.lastSentTextMu.RUnlock()
+	if f.ProcessInfoErr != nil {
+		return PaneProcessInfo{}, f.ProcessInfoErr
+	}
+	if info, ok := f.ProcessInfos[paneID]; ok {
+		return info, nil
+	}
+	return PaneProcessInfo{PaneID: paneID}, nil
+}
+
+// FakePromptClient wraps FakeClient with an AgentPrompter implementation so
+// tests can exercise the submitted-prompt path; plain FakeClient deliberately
+// lacks it so the verified send-text+Enter fallback stays testable.
+type FakePromptClient struct {
+	*FakeClient
+	AgentPromptCalls int
+	LastPrompt       string
+	// AgentPromptErr, when set, is returned from AgentPrompt after recording.
+	AgentPromptErr error
+}
+
+// AgentPrompt records a submitted prompt.
+func (f *FakePromptClient) AgentPrompt(ctx context.Context, host, paneID, text string) error {
+	f.AgentPromptCalls++
+	f.LastPrompt = text
+	return f.AgentPromptErr
 }
