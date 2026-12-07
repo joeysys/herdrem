@@ -133,10 +133,12 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HERDREM_BIND=127.0.0.1
 
 # Hardening
+# Keep PrivateTmp and ProtectKernelTunables off in this per-user unit:
+# systemd --user implements them via an implicit single-UID PrivateUsers=
+# namespace where root (uid 0) is unmapped, breaking OpenSSH Include ownership
+# checks (/etc/ssh/ssh_config.d/*) and local agent delegation /proc checks.
+# ProtectControlGroups is only supported for system services.
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectKernelTunables=true
-ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
@@ -467,11 +469,27 @@ is_stock_unit() {
         "$candidate"
 }
 
+legacy_stock_unit() {
+    # Previous stock unit before removing PrivateTmp/ProtectKernelTunables/
+    # ProtectControlGroups from the per-user service template.
+    is_stock_unit "$service_source" | awk '
+        $0 == "NoNewPrivileges=true" {
+            print
+            print "PrivateTmp=true"
+            print "ProtectKernelTunables=true"
+            print "ProtectControlGroups=true"
+            next
+        }
+        { print }
+    '
+}
+
 temp_unit="$(mktemp "${unit_dir}/.herdrem.service.XXXXXX")"
 render_unit "$temp_unit"
 if [[ ! -e "$unit_file" ]]; then
     install -m 0644 "$temp_unit" "$unit_file"
-elif is_stock_unit "$unit_file" | cmp -s - <(is_stock_unit "$service_source"); then
+elif is_stock_unit "$unit_file" | cmp -s - <(is_stock_unit "$service_source") ||
+     is_stock_unit "$unit_file" | cmp -s - <(legacy_stock_unit); then
     install -m 0644 "$temp_unit" "$unit_file"
 else
     log "keeping existing customized unit at $unit_file"

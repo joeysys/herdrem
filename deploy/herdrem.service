@@ -29,10 +29,12 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HERDREM_BIND=127.0.0.1
 
 # Hardening
+# Keep PrivateTmp and ProtectKernelTunables off in this per-user unit:
+# systemd --user implements them via an implicit single-UID PrivateUsers=
+# namespace where root (uid 0) is unmapped, breaking OpenSSH Include ownership
+# checks (/etc/ssh/ssh_config.d/*) and local agent delegation /proc checks.
+# ProtectControlGroups is only supported for system services.
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectKernelTunables=true
-ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
