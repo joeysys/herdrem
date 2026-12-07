@@ -210,6 +210,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/upload", s.handleUpload)
 	mux.HandleFunc("/preview/", s.handleFilePreview)
 	mux.HandleFunc("/preview-open/", s.handleFilePreview)
+	mux.HandleFunc("/preview-tab", s.handlePreviewTab)
+	mux.HandleFunc("/preview-tab.js", s.handlePreviewTabJS)
 	mux.HandleFunc("/preview-auth", s.handlePreviewAuth)
 	mux.HandleFunc("/session-auth", s.handleSessionAuth)
 	mux.HandleFunc("/session-logout", s.handleSessionLogout)
@@ -231,7 +233,7 @@ func (s *Server) Routes() http.Handler {
 			s.handleTunnelGateByHost(w, r)
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, "/preview/") {
+		if !strings.HasPrefix(r.URL.Path, "/preview/") && !strings.HasPrefix(r.URL.Path, "/preview-open/") {
 			w.Header().Set("Content-Security-Policy", spaCSP)
 		}
 		mux.ServeHTTP(w, r)
@@ -1127,7 +1129,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		hello.Features = append(hello.Features, "tunnel-direct")
 	}
 	if s.files != nil {
-		hello.Features = append(hello.Features, "file-upload", "preview-run", "preview-open", "git-blame")
+		hello.Features = append(hello.Features, "file-upload", "preview-run", "preview-open", "preview-tab", "git-blame")
 	}
 	if s.svc != nil && s.svc.HasHistory() {
 		hello.Features = append(hello.Features, "input-history")

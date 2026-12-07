@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,38 @@ import (
 )
 
 var tryCFRegex = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
+
+// extractQuickTunnelURL returns the public quick-tunnel origin announced by
+// cloudflared on stderr, ignoring Cloudflare's own API endpoint (e.g.
+// `Post "https://api.trycloudflare.com/tunnel": ...` in error logs).
+func extractQuickTunnelURL(line string) string {
+	for _, span := range tryCFRegex.FindAllStringIndex(line, -1) {
+		url := line[span[0]:span[1]]
+		if strings.EqualFold(url, "https://api.trycloudflare.com") {
+			continue
+		}
+		if span[1] < len(line) && line[span[1]] == '/' {
+			continue
+		}
+		return url
+	}
+	return ""
+}
+
+func isCloudflaredErrLine(line string) bool {
+	return strings.Contains(line, " ERR ") ||
+		strings.Contains(line, " FTL ") ||
+		strings.Contains(strings.ToLower(line), "failed to request quick tunnel")
+}
+
+func trimCloudflaredLine(line string) string {
+	s := strings.TrimSpace(line)
+	const maxLen = 300
+	if len(s) > maxLen {
+		return s[:maxLen] + "…"
+	}
+	return s
+}
 
 // TunnelItem represents one managed cloudflared tunnel process.
 type TunnelItem struct {
@@ -351,9 +384,25 @@ func (ts *TunnelService) startTunnel(
 
 func (ts *TunnelService) monitorTunnelStderr(id string, item *TunnelItem, stderr io.ReadCloser) {
 	scanner := bufio.NewScanner(stderr)
+	const maxRecentLines = 8
+	recent := make([]string, 0, maxRecentLines)
+	var lastErrLine string
 	for scanner.Scan() {
 		line := scanner.Text()
-		if url := tryCFRegex.FindString(line); url != "" {
+		trimmed := trimCloudflaredLine(line)
+		if trimmed != "" {
+			if len(recent) >= maxRecentLines {
+				copy(recent, recent[1:])
+				recent[maxRecentLines-1] = trimmed
+			} else {
+				recent = append(recent, trimmed)
+			}
+			if isCloudflaredErrLine(trimmed) {
+				lastErrLine = trimmed
+				ts.logger.Warn("cloudflared stderr", "id", id, "line", trimmed)
+			}
+		}
+		if url := extractQuickTunnelURL(line); url != "" {
 			var updateInfo *protocol.TunnelInfo
 			ts.mu.Lock()
 			item, ok := ts.tunnels[id]
@@ -378,18 +427,34 @@ func (ts *TunnelService) monitorTunnelStderr(id string, item *TunnelItem, stderr
 	waitErr := item.cmd.Wait()
 	close(item.waited)
 
+	detail := lastErrLine
+	if detail == "" && len(recent) > 0 {
+		detail = recent[len(recent)-1]
+	}
+
 	var updateInfo *protocol.TunnelInfo
 	ts.mu.Lock()
 	if cur, ok := ts.tunnels[id]; ok {
 		if cur.Info.Status == "starting" || cur.Info.Status == "active" {
 			cur.Info.Status = "error"
 			if cur.Info.Error == "" {
-				if waitErr != nil {
+				switch {
+				case waitErr != nil && detail != "":
+					cur.Info.Error = fmt.Sprintf("cloudflared exited (%v): %s", waitErr, detail)
+				case waitErr != nil:
 					cur.Info.Error = fmt.Sprintf("cloudflared process exited unexpectedly: %v", waitErr)
-				} else {
+				case detail != "":
+					cur.Info.Error = fmt.Sprintf("cloudflared process exited unexpectedly: %s", detail)
+				default:
 					cur.Info.Error = "cloudflared process exited unexpectedly"
 				}
 			}
+			ts.logger.Error("cloudflared tunnel exited unexpectedly",
+				"id", id,
+				"port", cur.Info.Port,
+				"file", cur.Info.FilePath,
+				"err", waitErr,
+				"stderr", strings.Join(recent, " | "))
 			infoCopy := cur.Info
 			updateInfo = &infoCopy
 		}

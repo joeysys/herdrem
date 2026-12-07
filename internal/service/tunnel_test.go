@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -347,5 +349,110 @@ func TestConcurrentCreateFileTunnelDeduplication(t *testing.T) {
 		}
 		_ = svc.CloseTunnel(firstID)
 	}
+}
+
+func TestExtractQuickTunnelURLIgnoresAPIEndpoint(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{
+			line: `2026-12-07T01:14:04Z ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": context deadline exceeded`,
+			want: "",
+		},
+		{
+			line: `https://api.trycloudflare.com`,
+			want: "",
+		},
+		{
+			line: `2026-12-07T01:17:12Z INF |  https://managing-referred-publishing-starring.trycloudflare.com  |`,
+			want: "https://managing-referred-publishing-starring.trycloudflare.com",
+		},
+		{
+			line: `https://fake-tunnel.trycloudflare.com`,
+			want: "https://fake-tunnel.trycloudflare.com",
+		},
+	}
+	for _, tc := range cases {
+		if got := extractQuickTunnelURL(tc.line); got != tc.want {
+			t.Errorf("extractQuickTunnelURL(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
+func TestTunnelFailureIgnoresAPIURLAndLogsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake cloudflared not supported on Windows")
+	}
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "cloudflared")
+	script := "#!/bin/sh\n" +
+		"echo '2026-12-07T01:14:04Z INF Requesting new quick Tunnel on trycloudflare.com...' >&2\n" +
+		"echo '2026-12-07T01:14:04Z ERR failed to request quick Tunnel: Post \"https://api.trycloudflare.com/tunnel\": i/o timeout' >&2\n" +
+		"exit 1\n"
+	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	originalPath := os.Getenv("PATH")
+	t.Cleanup(func() { os.Setenv("PATH", originalPath) })
+	os.Setenv("PATH", dir+":"+originalPath)
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, buf: &logBuf}, nil))
+
+	updates := make(chan protocol.TunnelInfo, 8)
+	svc := NewTunnelService(8080, func(info protocol.TunnelInfo) {
+		updates <- info
+	}, logger)
+
+	info, err := svc.CreateTunnel(5173, "token_gate", "12345678")
+	if err != nil {
+		t.Fatalf("CreateTunnel: %v", err)
+	}
+
+	var sawActive, sawError bool
+	var errMsg string
+	deadline := time.After(3 * time.Second)
+	for !sawError {
+		select {
+		case u := <-updates:
+			if u.ID != info.ID {
+				continue
+			}
+			if u.Status == "active" || strings.Contains(u.PublicURL, "api.trycloudflare.com") {
+				sawActive = true
+			}
+			if u.Status == "error" {
+				sawError = true
+				errMsg = u.Error
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for cloudflared failure update")
+		}
+	}
+	if sawActive {
+		t.Fatal("tunnel must never report active or api.trycloudflare.com on quick-tunnel API error")
+	}
+	if !strings.Contains(errMsg, "i/o timeout") || !strings.Contains(errMsg, "failed to request quick Tunnel") {
+		t.Fatalf("expected stderr detail in tunnel error, got %q", errMsg)
+	}
+	logMu.Lock()
+	logged := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logged, "cloudflared tunnel exited unexpectedly") || !strings.Contains(logged, "i/o timeout") {
+		t.Fatalf("expected cloudflared stderr failure logged, got %q", logged)
+	}
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
 

@@ -1090,7 +1090,61 @@ describe('FilePreview capability freshness and authorization lifecycle', () => {
     const iframe = wrapper.find('iframe')
     expect(iframe.attributes('src')).toContain('run=1')
     expect(iframe.attributes('src')).not.toContain('/preview-open/')
+    expect(new URL(iframe.attributes('src')!).pathname).not.toContain('//')
+    const newTabHref = wrapper.find('a[target="_blank"]').attributes('href')!
+    expect(newTabHref).toContain('/preview-open/run-x/')
+    expect(new URL(newTabHref).pathname).not.toContain('//')
     wrapper.unmount()
+  })
+
+  it('routes unauthorized new tabs to /preview-tab when supported and updates hints after Run scripts', async () => {
+    const conn = (await import('../../stores/connection')).useConnectionStore()
+    conn.features = ['preview-run', 'preview-open', 'preview-tab']
+    vi.mocked(globalThis.fetch).mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ capability: 'cap-x', run_capability: 'run-x' }), { status: 200 }),
+      ),
+    )
+
+    // 1. Scripted HTML before Run scripts → /preview-tab with clear "(no JS)" label & banner hint
+    const wrapper = await openFile()
+    const tip = wrapper.find('.fp-sandbox-tip')
+    expect(tip.text()).toContain('including "Open in new tab"')
+    expect(tip.text()).toContain('enable scripts inside the new tab')
+    const link = tip.find('a[target="_blank"]')
+    expect(link.text()).toContain('Open in new tab (no JS)')
+    const tabUrl = new URL(link.attributes('href')!)
+    expect(tabUrl.pathname).toBe('/preview-tab')
+    expect(tabUrl.searchParams.get('host')).toBe('local')
+    expect(tabUrl.searchParams.get('path')).toBe('/workspace/site/index.html')
+    expect(tabUrl.searchParams.get('mode')).toBeNull()
+
+    // After clicking Run scripts → live enabled notice + direct /preview-open/ link
+    await wrapper.find('button[aria-label="Run scripts"]').trigger('click')
+    await flushPromises()
+    expect(tip.text()).toContain('Scripts are enabled on an isolated origin')
+    expect(link.text()).toContain('Open in new tab')
+    expect(link.text()).not.toContain('no JS')
+    expect(link.attributes('href')).toContain('/preview-open/run-x/')
+    wrapper.unmount()
+
+    // 2. Script-less HTML with remote resources → /preview-tab?mode=remote & "(sandboxed)" label
+    const remoteWrap = await openFile('<link rel="stylesheet" href="https://cdn.example/a.css"><h1>hi</h1>')
+    const remoteLink = remoteWrap.find('.fp-sandbox-tip a[target="_blank"]')
+    expect(remoteLink.text()).toContain('Open in new tab (sandboxed)')
+    const remoteUrl = new URL(remoteLink.attributes('href')!)
+    expect(remoteUrl.pathname).toBe('/preview-tab')
+    expect(remoteUrl.searchParams.get('mode')).toBe('remote')
+    remoteWrap.unmount()
+
+    // 3. Plain static HTML (no scripts, no remote resources) → direct /preview/ URL
+    const plainWrap = await openFile('<h1>plain static</h1>')
+    const plainLink = plainWrap.find('.fp-sandbox-tip a[target="_blank"]')
+    expect(plainLink.text()).toContain('Open in new tab')
+    expect(plainLink.text()).not.toContain('no JS')
+    expect(plainLink.attributes('href')).toContain('/preview/cap-x/')
+    expect(plainLink.attributes('href')).not.toContain('/preview-tab')
+    plainWrap.unmount()
   })
 
   it('selects lines on click, extends with Shift+click, and clears when file changes', async () => {

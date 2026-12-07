@@ -364,7 +364,7 @@ function buildPreviewUrl(capability: string, route = 'preview') {
   if (!preview.value?.path) return ''
   const base = relayHttpBase(conn.url)
   const encodedHost = btoa(preview.value.host || 'local').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-  const encodedPath = preview.value.path.split('/').map(encodeURIComponent).join('/')
+  const encodedPath = preview.value.path.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/')
   const cap = capability ? `${capability}/` : ''
   return `${base}/${route}/${cap}${encodedHost}/${encodedPath}`
 }
@@ -687,12 +687,40 @@ const openUrl = computed(() => {
   return buildPreviewUrl(runCapability.value, 'preview-open')
 })
 // Gated by explicit user authorization: scripts are disabled by default.
-// Both the in-app iframe and the new tab link stay on the static sandbox
-// (previewUrl) until the user explicitly authorizes execution via "▶ Run scripts".
+// When the relay supports /preview-tab, unauthorized new tabs open the same-origin
+// sandboxed shell so the user can enable scripts directly inside that tab; older
+// relays fall back to the static previewUrl. Once authorized via "▶ Run scripts",
+// the new tab links straight to the isolated-origin authorizedUrl.
+const canPreviewTab = computed(() =>
+  conn.hasFeature('preview-tab') && !isCrossOrigin.value && canRun.value && needsAuthorization.value,
+)
+const previewTabUrl = computed(() => {
+  if (!canPreviewTab.value || !preview.value?.path) return ''
+  const base = relayHttpBase(conn.url)
+  const params = new URLSearchParams({
+    host: preview.value.host || 'local',
+    path: preview.value.path,
+  })
+  if (!hasScripts.value && hasRemoteResources.value) params.set('mode', 'remote')
+  return `${base}/preview-tab?${params.toString()}`
+})
 const authorizedUrl = computed(() => openUrl.value || runUrl.value)
-const newTabUrl = computed(() => (runScripts.value ? authorizedUrl.value : previewUrl.value))
+const newTabUrl = computed(() => {
+  if (runScripts.value) return authorizedUrl.value
+  if (previewTabUrl.value) return previewTabUrl.value
+  return previewUrl.value
+})
+const newTabLabel = computed(() => {
+  if (!needsAuthorization.value || runScripts.value) return 'Open in new tab'
+  return hasScripts.value ? 'Open in new tab (no JS)' : 'Open in new tab (sandboxed)'
+})
 const newTabTitle = computed(() => {
   if (!runScripts.value) {
+    if (previewTabUrl.value) {
+      return hasScripts.value
+        ? 'Open HTML in a new tab (still sandboxed — enable scripts in the new tab or click Run scripts first)'
+        : 'Open HTML in a new tab (still sandboxed — enable remote resources in the new tab or click Load remote resources first)'
+    }
     return 'Open HTML in a new tab (still sandboxed — no JavaScript)'
   }
   if (openUrl.value) return 'Open in new tab — scripts and remote resources run on an isolated origin'
@@ -724,6 +752,7 @@ async function toggleRun() {
 // Near expiry it steers a placeholder tab opened inside the gesture —
 // awaiting /preview-auth before window.open would trip popup blockers.
 async function openInNewTab(ev: MouseEvent) {
+  if (!runScripts.value && previewTabUrl.value) return
   if (authReady.value && capabilityMintedAt && Date.now() - capabilityMintedAt < CAP_REFRESH_MS) return
   ev.preventDefault()
   haptic()
@@ -1128,7 +1157,7 @@ function fmtSize(bytes: number): string {
               :title="newTabTitle"
               aria-label="Open HTML in a new tab"
               @click="openInNewTab($event); closeMenu()"
-            ><TermIcon name="external" />Open in new tab</a>
+            ><TermIcon name="external" />{{ newTabLabel }}</a>
             <button
               v-if="conn.hasFeature('tunnels')"
               type="button"
@@ -1210,18 +1239,25 @@ function fmtSize(bytes: number): string {
           <div v-if="needsAuthorization && !tipDismissed" class="fp-tip-msg">
             <span class="fp-tip-icon">ℹ</span>
             <span class="fp-tip-text">
-              <template v-if="hasScripts">Preview is sandboxed — JavaScript is disabled by default.</template>
-              <template v-else>Preview is sandboxed — remote styles and images are blocked.</template>
-              <template v-if="canRun">
-                Click "▶ {{ runLabel }}" to authorize<template v-if="openUrl"> scripts here, and scripts + remote resources in a new tab</template><template v-else> execution here or in a new tab</template> — on an isolated origin.
-                The top-right corner has the same actions.
+              <template v-if="runScripts">
+                <template v-if="hasScripts">Scripts are enabled on an isolated origin — "Open in new tab" will also run scripts.</template>
+                <template v-else>Remote resources are enabled on an isolated origin — "Open in new tab" will also load them.</template>
               </template>
-              <template v-else> Use the button below to open it in a new tab (still sandboxed). The top-right corner has the same action.</template>
+              <template v-else>
+                <template v-if="hasScripts">Preview is sandboxed — JavaScript is disabled by default (including "Open in new tab").</template>
+                <template v-else>Preview is sandboxed — remote styles and images are blocked by default (including "Open in new tab").</template>
+                <template v-if="canRun">
+                  Click "▶ {{ runLabel }}" to authorize<template v-if="openUrl"> scripts here, and scripts + remote resources in a new tab</template><template v-else> execution here or in a new tab</template> — on an isolated origin.
+                  <template v-if="previewTabUrl"> You can also enable scripts inside the new tab.</template>
+                  The top-right corner has the same actions.
+                </template>
+                <template v-else> Use the button below to open it in a new tab (still sandboxed). The top-right corner has the same action.</template>
+              </template>
             </span>
             <button type="button" class="fp-tip-close" aria-label="Dismiss preview notice" title="Dismiss" @click="tipDismissed = true">×</button>
           </div>
           <div v-if="!tipDismissed || !needsAuthorization || tunnelLive" class="fp-tip-actions">
-            <a v-if="newTabUrl && (!tipDismissed || !needsAuthorization)" :href="newTabUrl" target="_blank" rel="noopener noreferrer" class="fp-tip-btn" :title="newTabTitle" @click="openInNewTab">Open in new tab ↗</a>
+            <a v-if="newTabUrl && (!tipDismissed || !needsAuthorization)" :href="newTabUrl" target="_blank" rel="noopener noreferrer" class="fp-tip-btn" :title="newTabTitle" @click="openInNewTab">{{ newTabLabel }} ↗</a>
             <button
               v-if="needsAuthorization && canRun && !tipDismissed"
               type="button"

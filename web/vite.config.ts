@@ -60,7 +60,7 @@ export default defineConfig(({ mode }) => {
         // notificationclick handling lives in public/sw-notify.js
         workbox: {
           importScripts: ['sw-notify.js'],
-          navigateFallbackDenylist: [/^\/preview\//, /^\/preview-open\//, /^\/api\//, /^\/file/, /^\/ws/, /^\/healthz/],
+          navigateFallbackDenylist: [/^\/preview\//, /^\/preview-open\//, /^\/preview-tab(?:\.js)?(?:$|[/?])/, /^\/api\//, /^\/file/, /^\/ws/, /^\/healthz/],
         },
         manifest: {
           name: pwaName,
@@ -90,6 +90,8 @@ export default defineConfig(({ mode }) => {
         '/api': 'http://localhost:8766',
         '/preview': 'http://localhost:8766',
         '/preview-open': 'http://localhost:8766',
+        '/preview-tab': 'http://localhost:8766',
+        '/preview-tab.js': 'http://localhost:8766',
         '/preview-auth': 'http://localhost:8766',
       },
     },

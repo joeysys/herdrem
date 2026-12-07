@@ -489,3 +489,106 @@ func TestFilePreviewOpenModeTokenless(t *testing.T) {
 		t.Fatalf("tokenless open CSP = %q, must never allow same-origin", csp)
 	}
 }
+
+func TestPreviewOpenRouteExcludesSPACSP(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>x</h1>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := service.NewFileService(func(string) []string { return []string{dir} }, nil)
+	s := &Server{
+		cfg:         config.Config{Token: "secret"},
+		files:       files,
+		previewCaps: make(map[string]previewCapability),
+	}
+	handler := s.Routes()
+	scoped, err := s.issuePreviewCapability("local", "192.0.2.1", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHost := base64.RawURLEncoding.EncodeToString([]byte("local"))
+	cleanPath := strings.TrimPrefix(filepath.Join(dir, "index.html"), "/")
+
+	// 1. Clean path hits /preview-open/ directly with 200 OK (no 307 redirect) and open CSP.
+	r := httptest.NewRequest("GET", "/preview-open/"+scoped+"/"+localHost+"/"+cleanPath, nil)
+	r.RemoteAddr = "192.0.2.1:9999"
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clean /preview-open/ status = %d, want %d", w.Code, http.StatusOK)
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox allow-scripts") {
+		t.Fatalf("clean /preview-open/ CSP = %q, want sandbox allow-scripts", csp)
+	}
+
+	// 2. Even on non-200 responses (e.g. redirect from // or 401), /preview-open/ must not inherit spaCSP.
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"double-slash redirect", "/preview-open/" + scoped + "/" + localHost + "//" + cleanPath},
+		{"unauthorized", "/preview-open/badcap/" + localHost + "/" + cleanPath},
+	} {
+		req := httptest.NewRequest("GET", tc.url, nil)
+		req.RemoteAddr = "192.0.2.1:9999"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if csp := rec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "script-src 'self'") {
+			t.Fatalf("%s inherited spaCSP: %q", tc.name, csp)
+		}
+	}
+}
+
+func TestPreviewTabShellAndScript(t *testing.T) {
+	dir := t.TempDir()
+	files := service.NewFileService(func(string) []string { return []string{dir} }, nil)
+	s := &Server{
+		cfg:         config.Config{Token: "secret"},
+		files:       files,
+		previewCaps: make(map[string]previewCapability),
+	}
+	handler := s.Routes()
+
+	// HTML shell: static, spaCSP-compliant, never reflects query parameters.
+	r := httptest.NewRequest("GET", "/preview-tab?host=local&path=/tmp/%3Cscript%3Ealert(1)%3C/script%3E", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /preview-tab status = %d, want %d", w.Code, http.StatusOK)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("GET /preview-tab Content-Type = %q, want text/html", ct)
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("GET /preview-tab CSP = %q, want spaCSP", csp)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `<iframe id="frame" sandbox=""`) || !strings.Contains(body, `<script src="/preview-tab.js" defer></script>`) {
+		t.Fatalf("GET /preview-tab missing sandboxed iframe or external script tag")
+	}
+	if strings.Contains(body, "alert(1)") {
+		t.Fatalf("GET /preview-tab reflected query parameter into HTML")
+	}
+
+	// Companion JS: served with JS MIME and nosniff.
+	rJS := httptest.NewRequest("GET", "/preview-tab.js", nil)
+	wJS := httptest.NewRecorder()
+	handler.ServeHTTP(wJS, rJS)
+	if wJS.Code != http.StatusOK {
+		t.Fatalf("GET /preview-tab.js status = %d, want %d", wJS.Code, http.StatusOK)
+	}
+	if ct := wJS.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Fatalf("GET /preview-tab.js Content-Type = %q, want javascript", ct)
+	}
+	if !strings.Contains(wJS.Body.String(), "/preview-auth?") || !strings.Contains(wJS.Body.String(), "preview-open") {
+		t.Fatalf("GET /preview-tab.js missing auth or preview-open transition logic")
+	}
+
+	// Reject non-GET/HEAD.
+	rPost := httptest.NewRequest("POST", "/preview-tab", nil)
+	wPost := httptest.NewRecorder()
+	handler.ServeHTTP(wPost, rPost)
+	if wPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /preview-tab status = %d, want %d", wPost.Code, http.StatusMethodNotAllowed)
+	}
+}
