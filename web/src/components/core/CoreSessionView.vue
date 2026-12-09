@@ -51,6 +51,8 @@ const stateMeta = computed(() =>
   session.value ? coreAgentStateMeta(session.value) : { label: 'Unknown', tone: 'idle' },
 )
 const isFinished = computed(() => session.value?.terminal_state === 'finished')
+const isRemoved = computed(() => coreStore.hasSnapshot && !session.value)
+const inputUnavailable = computed(() => !session.value || isFinished.value)
 const isBlocked = computed(() => !isFinished.value && session.value?.agent_state === 'blocked')
 const sending = computed(() => coreStore.isSending(props.sessionId))
 const note = computed(() => coreStore.sendNote(props.sessionId))
@@ -138,6 +140,10 @@ watch(() => conn.status, (s) => {
   if (s === 'disconnected') secretValue.value = ''
 })
 
+watch(isLiveInteractiveOpen, (open) => {
+  if (!open) secretValue.value = ''
+})
+
 function onVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
     secretValue.value = ''
@@ -159,17 +165,22 @@ watch(
 
 // Auto-refresh screen when turn or status changes.
 watch(
-  () => [session.value?.turn, session.value?.agent_state, session.value?.terminal_state],
+  () => [session.value?.turn, session.value?.agent_state, session.value?.terminal_state, canAttach.value],
   () => {
-    if (props.sessionId) coreStore.requestRead(props.sessionId)
+    if (!canAttach.value && viewMode.value !== 'text') viewMode.value = 'text'
+    if (session.value) coreStore.requestRead(props.sessionId)
   },
 )
 
-// Scroll to bottom when new text arrives.
+// Scroll to bottom when new text arrives — only when the reader was already
+// near the bottom, so reviewing earlier output isn't yanked away.
 watch(formattedText, async () => {
+  const el = scrollEl.value
+  const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight <= 24
   await nextTick()
-  if (scrollEl.value) {
-    scrollEl.value.scrollTop = scrollEl.value.scrollHeight
+  const cur = scrollEl.value
+  if (cur && (cur === el || !el) && nearBottom) {
+    cur.scrollTop = cur.scrollHeight
   }
 })
 
@@ -178,7 +189,7 @@ onMounted(() => {
     document.addEventListener('visibilitychange', onVisibilityChange)
   }
   pollTimer = setInterval(() => {
-    if (props.sessionId && !isFinished.value && conn.status === 'connected') {
+    if (props.sessionId && session.value && !isFinished.value && conn.status === 'connected') {
       // While attached, still poll occasionally if blocked so verified approval
       // metadata stays synced, otherwise skip redundant text polling.
       if (viewMode.value === 'text' || isBlocked.value) {
@@ -243,11 +254,12 @@ function cancelSecret() {
 }
 
 function refresh() {
+  if (!session.value) return
   coreStore.requestRead(props.sessionId, 500)
 }
 
 function submitDraft(force = false) {
-  if (isFinished.value || sending.value) return
+  if (inputUnavailable.value || sending.value) return
   if (!draft.value) {
     // Empty input + Enter sends bare Enter key via terminal.keys (or live attach).
     pressKey('enter')
@@ -266,7 +278,7 @@ function onTextareaKeydown(e: KeyboardEvent) {
 }
 
 function pressKey(key: string) {
-  if (isFinished.value) return
+  if (inputUnavailable.value) return
   if (isLiveInteractiveOpen.value && liveTermRef.value?.sendKeyName(key)) {
     return
   }
@@ -351,7 +363,7 @@ function pressKey(key: string) {
         >
           ⎇
         </button>
-        <button type="button" class="icon-btn" aria-label="Refresh output" title="Refresh" @click="refresh">↻</button>
+        <button type="button" class="icon-btn" aria-label="Refresh output" title="Refresh" :disabled="!session" @click="refresh">↻</button>
       </div>
     </header>
 
@@ -389,6 +401,8 @@ function pressKey(key: string) {
       — You can still read previous output.
     </div>
 
+    <div v-else-if="isRemoved" class="core-banner info" role="status">This Core session was removed. Cached output is still available.</div>
+
     <div v-else-if="session?.agent_state === 'recovered_shell'" class="core-banner info" role="status">
       The original program exited. Core restored the terminal to a shell you can keep using.
     </div>
@@ -397,13 +411,18 @@ function pressKey(key: string) {
       Showing partial or stitched output (mode: {{ contentEntry.how }}<template v-if="contentEntry.why">, reason: {{ contentEntry.why }}</template>).
     </div>
 
-    <div v-if="passwordPromptDetected && !canSendSecretInline" class="core-banner secret" role="alert">
-      <strong>Password or sensitive input prompt detected:</strong>
-      Remote password entry is not supported for Core sessions in plain-text mode. In a terminal, run
-      <code>hc attach {{ session?.native_address || sessionId }}</code>
-      or enter it in the <strong>herdr-app</strong> desktop app.
+    <div v-if="passwordPromptDetected && !canSendSecretInline && !isRemoved" class="core-banner secret" role="alert">
+      <template v-if="viewMode === 'interactive'">
+        <strong>Live Attach is not connected.</strong> Reconnect to continue securely.
+      </template>
+      <template v-else>
+        <strong>Password or sensitive input prompt detected:</strong>
+        Remote password entry is not supported for Core sessions in plain-text mode. In a terminal, run
+        <code>hc attach {{ session?.native_address || sessionId }}</code>
+        or enter it in the <strong>herdr-app</strong> desktop app.
+      </template>
       <button
-        v-if="canAttach"
+        v-if="canAttach && viewMode !== 'interactive'"
         type="button"
         class="secret-switch-btn"
         @click="setViewMode('interactive')"
@@ -423,7 +442,7 @@ function pressKey(key: string) {
     />
 
     <div v-else ref="scrollEl" class="core-reader-wrap">
-      <div v-if="coreStore.loading && !formattedText" class="core-empty">Reading Core terminal output...</div>
+      <div v-if="coreStore.loading && !formattedText && !isRemoved" class="core-empty">Reading Core terminal output...</div>
       <pre v-else class="core-reader">{{ formattedText || '(No output yet)' }}</pre>
     </div>
 
@@ -435,7 +454,7 @@ function pressKey(key: string) {
           type="button"
           class="core-key-btn"
           :class="{ danger: 'danger' in k && k.danger }"
-          :disabled="isFinished"
+          :disabled="inputUnavailable"
           @click="pressKey(k.key)"
         >
           {{ k.label }}
@@ -466,7 +485,7 @@ function pressKey(key: string) {
           v-model="draft"
           class="core-draft-input"
           rows="2"
-          :disabled="isFinished || sending"
+          :disabled="inputUnavailable || sending"
           placeholder="Draft stays local until you press Enter or click Send. Press Enter on an empty draft to send the Enter key."
           aria-label="Core session draft input"
           @keydown="onTextareaKeydown"
@@ -475,7 +494,7 @@ function pressKey(key: string) {
           <button
             type="submit"
             class="core-send-btn"
-            :disabled="isFinished || sending || !draft"
+            :disabled="inputUnavailable || sending || !draft"
           >
             {{ sending ? 'Sending...' : 'Send' }}
           </button>
@@ -483,7 +502,7 @@ function pressKey(key: string) {
             v-if="isLiveInteractiveOpen && draft"
             type="button"
             class="core-prefill-btn"
-            :disabled="isFinished || sending"
+            :disabled="inputUnavailable || sending"
             :title="/[\r\n]/.test(draft)
               ? 'Multi-line pre-fill is not supported; keep editing in the local draft and use Send to submit it'
               : 'Pre-fill single-line draft into the live terminal without submitting Enter'"
@@ -495,7 +514,7 @@ function pressKey(key: string) {
             v-if="isBlocked && draft"
             type="button"
             class="core-force-btn"
-            :disabled="isFinished || sending"
+            :disabled="inputUnavailable || sending"
             title="Force send to the blocked terminal"
             @click="submitDraft(true)"
           >

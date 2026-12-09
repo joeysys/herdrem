@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   useConnectionStore,
   useAgentsStore,
@@ -29,6 +29,7 @@ import { useTunnelsStore } from './stores/tunnels';
 import {
   coreAgentStateMeta,
   coreCwdBase,
+  coreSessionBucket,
   coreSessionTitle,
   useCoreSessionsStore,
 } from './stores/coreSessions';
@@ -376,7 +377,7 @@ function closeTopLayer(): boolean {
     return true;
   }
   if (showNewCoreModal.value) {
-    showNewCoreModal.value = false;
+    closeNewCoreModal();
     return true;
   }
   if (ctxOpen.value) {
@@ -473,6 +474,16 @@ function onPopState(ev: PopStateEvent) {
       }, 2500);
     }
   }
+}
+
+const createButtonEl = ref<HTMLElement | null>(null);
+function closeNewCoreModal() {
+  showNewCoreModal.value = false;
+  // Return focus to the trigger so keyboard users don't lose their place;
+  // skip when a launched session took over the term view.
+  void nextTick(() => {
+    if (view.value !== 'term' && createButtonEl.value?.isConnected) createButtonEl.value.focus();
+  });
 }
 
 function onPushMessage(ev: MessageEvent) {
@@ -623,12 +634,18 @@ const hideTopbarOnMobile = computed(
   () => !isDesktop.value && (view.value === 'term' || Boolean(files.preview) || diff.open || files.browserOpen),
 );
 const hasCoreFeature = computed(() => conn.hasFeature('core-sessions'));
-const showTUISessions = computed(() => !hasCoreFeature.value || coreSessions.sourceFilter !== 'core');
-const showCoreSessions = computed(() => hasCoreFeature.value && coreSessions.sourceFilter !== 'tui');
+const hasTUIFeature = computed(() => conn.hasFeature('agents'));
+const coreOnly = computed(() => hasCoreFeature.value && !hasTUIFeature.value);
+const showTUISessions = computed(() => !coreOnly.value && (!hasCoreFeature.value || coreSessions.sourceFilter !== 'core'));
+const showCoreSessions = computed(() => hasCoreFeature.value && (coreOnly.value || coreSessions.sourceFilter !== 'tui'));
+watch(coreOnly, (only) => {
+  if (only && coreSessions.sourceFilter === 'tui') coreSessions.sourceFilter = 'all';
+});
 const filteredCoreSessions = computed<CoreSession[]>(() => {
   if (!showCoreSessions.value) return [];
   const q = agents.search.trim().toLowerCase();
   const list = coreSessions.sessions.filter((s) => {
+    if (agents.statusFilter.size > 0 && !agents.statusFilter.has(coreSessionBucket(s))) return false;
     if (!q) return true;
     const hay = [
       coreSessionTitle(s),
@@ -740,6 +757,35 @@ watch(showTUISpaceView, (shown) => {
   // Core-only) must clear activeSpace so Core groups render instead of a blank list.
   if (!shown && activeSpace.value) activeSpace.value = null;
 });
+watch([showTUISpaceView, () => agents.filtered], ([shown, panes]) => {
+  if (activeSpace.value) {
+    const wantKey = spaceKey(activeSpace.value);
+    if (!shown || !panes.some((p) => paneSpaceKey(p) === wantKey)) {
+      activeSpace.value = null;
+      spaceMenuRequest.value = null;
+    }
+  }
+  if (spaceMenuRequest.value) {
+    const reqKey = spaceKey(spaceMenuRequest.value);
+    if (!shown || !panes.some((p) => paneSpaceKey(p) === reqKey)) {
+      spaceMenuRequest.value = null;
+    }
+  }
+});
+const coreStatusCounts = computed(() => {
+  const c = { blocked: 0, working: 0, done: 0 };
+  // Like the TUI counts, the toolbar numbers ignore the active status filter.
+  for (const s of showCoreSessions.value ? coreSessions.sessions : []) {
+    const b = coreSessionBucket(s);
+    if (b === 'blocked' || b === 'working' || b === 'done') c[b]++;
+  }
+  return c;
+});
+const visibleBlockedCount = computed(
+  () =>
+    (showTUISessions.value ? agents.counts.blocked : 0) +
+    (showCoreSessions.value ? coreStatusCounts.value.blocked : 0),
+);
 const listPaneEl = ref<HTMLElement | null>(null);
 const swUpdateEl = ref<HTMLElement | null>(null);
 const updateBarH = ref(0);
@@ -827,6 +873,8 @@ function closeTerminal() {
 
 function openCoreFiles(s: CoreSession) {
   if (!s.capabilities.files || !s.cwd || !conn.hasFeature('files')) return;
+  // Canonical `core:*` session id: file panels route fill/comment actions to
+  // the Core session draft instead of a TUI pane.
   files.openBrowserAt(s.cwd, s.cwd, s.file_host || 'local', s.session_id);
 }
 
@@ -896,22 +944,35 @@ function isShown(el: HTMLElement): boolean {
   return true;
 }
 
-function visibleCards(): HTMLElement[] {
-  return [...document.querySelectorAll<HTMLElement>('.agent-card, .g-card')]
-    .filter((el) => el.dataset.paneId && isShown(el));
+const cardSelector = '.agent-card, .g-card, [data-core-session-id]';
+function cardID(el: HTMLElement | null | undefined): string {
+  return el?.dataset.coreSessionId || el?.dataset.paneId || '';
 }
 
-/** Visual order when the list is on screen; otherwise the filtered agent list. */
+function visibleCards(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>(cardSelector)]
+    .filter((el) => cardID(el) && isShown(el));
+}
+
+/** Visual order when the list is on screen; otherwise the filtered lists. */
 function paneIdsInOrder(): string[] {
   const cards = visibleCards();
-  if (cards.length) return cards.map((el) => el.dataset.paneId || '').filter(Boolean);
-  return agents.filtered.map((a) => a.pane_id);
+  if (cards.length) return cards.map((el) => cardID(el)).filter(Boolean);
+  return [
+    ...(showTUISessions.value ? agents.filtered.map((a) => a.pane_id) : []),
+    ...filteredCoreSessions.value.map((s) => s.session_id),
+  ];
+}
+
+function openSessionByCardID(id: string) {
+  if (coreSessions.sessions.some((s) => s.session_id === id)) openCoreSession(id);
+  else openTerminal(id);
 }
 
 function moveCard(delta: number) {
   const cards = visibleCards();
   if (!cards.length) return;
-  const current = document.activeElement?.closest('.agent-card, .g-card');
+  const current = document.activeElement?.closest(cardSelector);
   const at = current ? cards.indexOf(current as HTMLElement) : -1;
   const next = at < 0 ? (delta > 0 ? cards[0] : cards[cards.length - 1]) : cards[at + delta];
   if (!next) return;
@@ -922,7 +983,7 @@ function moveCard(delta: number) {
 function focusNextBlocked() {
   const cards = visibleCards().filter((el) => el.classList.contains('blocked'));
   if (!cards.length) return;
-  const current = document.activeElement?.closest('.agent-card, .g-card');
+  const current = document.activeElement?.closest(cardSelector);
   const at = current ? cards.indexOf(current as HTMLElement) : -1;
   const next = cards[(at + 1) % cards.length];
   next.focus();
@@ -930,24 +991,24 @@ function focusNextBlocked() {
 }
 
 function focusedBlockedId(): string {
-  const el = document.activeElement?.closest('.agent-card, .g-card') as HTMLElement | null;
+  const el = document.activeElement?.closest(cardSelector) as HTMLElement | null;
   if (!el || !el.classList.contains('blocked')) return '';
   return el.dataset.paneId || '';
 }
 
 function jumpPane(n: number) {
   const id = paneIdsInOrder()[n - 1];
-  if (id) openTerminal(id);
+  if (id) openSessionByCardID(id);
 }
 
 function stepPane(delta: number) {
   const ids = paneIdsInOrder();
   if (!ids.length) return;
-  const current = activePaneId.value || (document.activeElement?.closest('.agent-card, .g-card') as HTMLElement | null)?.dataset.paneId || '';
+  const current = activeCoreSessionId.value || activePaneId.value || cardID(document.activeElement?.closest(cardSelector) as HTMLElement | null);
   let at = ids.indexOf(current);
   if (at < 0) at = delta > 0 ? -1 : 0;
   const id = ids[(at + delta + ids.length) % ids.length];
-  if (id) openTerminal(id);
+  if (id) openSessionByCardID(id);
 }
 
 function onShortcutEsc() {
@@ -1380,6 +1441,9 @@ onMounted(() => {
     }
     if (msg.type === 'error' && msg.op.startsWith('core_')) {
       coreSessions.applyError(msg);
+      // A not_found on close/focus/resize just means the attach stream is
+      // already gone server-side — the store already reconciled state.
+      if (msg.key === 'not_found' && ['core_attach_close', 'core_attach_focus', 'core_attach_resize'].includes(msg.op)) return;
       notify.push({ message: msg.message, type: 'info' });
     }
   });
@@ -1593,6 +1657,7 @@ onUnmounted(() => {
 
         <div v-if="conn.hasFeature('pane-create') || conn.hasFeature('tunnels') || hasCoreFeature" class="new-pane-wrap">
           <button
+            ref="createButtonEl"
             class="top-icon"
             :class="{ 'has-badge': tunnelsStore.activeCount > 0 }"
             type="button"
@@ -1672,18 +1737,25 @@ onUnmounted(() => {
         <div class="list-view view-enter">
           <div ref="listHeadEl" class="list-head" :class="{ 'auto-hidden': hideHeader }">
             <div class="head-counts">
-              <span class="count-group"
-                ><span class="count agents">{{ agents.counts.agents }}</span
-                ><span class="label">agents</span></span
-              >
-              <span class="count-sep">·</span>
-              <span class="count-group"
-                ><span class="count shells">{{ agents.counts.shells }}</span
-                ><span class="label">shells</span></span
+              <template v-if="showTUISessions">
+                <span class="count-group"
+                  ><span class="count agents">{{ agents.counts.agents }}</span
+                  ><span class="label">agents</span></span
+                >
+                <span class="count-sep">·</span>
+                <span class="count-group"
+                  ><span class="count shells">{{ agents.counts.shells }}</span
+                  ><span class="label">shells</span></span
+                >
+              </template>
+              <span v-if="showTUISessions && showCoreSessions" class="count-sep">·</span>
+              <span v-if="showCoreSessions" class="count-group"
+                ><span class="count shells">{{ coreSessions.sessions.length }}</span
+                ><span class="label">core</span></span
               >
             </div>
             <div class="head-actions">
-              <span v-if="agents.counts.blocked" class="blocked-note">⚠ {{ agents.counts.blocked }}</span>
+              <span v-if="visibleBlockedCount" class="blocked-note">⚠ {{ visibleBlockedCount }}</span>
               <ViewModeControls
                 :mode="viewMode"
                 @change="setViewMode"
@@ -1692,7 +1764,12 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <AgentFilters ref="filtersRef" :class="{ 'auto-hidden': hideHeader }" />
+          <AgentFilters
+            ref="filtersRef"
+            :class="{ 'auto-hidden': hideHeader }"
+            :core-counts="coreStatusCounts"
+            :core-only="coreOnly"
+          />
 
           <div v-if="hasCoreFeature" class="core-source-bar">
             <div class="source-filter-row" role="group" aria-label="Session source filter">
@@ -1700,14 +1777,17 @@ onUnmounted(() => {
                 type="button"
                 class="src-chip"
                 :class="{ on: coreSessions.sourceFilter === 'all' }"
+                :aria-pressed="coreSessions.sourceFilter === 'all'"
                 @click="coreSessions.sourceFilter = 'all'"
               >
                 All
               </button>
               <button
+                v-if="hasTUIFeature"
                 type="button"
                 class="src-chip"
                 :class="{ on: coreSessions.sourceFilter === 'tui' }"
+                :aria-pressed="coreSessions.sourceFilter === 'tui'"
                 @click="coreSessions.sourceFilter = 'tui'"
               >
                 TUI ({{ agents.agents.length }})
@@ -1716,6 +1796,7 @@ onUnmounted(() => {
                 type="button"
                 class="src-chip"
                 :class="{ on: coreSessions.sourceFilter === 'core' }"
+                :aria-pressed="coreSessions.sourceFilter === 'core'"
                 @click="coreSessions.sourceFilter = 'core'"
               >
                 Core ({{ coreSessions.sessions.length }})
@@ -1731,6 +1812,9 @@ onUnmounted(() => {
               Core <strong>{{ src.instance_id }}</strong>
               {{ src.health === 'incompatible' ? 'Incompatible' : 'Offline (reconnecting)' }}
               <span v-if="src.detail">— {{ src.detail }}</span>
+            </div>
+            <div v-if="coreSessions.runNote" class="source-alert warn" role="status">
+              {{ coreSessions.runNote }}
             </div>
           </div>
 
@@ -1774,10 +1858,12 @@ onUnmounted(() => {
                     role="button"
                     tabindex="0"
                     :data-session-id="s.session_id"
+                    :data-core-session-id="s.session_id"
                     :aria-current="splitMode && s.session_id === activeCoreSessionId ? 'true' : undefined"
                     :aria-label="`Open Core session ${coreSessionTitle(s)}`"
                     @click="openCoreSession(s.session_id)"
                     @keydown.enter.self="openCoreSession(s.session_id)"
+                    @keydown.space.self.prevent="openCoreSession(s.session_id)"
                   >
                     <div class="core-card-icon" aria-hidden="true">◉</div>
                     <div class="body">
@@ -1827,10 +1913,12 @@ onUnmounted(() => {
                 role="button"
                 tabindex="0"
                 :data-session-id="s.session_id"
+                :data-core-session-id="s.session_id"
                 :aria-current="splitMode && s.session_id === activeCoreSessionId ? 'true' : undefined"
                 :aria-label="`Open Core session ${coreSessionTitle(s)}`"
                 @click="openCoreSession(s.session_id)"
                 @keydown.enter.self="openCoreSession(s.session_id)"
+                @keydown.space.self.prevent="openCoreSession(s.session_id)"
               >
                 <div class="core-card-icon" aria-hidden="true">◉</div>
                 <div class="body">
@@ -2001,16 +2089,18 @@ onUnmounted(() => {
       v-if="ctxPane"
     />
     <TunnelPanel v-if="tunnelsStore.showPanel" />
-    <NewCoreSessionModal v-if="showNewCoreModal" @close="showNewCoreModal = false" />
+    <NewCoreSessionModal v-if="showNewCoreModal" @close="closeNewCoreModal" />
     <TodoManager v-if="showTodoManager" :initial-binding="todoScope" @close="showTodoManager = false" />
     <ShortcutHelp v-if="showHelp" @close="showHelp = false" />
     <CommandPalette
       v-if="showPalette"
-      :panes="agents.agents"
+      :panes="showTUISessions ? agents.agents : []"
+      :core-sessions="showCoreSessions ? coreSessions.sessions : []"
       :can-create="conn.hasFeature('pane-create')"
       :can-worktree="conn.hasFeature('worktree')"
       @close="showPalette = false"
       @open-pane="openTerminal"
+      @open-core="openCoreSession"
       @open-space="onPaletteOpenSpace"
       @command="onPaletteCommand"
       @workspace-menu="onPaletteWorkspaceMenu"

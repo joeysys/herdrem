@@ -2,6 +2,7 @@ package coreclient
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -118,6 +119,12 @@ func TestInspectApproval_CursorArrowMenuAndShortcutsAndYN(t *testing.T) {
 		t.Fatalf("expected nil without unambiguous focus marker, got %+v", p)
 	}
 
+	// An unrecognized row between two menu rows must break the block rather
+	// than let a one-line gap bridge unrelated options.
+	if p := parseCursorArrowMenu("  Allow once\n  Review details\n❯ Reject", "cursor"); p != nil {
+		t.Fatalf("unexpected shortcut across an unrecognized row: %+v", p)
+	}
+
 	// Single-line paren shortcuts
 	shortcutScreen := "Apply patch to main.go?\n(y)es  (n)o  (a)lways\n"
 	sp := InspectApproval(blockedView(3, "aider"), shortcutScreen)
@@ -139,5 +146,23 @@ func TestInspectApproval_CursorArrowMenuAndShortcutsAndYN(t *testing.T) {
 	if !reflect.DeepEqual(yp.Options[0].Keys, []string{"y", "enter"}) ||
 		!reflect.DeepEqual(yp.Options[1].Keys, []string{"n", "enter"}) {
 		t.Fatalf("yn options = %+v", yp.Options)
+	}
+}
+
+func TestDeriveCoreAgentHint_RecognizedBeatsFallback(t *testing.T) {
+	// An unrecognized foreground must not short-circuit a later recognized
+	// candidate; it only serves as fallback when nothing recognized appears.
+	if got := deriveCoreAgentHint(SessionView{ForegroundName: "node", Template: "claude-1"}); got != "claude" {
+		t.Fatalf("hint = %q, want claude", got)
+	}
+	if got := deriveCoreAgentHint(SessionView{ForegroundName: "node", Template: "npm"}); got != "node" {
+		t.Fatalf("hint = %q, want node fallback", got)
+	}
+}
+
+func TestShortApprovalLabel_UnicodeTruncatesAtRunes(t *testing.T) {
+	got := shortApprovalLabel(strings.Repeat("中", 40), "fallback")
+	if rs := []rune(got); len(rs) != 28 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("label = %q (%d runes), want 27 runes + ellipsis", got, len(rs))
 	}
 }

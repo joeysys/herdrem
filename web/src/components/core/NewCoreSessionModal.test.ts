@@ -127,4 +127,77 @@ describe('NewCoreSessionModal instance/machine/space linkage', () => {
     expect(call.on).toBe('vps-east')
     wrapper.unmount()
   })
+
+  it('blocks submit while no sources are known, then picks up a delayed non-local ready source', async () => {
+    const wrapper = mount(NewCoreSessionModal)
+    await nextTick()
+
+    // Sources have not arrived yet: submit shows an alert instead of sending.
+    await wrapper.find('form').trigger('submit')
+    expect(wrapper.find('[role="alert"]').text()).toBe('Waiting for available Core instances.')
+    expect(ws.send).not.toHaveBeenCalled()
+
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [{ instance_id: 'vps-east', health: 'ready' }],
+      spaces: [],
+    })
+    await nextTick()
+
+    await wrapper.find('form').trigger('submit')
+    const call = vi.mocked(ws.send).mock.calls[0][0] as CoreSessionRunReq
+    expect(call.type).toBe('core_session_run')
+    expect(call.instance_id).toBe('vps-east')
+    expect(wrapper.emitted('close')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('rejects a whitespace-only custom command without sending', async () => {
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+      spaces: [],
+    })
+    const wrapper = mount(NewCoreSessionModal)
+    await nextTick()
+
+    // With one source and no remote machines only the Startup mode select renders.
+    const modeSelect = wrapper.findAll('select')[0]
+    await modeSelect.setValue('line')
+    await nextTick()
+    const commandInput = wrapper.find('input[placeholder="e.g. npm test or claude"]')
+    await commandInput.setValue('   ')
+    await wrapper.find('form').trigger('submit')
+
+    expect(wrapper.find('[role="alert"]').text()).toBe('Enter a command.')
+    expect(ws.send).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('restores focus to the previously focused element on unmount', async () => {
+    const trigger = document.createElement('button')
+    trigger.id = 'modal-test-trigger'
+    document.body.appendChild(trigger)
+    trigger.focus()
+    expect(document.activeElement).toBe(trigger)
+
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+      spaces: [],
+    })
+    const wrapper = mount(NewCoreSessionModal, { attachTo: document.body })
+    await nextTick()
+    expect(document.activeElement).not.toBe(trigger)
+
+    wrapper.unmount()
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
+  })
 })

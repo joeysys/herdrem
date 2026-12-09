@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { useAgentsStore, bucket } from '../../stores/connection';
 import { useTerminalStore } from '../../stores/terminal';
+import { useCoreSessionsStore } from '../../stores/coreSessions';
 import { formatLineRef, buildCommentText } from '../../utils/lineRef';
 
 const props = defineProps<{
@@ -16,15 +17,31 @@ const emit = defineEmits<{ close: []; sent: [] }>();
 
 const agents = useAgentsStore();
 const term = useTerminalStore();
+const coreStore = useCoreSessionsStore();
 
 const comment = ref('');
 const error = ref('');
 const inputEl = ref<HTMLInputElement | null>(null);
 
 const refLabel = computed(() => formatLineRef(props.path, props.start, props.end));
+const coreSessionId = computed(() => (props.paneId.startsWith('core:') ? props.paneId : ''));
+const coreSession = computed(() =>
+  coreSessionId.value
+    ? coreStore.sessions.find((s) => s.session_id === coreSessionId.value) || null
+    : null,
+);
 const pane = computed(() => agents.agents.find((a) => a.pane_id === props.paneId) || null);
 const blocked = computed(() => !!pane.value && bucket(pane.value.status) === 'blocked');
 const disabledReason = computed(() => {
+  if (coreSessionId.value) {
+    const s = coreSession.value;
+    if (!s) return 'Core session unavailable';
+    if (s.terminal_state === 'finished') return 'Core session has finished';
+    if (!s.capabilities.send) return 'Core session does not accept input';
+    if (s.agent_state === 'blocked') return 'Session is waiting for approval — send the comment after resolving it';
+    if (coreStore.isSending(coreSessionId.value)) return 'Sending…';
+    return '';
+  }
   if (!pane.value) return 'Pane unavailable';
   if (blocked.value) return 'Pane is waiting for approval — send the comment after resolving it';
   return '';
@@ -34,9 +51,10 @@ const canSend = computed(() => !!comment.value.trim() && !disabledReason.value);
 function submit() {
   const text = comment.value.trim();
   if (!text || disabledReason.value) return;
-  const ok = term.sendText(buildCommentText(props.path, props.start, props.end, text), true, {
-    paneId: props.paneId,
-  });
+  const body = buildCommentText(props.path, props.start, props.end, text);
+  const ok = coreSessionId.value
+    ? coreStore.sendDraft(coreSessionId.value, body)
+    : term.sendText(body, true, { paneId: props.paneId });
   if (!ok) {
     error.value = 'Send failed — not connected';
     return;

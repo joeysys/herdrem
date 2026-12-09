@@ -117,9 +117,13 @@ func (s *Service) handleCoreSessionRead(ctx context.Context, conn *websocket.Con
 		if !strings.EqualFold(res.How, "screen") {
 			if screenRes, serr := s.coreMgr.ReadScreen(ctx, msg.SessionID); serr == nil {
 				screenText = screenRes.Text
+			} else {
+				screenText = ""
 			}
 		}
-		approval = coreclient.InspectApproval(route.View, screenText)
+		if screenText != "" {
+			approval = coreclient.InspectApproval(route.View, screenText)
+		}
 	}
 	s.sendJSON(ctx, conn, protocol.CoreSessionContent{
 		Type:      "core_session_content",
@@ -135,10 +139,8 @@ func (s *Service) handleCoreSessionRead(ctx context.Context, conn *websocket.Con
 
 func (s *Service) handleCoreSessionSend(ctx context.Context, conn *websocket.Conn, data []byte) {
 	var msg protocol.CoreSessionSend
-	if err := json.Unmarshal(data, &msg); err != nil {
-		s.sendErrorKeyReq(ctx, conn, "core_session_send", "invalid message: "+err.Error(), "invalid", "")
-		return
-	}
+	// Defined before Unmarshal so fields decoded before a late type error
+	// (request_id/req_id) still reach the error reply.
 	fail := func(message, key string) {
 		s.sendJSON(ctx, conn, protocol.ErrorMsg{
 			Type:      "error",
@@ -148,6 +150,10 @@ func (s *Service) handleCoreSessionSend(ctx context.Context, conn *websocket.Con
 			ReqID:     msg.ReqID,
 			RequestID: msg.RequestID,
 		})
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		fail("invalid message: "+err.Error(), "invalid")
+		return
 	}
 	if s.coreMgr == nil {
 		fail("core backend is not enabled", "unavailable")
@@ -186,10 +192,6 @@ func (s *Service) handleCoreSessionSend(ctx context.Context, conn *websocket.Con
 
 func (s *Service) handleCoreSessionKeys(ctx context.Context, conn *websocket.Conn, data []byte) {
 	var msg protocol.CoreSessionKeys
-	if err := json.Unmarshal(data, &msg); err != nil {
-		s.sendErrorKeyReq(ctx, conn, "core_session_keys", "invalid message: "+err.Error(), "invalid", "")
-		return
-	}
 	fail := func(message, key string) {
 		s.sendJSON(ctx, conn, protocol.ErrorMsg{
 			Type:      "error",
@@ -199,6 +201,10 @@ func (s *Service) handleCoreSessionKeys(ctx context.Context, conn *websocket.Con
 			ReqID:     msg.ReqID,
 			RequestID: msg.RequestID,
 		})
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		fail("invalid message: "+err.Error(), "invalid")
+		return
 	}
 	if s.coreMgr == nil {
 		fail("core backend is not enabled", "unavailable")
@@ -293,7 +299,8 @@ func (s *Service) handleCoreSessionRun(ctx context.Context, conn *websocket.Conn
 func (s *Service) handleCoreSessionApprove(ctx context.Context, conn *websocket.Conn, data []byte) {
 	var msg protocol.CoreSessionApprove
 	if err := json.Unmarshal(data, &msg); err != nil {
-		s.sendErrorKeyReq(ctx, conn, "core_session_approve", "invalid message: "+err.Error(), "invalid", "")
+		s.writeRaw(ctx, conn, s.opPayload("core_session_approve", msg.RequestID, nil,
+			&opError{key: "invalid", msg: "invalid message: " + err.Error()}))
 		return
 	}
 	s.once(ctx, conn, "core_session_approve", msg.OperationID, msg.BootID, msg.RequestID, false, func() (any, error) {

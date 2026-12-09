@@ -24,6 +24,13 @@ beforeEach(() => {
   vi.mocked(ws.send).mockClear()
 })
 
+// Paints are coalesced through requestAnimationFrame — wait one frame plus a
+// Vue tick before asserting on rendered output.
+async function waitPaint() {
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  await nextTick()
+}
+
 describe('CoreLiveTerminal', () => {
   it('opens observe attach, applies RESIZE before replacement paint, and blocks typing', async () => {
     const core = useCoreSessionsStore()
@@ -62,7 +69,7 @@ describe('CoreLiveTerminal', () => {
       session_id: 'core:local:local:t1',
       data_b64: bytesToBase64(new TextEncoder().encode('\x18\x1b[2J\x1b[1;1HObserved live output')),
     })
-    await nextTick()
+    await waitPaint()
 
     expect(w.text()).toContain('132×45')
     expect(w.text()).toContain('Observed live output')
@@ -198,7 +205,7 @@ describe('CoreLiveTerminal', () => {
       session_id: sid,
       data_b64: bytesToBase64(new TextEncoder().encode('\x1b[?2004h')),
     })
-    await nextTick()
+    await waitPaint()
     expect(w.text()).toContain('bracketed-paste')
 
     vi.mocked(ws.send).mockClear()
@@ -232,18 +239,44 @@ describe('CoreLiveTerminal', () => {
     const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
     Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => mockW })
     Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => mockH })
+    // Cell metrics come from a real <pre class="ansi-stream"> probe: 40 chars
+    // in a 360x20 box => 9px char, 20px line. Viewport padding 10/10/6/6.
+    const probeSeen: string[] = []
+    const zeroRect = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) }
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.className === 'ansi-stream') {
+          probeSeen.push(this.tagName)
+          return { ...zeroRect, width: 360, height: 20 } as DOMRect
+        }
+        return zeroRect as DOMRect
+      })
+    const origGcs = window.getComputedStyle.bind(window)
+    const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation(
+      (el: Element) =>
+        new Proxy(origGcs(el), {
+          get(target, prop) {
+            if (prop === 'paddingLeft' || prop === 'paddingRight') return '10px'
+            if (prop === 'paddingTop' || prop === 'paddingBottom') return '6px'
+            return Reflect.get(target, prop)
+          },
+        }),
+    )
     try {
-      // 1. Initial interactive mount uses measured 100x20 grid instead of default 80x24.
+      // 1. Initial interactive mount uses measured 89x19 grid instead of default 80x24:
+      //    floor((824 - 20) / 9) = 89, floor((396 - 12) / 20) = 19.
       const w1 = mount(CoreLiveTerminal, {
         props: { sessionId: 'core:local:local:t-size', mode: 'interactive', initialCols: 80, initialRows: 24 },
       })
       const open1 = vi.mocked(ws.send).mock.calls[0][0] as { cols: number; rows: number; req_id: string }
-      expect(open1.cols).toBe(100)
-      expect(open1.rows).toBe(20)
+      expect(open1.cols).toBe(89)
+      expect(open1.rows).toBe(19)
+      expect(probeSeen).toContain('PRE')
 
       // Viewport changes BEFORE core_attach_opened arrives -> opened triggers compensatory resize.
-      mockW = 984 // floor((984 - 24) / 8) = 120
-      mockH = 586 // floor((586 - 16) / 19) = 30
+      mockW = 984 // floor((984 - 20) / 9) = 107
+      mockH = 586 // floor((586 - 12) / 20) = 28
       vi.mocked(ws.send).mockClear()
       core.applyAttachOpened({
         type: 'core_attach_opened',
@@ -260,10 +293,10 @@ describe('CoreLiveTerminal', () => {
       expect(ws.send).toHaveBeenCalledWith({
         type: 'core_attach_resize',
         attach_id: 'att-size-1',
-        cols: 120,
-        rows: 30,
+        cols: 107,
+        rows: 28,
       })
-      expect(w1.text()).toContain('120×30')
+      expect(w1.text()).toContain('107×28')
 
       // 2. Resumed reconnect preserves Core's returned grid without pushing a browser resize on opened.
       core.applyAttachClosed({
@@ -319,6 +352,8 @@ describe('CoreLiveTerminal', () => {
       expect(wObs.text()).toContain('70×22')
       wObs.unmount()
     } finally {
+      rectSpy.mockRestore()
+      gcsSpy.mockRestore()
       if (origW) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origW)
       else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth
       if (origH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origH)

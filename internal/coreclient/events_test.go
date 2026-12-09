@@ -700,3 +700,255 @@ func TestInstanceEvents_RemoteMachineHerdrAppLayoutAndDocEvent(t *testing.T) {
 			rRemote.View.TabLabel == "Rohan Tab 2"
 	})
 }
+
+func TestPathWithinAllowedRootsEvalStrict(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "linkdir")
+	if err := os.Symlink(root, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{root}
+
+	// Ordinary existing directory inside the root.
+	if !pathWithinAllowedRoots(sub, roots) {
+		t.Fatal("existing dir inside root rejected")
+	}
+	// A link to an existing directory resolves inside when the link is the root.
+	if !pathWithinAllowedRoots(filepath.Join(linkDir, "sub"), []string{linkDir}) {
+		t.Fatal("link to existing directory should resolve inside its root")
+	}
+	// Prefix sibling ("/tmp/roots" vs "/tmp/roots-sibling") must not match.
+	if pathWithinAllowedRoots(filepath.Join(root+"-sibling", "x"), roots) {
+		t.Fatal("prefix sibling must stay outside the root")
+	}
+	// Missing descendant under an ordinary existing dir resolves via its ancestor.
+	if !pathWithinAllowedRoots(filepath.Join(sub, "missing", "leaf.txt"), roots) {
+		t.Fatal("missing descendant under an existing dir should resolve inside")
+	}
+	// A dangling symlink inside the root fails closed.
+	if err := os.Symlink(filepath.Join(root, "no-such-target"), filepath.Join(root, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if pathWithinAllowedRoots(filepath.Join(root, "dangling"), roots) {
+		t.Fatal("dangling symlink must fail closed")
+	}
+	// A child beneath a dangling symlink fails closed as well.
+	if pathWithinAllowedRoots(filepath.Join(root, "dangling", "child"), roots) {
+		t.Fatal("descendant of a dangling symlink must fail closed")
+	}
+}
+
+func TestLostEventClearsStatusAndRecoversShell(t *testing.T) {
+	inst := NewInstance(InstanceOptions{ID: "local"})
+	statusMS := uint64(1234)
+	inst.mu.Lock()
+	inst.terminals["t1"] = Terminal{
+		Address:  "t1",
+		Cwd:      "/base/dir",
+		State:    "live",
+		Keep:     true,
+		Status:   &Status{State: "blocked", Kind: "permission"},
+		StatusMS: &statusMS,
+	}
+	inst.mu.Unlock()
+
+	if !inst.handleEvent(context.Background(), EventParams{
+		Seq:      1,
+		Type:     "lost",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"reason":"program exited","exit_code":0}`),
+	}) {
+		t.Fatal("lost event not applied")
+	}
+	inst.mu.RLock()
+	term := inst.terminals["t1"]
+	inst.mu.RUnlock()
+	if term.Status != nil || term.StatusMS != nil {
+		t.Fatalf("status not cleared by lost event: status=%+v status_ms=%v", term.Status, term.StatusMS)
+	}
+	if got := DeriveAgentState(term); got != "recovered_shell" {
+		t.Fatalf("DeriveAgentState = %q, want recovered_shell", got)
+	}
+}
+
+func TestRemoteRootProbeEvictsExpiredEntryAndNotifiesOnSuccess(t *testing.T) {
+	release := make(chan struct{})
+	inst := NewInstance(InstanceOptions{
+		ID:           "local",
+		AllowedRoots: []string{"/srv"},
+		RemoteRootChecker: func(ctx context.Context, _, _ string, _ []string) bool {
+			select {
+			case <-release:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		},
+	})
+	notified := make(chan struct{}, 4)
+	inst.SetOnChange(func() { notified <- struct{}{} })
+
+	key := "user@rohan\x00/srv/app"
+	inst.remoteMu.Lock()
+	inst.remoteAuth[key] = remoteAuthEntry{ok: true, expiresAt: time.Now().Add(-time.Second)}
+	inst.remoteMu.Unlock()
+
+	// An expired positive verdict fails closed and launches a fresh probe.
+	if inst.checkRemoteRootNonBlocking("user@rohan", "/srv/app") {
+		t.Fatal("expired entry must fail closed")
+	}
+	close(release)
+	select {
+	case <-notified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe completion did not notify")
+	}
+	if !inst.checkRemoteRootNonBlocking("user@rohan", "/srv/app") {
+		t.Fatal("fresh true verdict not cached")
+	}
+}
+
+func TestManagerGetWithRev_RebuildsRoutesOnConcurrentEvent(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.terminals["t1"] = Terminal{Address: "t1", Cwd: "/tmp", State: "live", Title: "old", CreatedMS: 100}
+	srv.onGetStart = make(chan struct{}, 1)
+	srv.onGetResume = make(chan struct{})
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{ID: "local", Client: cli})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	sid := EncodeSessionID("local", "local", "t1")
+	waitUntil(t, 2*time.Second, func() bool {
+		r, ok := mgr.Resolve(sid)
+		return ok && r.View.Title == "old"
+	})
+
+	type getRes struct {
+		view SessionView
+		rev  uint64
+		err  error
+	}
+	getDone := make(chan getRes, 1)
+	go func() {
+		v, rev, err := mgr.GetWithRev(ctx, sid)
+		getDone <- getRes{view: v, rev: rev, err: err}
+	}()
+	<-srv.onGetStart
+
+	// A subscription event applied while terminal.get is in flight wins over
+	// the stale RPC response; GetWithRev must still rebuild routes so the
+	// returned view reflects the event, not the pre-RPC snapshot.
+	if !inst.handleEvent(ctx, EventParams{Seq: 42, Type: "title", Terminal: "t1", Data: json.RawMessage(`"renamed"`)}) {
+		t.Fatal("handleEvent did not apply title event")
+	}
+	if r, _ := mgr.Resolve(sid); r.View.Title != "old" {
+		t.Fatalf("route view changed before terminal.get landed: %+v", r.View)
+	}
+
+	close(srv.onGetResume)
+	gr := <-getDone
+	if gr.err != nil {
+		t.Fatalf("GetWithRev: %v", gr.err)
+	}
+	if gr.view.Title != "renamed" {
+		t.Fatalf("view.Title = %q, want renamed (event state, not stale RPC)", gr.view.Title)
+	}
+	if r, ok := mgr.Resolve(sid); !ok || r.View.Title != "renamed" {
+		t.Fatalf("route not rebuilt after concurrent event: %+v", r.View)
+	}
+}
+
+func TestInstanceNoDocGet_MachinesPopulatedWithoutDocRequests(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.mu.Lock()
+	srv.hello.Methods = append([]string{"hello"}, RequiredMethods...)
+	srv.machines = []MachineView{{Name: "box1", State: "connected"}, {Name: "box2", State: "disconnected"}}
+	srv.mu.Unlock()
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{ID: "local", Client: cli})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go inst.Run(ctx)
+
+	waitUntil(t, 3*time.Second, func() bool {
+		st := inst.Status()
+		if st.Health != SourceReady {
+			return false
+		}
+		for _, mv := range st.Machines {
+			if mv.Name == "box1" {
+				return true
+			}
+		}
+		return false
+	})
+	if got := srv.docGetCount.Load(); got != 0 {
+		t.Fatalf("doc.get called %d times on a Core without doc.get, want 0", got)
+	}
+}
+
+func TestInstanceMissedErrorGoesOfflineAndResubscribes(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.terminals["t1"] = Terminal{Address: "t1", Cwd: "/tmp", State: "live", CreatedMS: 100}
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{
+		ID:             "local",
+		Client:         cli,
+		InitialBackoff: 20 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+	})
+	var sawOffline atomic.Bool
+	inst.SetOnChange(func() {
+		if inst.Status().Health == SourceOffline {
+			sawOffline.Store(true)
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go inst.Run(ctx)
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return inst.Status().Health == SourceReady
+	})
+	docsBefore := srv.docGetCount.Load()
+
+	// A malformed missed notification must tear down the subscription
+	// (offline) rather than continuing deltas on a torn baseline.
+	srv.pushNotification("missed", "not-an-object")
+	waitUntil(t, 3*time.Second, func() bool {
+		return sawOffline.Load() && inst.Status().Health == SourceReady &&
+			srv.docGetCount.Load() > docsBefore
+	})
+}
+
+func TestLabelsEvent_ExplicitNullClearsLabels(t *testing.T) {
+	inst := NewInstance(InstanceOptions{ID: "local"})
+	inst.mu.Lock()
+	inst.terminals["t1"] = Terminal{Address: "t1", Labels: map[string]string{"k": "v"}}
+	inst.mu.Unlock()
+
+	if !inst.handleEvent(context.Background(), EventParams{
+		Seq:      5,
+		Type:     "labels",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"labels":null}`),
+	}) {
+		t.Fatal("labels null event not applied")
+	}
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	if inst.terminals["t1"].Labels != nil {
+		t.Fatalf("labels = %v, want nil after explicit null", inst.terminals["t1"].Labels)
+	}
+}

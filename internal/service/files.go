@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"herdrem/internal/protocol"
+	"herdrem/internal/scopedpath"
 )
 
 // maxFileRead caps how many bytes file_read will return.
@@ -63,6 +64,19 @@ func NewFileService(roots func(host string) []string, logger *slog.Logger) *File
 // roots with optional configured approved parent roots (e.g. HERDREM_CORE_ROOTS).
 func (fs *FileService) SetScopedRoots(fn func(host string) []ScopedRoot) {
 	fs.scopedRoots = fn
+}
+
+// SetGitWriteHook registers a callback invoked after any validated workspace
+// git mutation (stage/unstage, commit, discard, pull, or file upload) so the
+// workspace uncommitted summary invalidates and refreshes immediately.
+func (fs *FileService) SetGitWriteHook(fn func(host, dir string)) {
+	fs.onGitWrite = fn
+}
+
+func (fs *FileService) notifyGitWrite(host, dir string) {
+	if fs != nil && fs.onGitWrite != nil {
+		fs.onGitWrite(host, dir)
+	}
 }
 
 func (fs *FileService) effectiveRoots(host string) []ScopedRoot {
@@ -127,11 +141,11 @@ func (fs *FileService) resolveAuthorizedRoots(host, path string) ([]ScopedRoot, 
 	clean := filepath.Clean(path)
 	var matching []ScopedRoot
 	for _, sr := range roots {
-		r := filepath.Clean(sr.Path)
-		if r == "" {
+		if sr.Path == "" {
 			continue
 		}
-		if clean == r || strings.HasPrefix(clean, r+string(os.PathSeparator)) {
+		r := filepath.Clean(sr.Path)
+		if scopedpath.Contains(r, clean) {
 			matching = append(matching, sr)
 		}
 	}
@@ -171,28 +185,19 @@ func (fs *FileService) SetAllowedHosts(hosts []string) {
 	fs.allowed = set
 }
 
-// SetGitWriteHook registers a callback invoked after any validated workspace
-// git mutation (stage/unstage, commit, discard, pull, or file upload) so the
-// workspace uncommitted summary invalidates and refreshes immediately.
-func (fs *FileService) SetGitWriteHook(fn func(host, dir string)) {
-	fs.onGitWrite = fn
-}
-
-func (fs *FileService) notifyGitWrite(host, dir string) {
-	if fs != nil && fs.onGitWrite != nil {
-		fs.onGitWrite(host, dir)
-	}
-}
-
 // hostOK reports whether a client-supplied host may be used for file
 // operations. Leading-dash hosts are rejected since the string reaches
-// ssh's argument list; a nil allowlist means local-only.
+// ssh's argument list; a nil allowlist means local-only, while a configured
+// allowlist is honored exactly — "local" must be listed to stay allowed.
 func (fs *FileService) hostOK(host string) bool {
-	if isLocal(host) {
-		return true
+	if host == "" {
+		host = "local"
 	}
 	if strings.HasPrefix(host, "-") {
 		return false
+	}
+	if fs.allowed == nil {
+		return host == "local"
 	}
 	return fs.allowed[host]
 }
@@ -243,11 +248,11 @@ func isSafeRemotePath(path string, roots []ScopedRoot) error {
 	}
 	clean := filepath.Clean(path)
 	for _, sr := range roots {
-		r := filepath.Clean(sr.Path)
-		if r == "" {
+		if sr.Path == "" {
 			continue
 		}
-		if clean == r || strings.HasPrefix(clean, r+string(os.PathSeparator)) {
+		r := filepath.Clean(sr.Path)
+		if scopedpath.Contains(r, clean) {
 			return nil
 		}
 	}
@@ -266,7 +271,7 @@ func pathInScopedRoots(real string, roots []ScopedRoot) error {
 		} else if len(sr.ApprovedRoots) > 0 {
 			continue
 		}
-		if real != r && !strings.HasPrefix(real, r+string(os.PathSeparator)) {
+		if !scopedpath.Contains(r, real) {
 			continue
 		}
 		if len(sr.ApprovedRoots) == 0 {
@@ -278,7 +283,7 @@ func pathInScopedRoots(real string, roots []ScopedRoot) error {
 			if err != nil {
 				continue
 			}
-			if real == aa || strings.HasPrefix(real, aa+string(os.PathSeparator)) {
+			if scopedpath.Contains(aa, real) {
 				return nil
 			}
 		}
@@ -614,7 +619,8 @@ func remoteResolveScriptWithPolicy(path string, roots []ScopedRoot, scopeDir str
 	var b strings.Builder
 	b.WriteString("p=")
 	b.WriteString(shellQuote(path))
-	b.WriteString(`; while :; do d=$(dirname "$p"); b=$(basename "$p"); rd=$(cd -P "$d" 2>/dev/null && pwd -P) || exit 1; r="$rd/$b"; if [ -L "$r" ]; then p=$(readlink "$r") || exit 1; case "$p" in /*) ;; *) p="$rd/$p";; esac; else break; fi; done; ok=0;`)
+	b.WriteString(scopedpath.ResolveShell)
+	b.WriteString(` ok=0;`)
 	for _, sr := range roots {
 		if sr.Path == "" {
 			continue
@@ -623,19 +629,19 @@ func remoteResolveScriptWithPolicy(path string, roots []ScopedRoot, scopeDir str
 		if len(sr.ApprovedRoots) == 0 {
 			b.WriteString(` R=`)
 			b.WriteString(shellQuote(cleanPath))
-			b.WriteString(`; RR=$(cd -P "$R" 2>/dev/null && pwd -P) || RR=$R; case "$r" in "$RR"|"$RR"/*) ok=1;; esac;`)
+			b.WriteString(`; if RR=$(resolve_dir "$R"); then RR=${RR%??}; else RR=$R; fi; if within_root "$RR"; then ok=1; fi;`)
 		} else {
 			// When approved parent roots (HERDREM_CORE_ROOTS) constrain this
 			// session root, BOTH the session root AND at least one approved
 			// root must resolve on the remote host and contain $r.
 			b.WriteString(` R=`)
 			b.WriteString(shellQuote(cleanPath))
-			b.WriteString(`; if RR=$(cd -P "$R" 2>/dev/null && pwd -P); then case "$r" in "$RR"|"$RR"/*) aok=0; for AR in`)
+			b.WriteString(`; if RR=$(resolve_dir "$R"); then RR=${RR%??}; if within_root "$RR"; then aok=0; for AR in`)
 			for _, ar := range sr.ApprovedRoots {
 				b.WriteString(" ")
 				b.WriteString(shellQuote(filepath.Clean(ar)))
 			}
-			b.WriteString(`; do ARR=$(cd -P "$AR" 2>/dev/null && pwd -P) || continue; case "$r" in "$ARR"|"$ARR"/*) aok=1;; esac; done; [ "$aok" = 1 ] && ok=1;; esac; fi;`)
+			b.WriteString(`; do if ARR=$(resolve_dir "$AR"); then ARR=${ARR%??}; else continue; fi; if within_root "$ARR"; then aok=1; fi; done; [ "$aok" = 1 ] && ok=1; fi; fi;`)
 		}
 	}
 	b.WriteString(` [ "$ok" = 1 ] || { echo "path outside allowed roots" >&2; exit 1; };`)
@@ -643,9 +649,9 @@ func remoteResolveScriptWithPolicy(path string, roots []ScopedRoot, scopeDir str
 		// The capability dir lives on the remote, so resolve it there too:
 		// a symlink inside the dir pointing at a sibling allowed root must
 		// not widen the scope.
-		b.WriteString(` sd=$(cd -P `)
+		b.WriteString(` if sd=$(resolve_dir `)
 		b.WriteString(shellQuote(scopeDir))
-		b.WriteString(` 2>/dev/null && pwd -P) || exit 1; case "$r" in "$sd"|"$sd"/*) ;; *) echo "path outside preview scope" >&2; exit 1;; esac;`)
+		b.WriteString(`); then sd=${sd%??}; else exit 1; fi; within_root "$sd" || { echo "path outside preview scope" >&2; exit 1; };`)
 		// Same dotfile denial as the local FD check: the resolved path may
 		// hide a dot component behind a symlink.
 		b.WriteString(` case "$r" in */./*|*/.*) echo "dotfiles not in preview scope" >&2; exit 1;; esac;`)
@@ -944,7 +950,7 @@ func listRemoteScoped(ctx context.Context, host, path string, roots []ScopedRoot
 	// emit "type\tsize\tmtime\tname" per line via a portable shell one-liner,
 	// after resolving the dir and checking containment + approved roots on the remote side.
 	sh := remoteResolveScriptWithPolicy(path, roots, "") + ` cd "$r" 2>/dev/null && for f in .* *; do [ "$f" = "." ] || [ "$f" = ".." ] || [ -e "$f" ] || continue; if [ -d "$f" ]; then t=dir; s=0; elif [ -L "$f" ]; then t=link; s=0; else t=file; s=$(wc -c <"$f" 2>/dev/null || echo 0); fi; m=$(stat -c '%Y' "$f" 2>/dev/null || echo 0); printf '%s\t%s\t%s\t%s\n' "$t" "$s" "$m" "$f"; done`
-	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "sh", "-c", sh)
+	cmd := remotePolicySSHCommand(ctx, host, sh)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

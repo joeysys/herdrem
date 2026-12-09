@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -137,4 +138,63 @@ func TestHelloOmitsInputHistoryWithoutAStore(t *testing.T) {
 			t.Fatal("snapshot sent without a store")
 		}
 	}
+}
+
+// The WS read limit must accept a full 256 KiB core_attach_input payload
+// (~350 KiB of base64+JSON in one frame) without dropping the connection;
+// the default coder/websocket read limit would close it outright.
+func TestWSReadLimitAllowsFullAttachInput(t *testing.T) {
+	wsURL := historyServer(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	origin := "http://" + strings.TrimPrefix(wsURL, "ws://")
+	conn, _, err := websocket.Dial(ctx, wsURL+"/ws", &websocket.DialOptions{
+		HTTPHeader: map[string][]string{"Origin": {origin}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	readType := func(want string) map[string]any {
+		t.Helper()
+		for i := 0; i < 32; i++ {
+			rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+			_, raw, err := conn.Read(rctx)
+			rcancel()
+			if err != nil {
+				t.Fatalf("read waiting for %s: %v", want, err)
+			}
+			var msg map[string]any
+			if json.Unmarshal(raw, &msg) == nil && msg["type"] == want {
+				return msg
+			}
+		}
+		t.Fatalf("did not receive %s message", want)
+		return nil
+	}
+	readType("hello")
+
+	// 256 KiB of benign input bytes -> ~349 KiB of base64 in one JSON frame.
+	payload := make([]byte, 256<<10)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	big, _ := json.Marshal(map[string]any{
+		"type":     "core_attach_input",
+		"data_b64": base64.StdEncoding.EncodeToString(payload),
+		"req_id":   "big1",
+	})
+	if err := conn.Write(ctx, websocket.MessageText, big); err != nil {
+		t.Fatalf("write large frame: %v", err)
+	}
+	if msg := readType("error"); msg["op"] != "core_attach_input" {
+		t.Fatalf("expected core_attach_input error response, got %v", msg)
+	}
+
+	// The connection must still be alive: a follow-up request is answered.
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"tunnels_list"}`)); err != nil {
+		t.Fatalf("write tunnels_list: %v", err)
+	}
+	readType("tunnels")
 }

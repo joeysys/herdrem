@@ -5,7 +5,10 @@ import { nextTick } from 'vue'
 import FilePreview from './FilePreview.vue'
 import { useFilesStore } from '../../stores/files'
 import { useConnectionStore } from '../../stores/connection'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
+import { useTerminalStore } from '../../stores/terminal'
 import { usePreviewWidth } from '../../composables/usePreviewWidth'
+import type { CoreSession } from '../../api/types'
 
 vi.mock('../../api/ws', () => ({ ws: { send: vi.fn(() => true) } }))
 
@@ -1147,6 +1150,37 @@ describe('FilePreview capability freshness and authorization lifecycle', () => {
     plainWrap.unmount()
   })
 
+  it('keeps a remote host scriptless page fully sandboxed with no authorize path', async () => {
+    const conn = (await import('../../stores/connection')).useConnectionStore()
+    conn.features = ['preview-run', 'preview-open', 'preview-tab']
+    vi.mocked(globalThis.fetch).mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ capability: 'cap-r', run_capability: 'run-r' }), { status: 200 }),
+      ),
+    )
+
+    // Script-less remote page with remote styles on a NON-local host: openUrl is
+    // empty, so there is nothing to authorize — no Run/Load button, no
+    // /preview-tab, and every URL stays on the static /preview/ sandbox.
+    const wrapper = await openFile(
+      '<link rel="stylesheet" href="https://cdn.example/a.css"><h1>hi</h1>',
+      '/workspace/site/index.html',
+      'otherhost',
+    )
+    expect(wrapper.find('button[aria-label="Load remote resources"]').exists()).toBe(false)
+    const tip = wrapper.find('.fp-sandbox-tip')
+    expect(tip.text()).toContain('Remote styles and images can only be enabled for local preview files.')
+    const link = tip.find('a[target="_blank"]')
+    expect(link.attributes('href')).toContain('/preview/')
+    expect(link.attributes('href')).not.toContain('/preview-tab')
+    expect(link.attributes('href')).not.toContain('preview-open')
+    expect(link.attributes('href')).not.toContain('run=1')
+    const frame = wrapper.find('iframe')
+    expect(frame.attributes('src')).toContain('/preview/')
+    expect(frame.attributes('src')).not.toContain('run=1')
+    wrapper.unmount()
+  })
+
   it('selects lines on click, extends with Shift+click, and clears when file changes', async () => {
     const files = useFilesStore()
     files.openPath('/workspace/sample.txt', '/workspace', 'local', null, 'pane-1')
@@ -1341,6 +1375,55 @@ describe('FilePreview git blame', () => {
     await more.trigger('click')
     expect(wrapper.get(selector).attributes('aria-checked')).toBe('true')
     await wrapper.get(selector).trigger('click')
+    wrapper.unmount()
+  })
+})
+
+describe('FilePreview Core draft fill', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('fills the file path into the Core session draft for a core:* target', async () => {
+    const files = useFilesStore()
+    const core = useCoreSessionsStore()
+    const session: CoreSession = {
+      session_id: 'core:local:local:t1',
+      source: 'core',
+      instance_id: 'local',
+      machine_id: 'local',
+      native_address: 't1',
+      cwd: '/srv/demo',
+      terminal_state: 'live',
+      agent_state: 'idle',
+      turn: 1,
+      created_ms: 1000,
+      capabilities: { read: true, send: true, keys: true, files: true, git: false },
+    }
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [session],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    files.openPath('/srv/demo/app.ts', '/srv/demo', 'local', null, 'core:local:local:t1')
+    files.setContent({
+      type: 'file_content',
+      path: '/srv/demo/app.ts',
+      content: 'x',
+      encoding: 'utf-8',
+      mime_type: 'text/plain',
+      is_text: true,
+      is_image: false,
+      size: 1,
+    })
+    const fillSpy = vi.spyOn(useTerminalStore(), 'fillPath')
+
+    const wrapper = mount(FilePreview, { props: { directoryOpen: false } })
+    const fillBtn = wrapper.get('button[aria-label="Fill file path into terminal"]')
+    await fillBtn.trigger('click')
+
+    expect(core.getDraft('core:local:local:t1')).toBe('app.ts')
+    expect(fillSpy).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

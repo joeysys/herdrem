@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 	"herdrem/internal/coreclient"
 	"herdrem/internal/herdr"
+	"herdrem/internal/herdrop"
 	"herdrem/internal/hub"
 	"herdrem/internal/protocol"
 	"herdrem/internal/store"
@@ -140,14 +141,14 @@ func New(client herdr.Client, router herdr.PaneRouter, todo *store.Store, prefs 
 	}
 }
 
-// SetAllowedHosts sets the set of hosts the relay may act on (e.g.
+// SetAllowedHosts sets the exact set of hosts the relay may act on (e.g.
 // "local" plus the configured HERDR_REMOTES). Used to authorize
 // client-supplied hosts in pane_create so a client cannot make the relay
-// invoke herdr/SSH against an arbitrary destination.
+// invoke herdr/SSH against an arbitrary destination. Only listed hosts are
+// authorized — "local" is no longer implicit so an incompatible TUI local
+// backend can be excluded while Core-routed file access stays available.
 func (s *Service) SetAllowedHosts(hosts []string) {
-	set := make(map[string]bool, len(hosts)+1)
-	set[""] = true // empty = local
-	set["local"] = true
+	set := make(map[string]bool, len(hosts))
 	for _, h := range hosts {
 		if h != "" {
 			set[h] = true
@@ -161,14 +162,14 @@ func (s *Service) SetAllowedHosts(hosts []string) {
 // ssh would parse as an option (leading dash) is rejected outright since the
 // host string reaches ssh's argument list.
 func (s *Service) allowedHost(host string) bool {
-	if host == "" || host == "local" {
-		return true
+	if host == "" {
+		host = "local"
 	}
 	if strings.HasPrefix(host, "-") {
 		return false
 	}
 	if s.allowedHosts == nil {
-		return false
+		return host == "local"
 	}
 	return s.allowedHosts[host]
 }
@@ -578,15 +579,11 @@ func (s *Service) handleSendKeys(ctx context.Context, conn *websocket.Conn, data
 // promptStale re-reads the visible screen and reports whether promptID still
 // matches. A read error is returned to the caller; it is not treated as stale.
 func (s *Service) promptStale(ctx context.Context, paneID, promptID string) (bool, error) {
-	screen, err := s.readVisible(ctx, paneID)
-	if err != nil {
-		return false, err
-	}
 	agent := ""
 	if s.subscriber != nil {
 		agent = s.subscriber.PaneAgent(paneID)
 	}
-	return herdr.PromptID(screen, agent) != promptID, nil
+	return herdrop.PromptStale(ctx, s.client, s.hostFor(paneID), paneID, agent, promptID)
 }
 
 func (s *Service) rejectStalePrompt(ctx context.Context, conn *websocket.Conn, op, paneID, requestID string) {
@@ -675,20 +672,7 @@ func (s *Service) handleRespond(ctx context.Context, conn *websocket.Conn, data 
 				return nil, &opError{key: "stale", msg: "Prompt changed, please confirm again"}
 			}
 		}
-		text := msg.Text
-		if msg.Submit {
-			if text != "" && text[len(text)-1] != '\n' {
-				text += "\n"
-			}
-		} else if isNumericChoice(text) {
-			// TUI numbered select choices act on the digit keypress directly;
-			// normalizing surrounding whitespace prevents an unconsumed Enter from
-			// spilling into the next input prompt as a blank line.
-			text = strings.TrimSpace(text)
-		} else if text != "" && text[len(text)-1] != '\n' {
-			// Line-buffered shell prompts (e.g. y/n) require Enter to submit.
-			text += "\n"
-		}
+		text := herdrop.FormatResponseText(msg.Text, msg.Submit)
 		if err := s.client.SendText(ctx, s.hostFor(msg.PaneID), msg.PaneID, text); err != nil {
 			return nil, err
 		}

@@ -361,6 +361,65 @@ describe('renderMarkdown', () => {
       ['Track 2（第２期監査）', 'w2 /repo/api- backend', 'w2:p3', '競合状態を修正し回帰検証を実施'],
     ])
   })
+  it('keeps empty edge cells on borderless rows and parses fully framed tables', () => {
+    // A 3-column borderless row whose only content is the middle cell must not
+    // be collapsed by clipped-edge inference.
+    const md = [
+      ' a1  │ b1 │ c1',
+      '─────┼────┼────',
+      '    │ b2 │    ',
+      '─────┼────┼────',
+      ' a3  │ b3 │ c3',
+    ].join('\n')
+    const root = document.createElement('div')
+    root.innerHTML = renderMarkdown(md, { taskReport: true })
+    expect(root.querySelectorAll('table.md-table')).toHaveLength(1)
+    expect(Array.from(root.querySelectorAll('tbody tr'), (tr) =>
+      Array.from(tr.querySelectorAll('td'), (td) => td.textContent),
+    )).toEqual([
+      ['', 'b2', ''],
+      ['a3', 'b3', 'c3'],
+    ])
+
+    // A fully framed table (edge │ on every row) still parses.
+    const framed = [
+      '┌───┬───┬───┐',
+      '│ A │ B │ C │',
+      '├───┼───┼───┤',
+      '│ 1 │ 2 │ 3 │',
+      '└───┴───┴───┘',
+    ].join('\n')
+    root.innerHTML = renderMarkdown(framed, { taskReport: true })
+    expect(root.querySelectorAll('table.md-table')).toHaveLength(1)
+    expect(Array.from(root.querySelectorAll('th'), (el) => el.textContent)).toEqual(['A', 'B', 'C'])
+    expect(Array.from(root.querySelectorAll('tbody tr'), (tr) =>
+      Array.from(tr.querySelectorAll('td'), (td) => td.textContent),
+    )).toEqual([['1', '2', '3']])
+  })
+  it.each([[true, ''], [false, ''], [true, '  '], [false, '  ']] as const)('keeps clipped cells aligned in framed box tables (top border: %s, indent: %j)', (hasTop, indent) => {
+    // Framed header separator makes the frame known even without a top
+    // border. Clipped rows lose edge glyphs but must not shift cells left;
+    // whole-table indentation is aligned to the frame's column.
+    const md = [
+      ...(hasTop ? ['┌───┬───┬───┐'] : []),
+      '│ A │ B │ C │',
+      '├───┼───┼───┤',
+      '    │ b2 │ c2 │',
+      '├───┼───┼───┤',
+      '│    │ b3',
+      '└───┴───┴───┘',
+    ].map(line => indent + line).join('\n')
+    const root = document.createElement('div')
+    root.innerHTML = renderMarkdown(md, { taskReport: true })
+    expect(root.querySelectorAll('table.md-table')).toHaveLength(1)
+    expect(Array.from(root.querySelectorAll('th'), (el) => el.textContent)).toEqual(['A', 'B', 'C'])
+    expect(Array.from(root.querySelectorAll('tbody tr'), (tr) =>
+      Array.from(tr.querySelectorAll('td'), (td) => td.textContent),
+    )).toEqual([
+      ['', 'b2', 'c2'],
+      ['', 'b3', ''],
+    ])
+  })
   it('preserves ordered list numbers across blank lines, intervening bullets, and skipped indices', () => {
     const interrupted = [
       '1. T-01',

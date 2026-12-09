@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -538,6 +539,57 @@ func serveAttachHandshakeOnly(serverConn io.ReadWriteCloser, afterAttach func())
 	}
 }
 
+func TestAttachChannelZeroCloseBeforeReply(t *testing.T) {
+	cli := NewClient(funcTransport{
+		dial: func(context.Context) (io.ReadWriteCloser, error) {
+			clientSide, serverSide := net.Pipe()
+			go func() {
+				defer serverSide.Close()
+				r := bufio.NewReader(serverSide)
+				line, err := readLineLimited(r, maxRPCLineBytes)
+				if err != nil {
+					return
+				}
+				var helloReq struct {
+					ID uint64 `json:"id"`
+				}
+				if json.Unmarshal(line, &helloReq) != nil {
+					return
+				}
+				methods := append(append([]string(nil), RequiredMethods...), "terminal.attach")
+				helloResp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      helloReq.ID,
+					"result": HelloResult{
+						Core:       CoreInfo{ID: "c1", Name: "pipe-core"},
+						Version:    "0.1.21",
+						Generation: SupportedGeneration,
+						Framed:     true,
+						Methods:    methods,
+						Features:   []string{"framed", "attach"},
+					},
+				})
+				if _, err := serverSide.Write(append(helloResp, '\n')); err != nil {
+					return
+				}
+				if _, err := readFrame(r); err != nil {
+					return
+				}
+				_ = writeFrame(serverSide, 0, FrameClose, nil)
+			}()
+			return clientSide, nil
+		},
+	})
+
+	_, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-pipe", Cols: 80, Rows: 24})
+	if err == nil {
+		t.Fatal("expected Attach to fail when core closes channel 0 before replying")
+	}
+	if !strings.Contains(err.Error(), "closed terminal.attach") {
+		t.Fatalf("expected early-close error, got %v", err)
+	}
+}
+
 type writeHookConn struct {
 	net.Conn
 	onWrite func()
@@ -611,6 +663,9 @@ func TestAttachCloseInterruptsBlockedWrite(t *testing.T) {
 	case err := <-sendErrCh:
 		if err == nil {
 			t.Fatal("expected blocked SendInput to fail when interrupted by Close")
+		}
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("expected io.ErrClosedPipe for user-interrupted write, got %v", err)
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("SendInput did not unblock after Close")
@@ -862,3 +917,53 @@ func TestAttachStdioBlockedWriteTimeoutAndClose(t *testing.T) {
 type closerFunc func() error
 
 func (f closerFunc) Close() error { return f() }
+
+func TestAttachNullIDErrorReplyIsProtocolFailure(t *testing.T) {
+	cli := NewClient(funcTransport{
+		dial: func(context.Context) (io.ReadWriteCloser, error) {
+			clientSide, serverSide := net.Pipe()
+			go func() {
+				defer serverSide.Close()
+				r := bufio.NewReader(serverSide)
+				line, err := readLineLimited(r, maxRPCLineBytes)
+				if err != nil {
+					return
+				}
+				var helloReq struct {
+					ID uint64 `json:"id"`
+				}
+				if json.Unmarshal(line, &helloReq) != nil {
+					return
+				}
+				methods := append(append([]string(nil), RequiredMethods...), "terminal.attach")
+				helloResp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      helloReq.ID,
+					"result": HelloResult{
+						Core:       CoreInfo{ID: "c1", Name: "pipe-core"},
+						Version:    "0.1.21",
+						Generation: SupportedGeneration,
+						Framed:     true,
+						Methods:    methods,
+						Features:   []string{"framed", "attach"},
+					},
+				})
+				if _, err := serverSide.Write(append(helloResp, '\n')); err != nil {
+					return
+				}
+				if _, err := readFrame(r); err != nil {
+					return
+				}
+				// Protocol-level error with null ID must fail Attach, not be skipped.
+				_ = writeFrame(serverSide, 0, FrameData,
+					[]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"protocol failure"}}`))
+			}()
+			return clientSide, nil
+		},
+	})
+
+	_, err := cli.Attach(context.Background(), AttachParams{Terminal: "t-pipe", Cols: 80, Rows: 24})
+	if err == nil || !strings.Contains(err.Error(), "protocol failure") {
+		t.Fatalf("Attach err = %v, want protocol failure", err)
+	}
+}

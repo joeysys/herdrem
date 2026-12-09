@@ -198,6 +198,8 @@ const previewTabJS = `(function () {
   var host = params.get('host') || 'local';
   var path = params.get('path') || '';
   var mode = params.get('mode') === 'remote' ? 'remote' : 'scripts';
+  var isLocal = host === 'local';
+  var canAuthorize = mode !== 'remote' || isLocal;
 
   var pillEl = document.getElementById('pill');
   var nameEl = document.getElementById('filename');
@@ -214,7 +216,8 @@ const previewTabJS = `(function () {
   var mintedAt = 0;
 
   if (mode === 'remote') {
-    hintEl.textContent = 'Remote styles and images are blocked by default.';
+    hintEl.textContent = canAuthorize ? 'Remote styles and images are blocked by default.' : 'Remote styles and images can only be enabled for local preview files.';
+    runBtn.hidden = !canAuthorize;
     runBtn.textContent = '\u25B6 Load remote resources';
   }
 
@@ -299,11 +302,11 @@ const previewTabJS = `(function () {
     runBtn.disabled = true;
     reloadBtn.disabled = true;
     mintCapabilities().then(function (ok) {
+      reloadBtn.disabled = false;
       if (!ok) return;
       frame.src = buildUrl('preview', previewCap, '');
-      reloadBtn.disabled = false;
-      runBtn.disabled = !tokenless && !runCap;
-      if (!tokenless && !runCap) {
+      runBtn.disabled = !canAuthorize || (!tokenless && !runCap);
+      if (canAuthorize && !tokenless && !runCap) {
         pillEl.textContent = 'Static only';
         hintEl.textContent = 'This relay did not issue a scoped script capability for this path.';
       }
@@ -311,6 +314,7 @@ const previewTabJS = `(function () {
   }
 
   runBtn.addEventListener('click', function () {
+    if (!canAuthorize) return;
     runBtn.disabled = true;
     reloadBtn.disabled = true;
     ensureFresh().then(function (ok) {
@@ -320,10 +324,10 @@ const previewTabJS = `(function () {
         return;
       }
       if (!tokenless && !runCap) {
+        reloadBtn.disabled = false;
         showError('Unable to authorize scripts for this path.');
         return;
       }
-      var isLocal = !host || host === 'local';
       var target = isLocal
         ? buildUrl('preview-open', runCap, '')
         : buildUrl('preview', runCap, '?run=1');

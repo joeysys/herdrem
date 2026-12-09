@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,12 +15,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"herdrem/internal/scopedpath"
 )
 
 const (
 	defaultInitialBackoff = 1 * time.Second
 	defaultMaxBackoff     = 30 * time.Second
 	remoteAuthCacheTTL    = 60 * time.Second
+	maxRemoteAuthEntries  = 1024
 	remoteCheckTimeout    = 5 * time.Second
 )
 
@@ -82,6 +86,7 @@ type Instance struct {
 	snapGen       uint64            // subGen of most recent full snapshot / missed rebuild
 	termGen       map[string]uint64 // native address -> subGen of most recent event
 	removedGen    map[string]uint64 // native address -> subGen of most recent removed event
+	pendingRuns   int               // terminal.run RPCs currently in flight
 	hasDocGet     bool
 	hasAttach     bool
 	machines      []MachineView
@@ -285,11 +290,41 @@ func (inst *Instance) runOnce(ctx context.Context) (wasReady bool, incompatible 
 	// Publish terminals immediately before refreshing layout docs so a slow
 	// remote `doc.get` / `terminal.list` never delays initial session visibility.
 	inst.applySnapshot(hello, sub.Seq, sub.Terminals)
-	inst.notifyChange()
-	if hello.HasMethod("doc.get") {
-		inst.refreshAllLayouts(connCtx)
-		inst.notifyChange()
+
+	// Serialized, coalescing layout/machine refresh worker bound to this
+	// connection: `doc` events and `missed` snapshots queue refreshes instead
+	// of blocking the event loop on slow remote doc.get calls.
+	refresh := make(chan struct{}, 1)
+	queueRefresh := func() {
+		select {
+		case refresh <- struct{}{}:
+		default:
+		}
 	}
+	layoutDone := make(chan struct{})
+	go func() {
+		defer close(layoutDone)
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-refresh:
+				if connCtx.Err() != nil {
+					return
+				}
+				inst.refreshAllLayouts(connCtx)
+				if connCtx.Err() == nil {
+					inst.notifyChange()
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancelConn()
+		<-layoutDone
+	}()
+	queueRefresh()
+	inst.notifyChange()
 
 	// Abort blocking read on ctx cancellation; wait for the watcher goroutine
 	// before runOnce returns so no background close races with shutdown.
@@ -326,8 +361,17 @@ func (inst *Instance) runOnce(ctx context.Context) (wasReady bool, incompatible 
 		case "heartbeat":
 			continue
 		case "missed":
-			if inst.handleMissedNotification(connCtx, msg.Params) {
+			handled, missErr := inst.handleMissedNotification(connCtx, msg.Params)
+			if missErr != nil {
+				// Resubscribe rather than applying deltas on a torn baseline.
+				if ctx.Err() == nil {
+					inst.setHealth(SourceOffline, fmt.Sprintf("missed snapshot: %v", missErr), &hello)
+				}
+				return true, false
+			}
+			if handled {
 				inst.notifyChange()
+				queueRefresh()
 			}
 		case "event":
 			if len(msg.Params) == 0 {
@@ -339,7 +383,11 @@ func (inst *Instance) runOnce(ctx context.Context) (wasReady bool, incompatible 
 				continue
 			}
 			if inst.handleEvent(connCtx, ev) {
-				inst.notifyChange()
+				if ev.Type == "doc" {
+					queueRefresh()
+				} else {
+					inst.notifyChange()
+				}
 			}
 		}
 	}
@@ -376,22 +424,38 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 	}
 	inst.hasDocGet = hello.HasMethod("doc.get")
 	inst.hasAttach = hello.HasMethod("terminal.attach")
+	if !inst.hasDocGet {
+		// No layout document on this Core: drop stale layout/machine state
+		// from a previous connection. The worker refreshes machines
+		// independently of doc.get.
+		inst.machines = nil
+		inst.layouts = make(map[string]machineLayout)
+		inst.spaces = nil
+		inst.addrTab = make(map[string]tabMeta)
+	}
+	inst.applyTerminalsLocked(seq, terminals)
+}
+
+// applyTerminalsLocked installs an authoritative terminal snapshot (subscribe
+// or `missed` rebuild). Callers must hold inst.mu. termGen/knownMachines are
+// rebuilt from the snapshot; removed terminals leave a removedGen tombstone
+// only while a terminal.run RPC is in flight so RunTerminalWithRev can still
+// detect create-then-remove-before-return races.
+func (inst *Instance) applyTerminalsLocked(seq uint64, terminals []Terminal) {
 	inst.lastSeq = seq
 	inst.subGen++
 	inst.snapGen = inst.subGen
+	inst.termGen = make(map[string]uint64, len(terminals))
+	inst.knownMachines = make(map[string]struct{})
 	next := make(map[string]Terminal, len(terminals))
 	for _, t := range terminals {
 		if t.Address != "" {
 			next[t.Address] = t
 			inst.termGen[t.Address] = inst.subGen
-			if m, _ := SplitMachineAddress(t.Address); m != "local" {
-				inst.knownMachines[m] = struct{}{}
-			}
 		}
 	}
 	for oldAddr := range inst.terminals {
-		if _, stillPresent := next[oldAddr]; !stillPresent {
-			inst.termGen[oldAddr] = inst.subGen
+		if _, stillPresent := next[oldAddr]; !stillPresent && inst.pendingRuns > 0 {
 			inst.removedGen[oldAddr] = inst.subGen
 		}
 	}
@@ -403,55 +467,34 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 // An empty `terminals: []` slice is a valid authoritative snapshot meaning no
 // terminals remain. Layout documents are refetched on local and all watched
 // machines because `missed` snapshots contain terminals only.
-func (inst *Instance) handleMissedNotification(ctx context.Context, rawParams json.RawMessage) bool {
+func (inst *Instance) handleMissedNotification(ctx context.Context, rawParams json.RawMessage) (bool, error) {
 	var payload struct {
 		Seq       uint64     `json:"seq"`
 		Terminals []Terminal `json:"terminals"`
 	}
-	if len(rawParams) == 0 || json.Unmarshal(rawParams, &payload) != nil {
-		return false
+	if len(rawParams) == 0 {
+		return false, errors.New("missed notification: empty params")
+	}
+	if err := json.Unmarshal(rawParams, &payload); err != nil {
+		return false, fmt.Errorf("missed notification: decode params: %w", err)
 	}
 	snapTerms := payload.Terminals
 	if snapTerms == nil {
-		// Field omitted entirely: fall back to terminal.list(all=true).
+		// Field omitted entirely: fall back to terminal.list(all=true). Kept
+		// synchronous on this exceptional path to preserve event ordering.
 		listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		res, err := inst.client.ListTerminals(listCtx, true)
 		cancel()
 		if err != nil {
-			inst.logger.Warn("core missed snapshot list fallback failed", "instance", inst.id, "err", err)
-			return false
+			return false, fmt.Errorf("missed notification: terminal.list fallback: %w", err)
 		}
 		snapTerms = res.Terminals
 	}
 
 	inst.mu.Lock()
-	inst.lastSeq = payload.Seq
-	inst.subGen++
-	inst.snapGen = inst.subGen
-	next := make(map[string]Terminal, len(snapTerms))
-	for _, t := range snapTerms {
-		if t.Address != "" {
-			next[t.Address] = t
-			inst.termGen[t.Address] = inst.subGen
-			if m, _ := SplitMachineAddress(t.Address); m != "local" {
-				inst.knownMachines[m] = struct{}{}
-			}
-		}
-	}
-	for oldAddr := range inst.terminals {
-		if _, stillPresent := next[oldAddr]; !stillPresent {
-			inst.termGen[oldAddr] = inst.subGen
-			inst.removedGen[oldAddr] = inst.subGen
-		}
-	}
-	inst.terminals = next
-	hasDocGet := inst.hasDocGet
+	inst.applyTerminalsLocked(payload.Seq, snapTerms)
 	inst.mu.Unlock()
-
-	if hasDocGet {
-		inst.refreshAllLayouts(ctx)
-	}
-	return true
+	return true, nil
 }
 
 func (inst *Instance) effectiveTermGenLocked(addr string) uint64 {
@@ -467,7 +510,7 @@ func (inst *Instance) markTermUpdatedLocked(addr string) {
 	inst.termGen[addr] = inst.subGen
 }
 
-func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
+func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 	if ev.Type == "heartbeat" {
 		return false
 	}
@@ -487,9 +530,6 @@ func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
 		var t Terminal
 		if json.Unmarshal(ev.Data, &t) == nil && t.Address != "" {
 			inst.terminals[t.Address] = t
-			if m, _ := SplitMachineAddress(t.Address); m != "local" {
-				inst.knownMachines[m] = struct{}{}
-			}
 			inst.markTermUpdatedLocked(t.Address)
 			inst.mu.Unlock()
 			return true
@@ -501,8 +541,13 @@ func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
 		addr := ev.Terminal
 		if addr != "" {
 			delete(inst.terminals, addr)
-			inst.markTermUpdatedLocked(addr)
-			inst.removedGen[addr] = inst.subGen
+			inst.subGen++
+			delete(inst.termGen, addr)
+			// Tombstone only matters while a terminal.run RPC could still
+			// return this address; otherwise snapGen already covers staleness.
+			if inst.pendingRuns > 0 {
+				inst.removedGen[addr] = inst.subGen
+			}
 			inst.mu.Unlock()
 			return true
 		}
@@ -529,6 +574,8 @@ func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
 			t.FinishedMS = lost.FinishedMS
 			t.PID = nil
 			t.Foreground = nil
+			t.Status = nil
+			t.StatusMS = nil
 			inst.terminals[ev.Terminal] = t
 			inst.markTermUpdatedLocked(ev.Terminal)
 			inst.mu.Unlock()
@@ -713,26 +760,32 @@ func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
 		return true
 
 	case "labels":
+		// Labels stays raw so an explicit `"labels": null` (clear-all) is
+		// distinguishable from the field being absent.
 		var obj struct {
-			Labels map[string]string `json:"labels"`
-			Record *Terminal         `json:"record"`
+			Labels json.RawMessage `json:"labels"`
+			Record *Terminal       `json:"record"`
 		}
-		if json.Unmarshal(ev.Data, &obj) == nil && (obj.Labels != nil || obj.Record != nil) {
+		if json.Unmarshal(ev.Data, &obj) == nil && (len(obj.Labels) > 0 || obj.Record != nil) {
 			if obj.Record != nil && obj.Record.Address != "" {
 				inst.terminals[obj.Record.Address] = *obj.Record
-				if m, _ := SplitMachineAddress(obj.Record.Address); m != "local" {
-					inst.knownMachines[m] = struct{}{}
-				}
 				inst.markTermUpdatedLocked(obj.Record.Address)
 				inst.mu.Unlock()
 				return true
+			}
+			var labels map[string]string
+			if bytes.Equal(bytes.TrimSpace(obj.Labels), []byte("null")) {
+				labels = nil
+			} else if err := json.Unmarshal(obj.Labels, &labels); err != nil {
+				inst.mu.Unlock()
+				return false
 			}
 			t, ok := inst.terminals[ev.Terminal]
 			if !ok {
 				inst.mu.Unlock()
 				return false
 			}
-			t.Labels = obj.Labels
+			t.Labels = labels
 			inst.terminals[ev.Terminal] = t
 			inst.markTermUpdatedLocked(ev.Terminal)
 			inst.mu.Unlock()
@@ -782,21 +835,20 @@ func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
 		return false
 
 	case "doc":
-		machine := strings.TrimSpace(ev.Machine)
-		if machine == "" {
-			machine = "local"
-		} else if machine != "local" {
-			inst.knownMachines[machine] = struct{}{}
-		}
-		inst.mu.Unlock()
+		// Record the machine and let the caller queue a coalesced refresh; no
+		// synchronous doc.get RPC on the event loop.
 		var d struct {
 			Name string `json:"name"`
 		}
-		if json.Unmarshal(ev.Data, &d) == nil && (d.Name == "" || d.Name == "herdr-app") {
-			inst.refreshLayoutForMachine(ctx, machine)
-			return true
+		if json.Unmarshal(ev.Data, &d) != nil || (d.Name != "" && d.Name != "herdr-app") {
+			inst.mu.Unlock()
+			return false
 		}
-		return false
+		if machine := strings.TrimSpace(ev.Machine); machine != "" && machine != "local" && len(inst.knownMachines) < 256 {
+			inst.knownMachines[machine] = struct{}{}
+		}
+		inst.mu.Unlock()
+		return true
 
 	default:
 		inst.mu.Unlock()
@@ -808,11 +860,25 @@ func (inst *Instance) handleEvent(ctx context.Context, ev EventParams) bool {
 // connected/known remote machine on this Core instance (per Core 0.1.21
 // Documents spec: refetch all watched machines after subscribe or `missed`).
 func (inst *Instance) refreshAllLayouts(ctx context.Context) {
+	// Machine list is refreshed regardless; doc.get fan-out only when the
+	// connected hello advertised the method.
 	machines := inst.collectLayoutMachines(ctx)
+	inst.mu.RLock()
+	hasDocGet := inst.hasDocGet
+	inst.mu.RUnlock()
+	if !hasDocGet {
+		return
+	}
 	active := make(map[string]bool, len(machines))
 	for _, m := range machines {
+		if ctx.Err() != nil {
+			return
+		}
 		active[m] = true
 		inst.refreshLayoutForMachine(ctx, m)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	inst.mu.Lock()
 	for m := range inst.layouts {
@@ -826,7 +892,9 @@ func (inst *Instance) refreshAllLayouts(ctx context.Context) {
 
 func (inst *Instance) collectLayoutMachines(ctx context.Context) []string {
 	set := map[string]struct{}{"local": {}}
-	inst.mu.RLock()
+	// Consume pending doc-event machine hints into this refresh's set; hints
+	// arriving during terminal.list stay queued for the next refresh.
+	inst.mu.Lock()
 	for addr := range inst.terminals {
 		if m, _ := SplitMachineAddress(addr); m != "" {
 			set[m] = struct{}{}
@@ -837,7 +905,8 @@ func (inst *Instance) collectLayoutMachines(ctx context.Context) []string {
 			set[m] = struct{}{}
 		}
 	}
-	inst.mu.RUnlock()
+	clear(inst.knownMachines)
+	inst.mu.Unlock()
 	for m := range inst.machineHostMap {
 		if m != "" {
 			set[m] = struct{}{}
@@ -851,7 +920,9 @@ func (inst *Instance) collectLayoutMachines(ctx context.Context) []string {
 	cancel()
 	if err == nil {
 		inst.mu.Lock()
-		inst.machines = append([]MachineView(nil), res.Machines...)
+		if ctx.Err() == nil {
+			inst.machines = append([]MachineView(nil), res.Machines...)
+		}
 		inst.mu.Unlock()
 		for _, mv := range res.Machines {
 			name := strings.TrimSpace(mv.Name)
@@ -890,6 +961,9 @@ func (inst *Instance) refreshLayoutForMachine(ctx context.Context, machineID str
 	cancel()
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil || len(res.Value) == 0 || bytes.Equal(bytes.TrimSpace(res.Value), []byte("null")) {
 		delete(inst.layouts, machineID)
 		inst.rebuildMergedLayoutsLocked()
@@ -1109,6 +1183,9 @@ func (inst *Instance) checkRemoteRootNonBlocking(host, cwd string) bool {
 		inst.remoteMu.Unlock()
 		return ent.ok
 	}
+	if hasEntry {
+		delete(inst.remoteAuth, key)
+	}
 	if !inst.remoteInFlight[key] {
 		inst.remoteInFlight[key] = true
 		parentCtx := inst.probeCtx
@@ -1128,15 +1205,33 @@ func (inst *Instance) runRemoteRootProbe(parentCtx context.Context, key, host, c
 	cancel()
 
 	inst.remoteMu.Lock()
-	prev, hadPrev := inst.remoteAuth[key]
-	inst.remoteAuth[key] = remoteAuthEntry{ok: ok, expiresAt: time.Now().Add(remoteAuthCacheTTL)}
+	if parentCtx.Err() == nil {
+		now := time.Now()
+		if len(inst.remoteAuth) >= maxRemoteAuthEntries {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range inst.remoteAuth {
+				if !now.Before(e.expiresAt) {
+					delete(inst.remoteAuth, k)
+					continue
+				}
+				if oldest.IsZero() || e.expiresAt.Before(oldest) {
+					oldestKey = k
+					oldest = e.expiresAt
+				}
+			}
+			if len(inst.remoteAuth) >= maxRemoteAuthEntries {
+				delete(inst.remoteAuth, oldestKey)
+			}
+		}
+		inst.remoteAuth[key] = remoteAuthEntry{ok: ok, expiresAt: now.Add(remoteAuthCacheTTL)}
+	}
 	delete(inst.remoteInFlight, key)
 	inst.remoteMu.Unlock()
 
-	if parentCtx.Err() != nil {
-		return
-	}
-	if !hadPrev || prev.ok != ok {
+	if parentCtx.Err() == nil && ok {
+		// An unconfirmed probe already published a false verdict; only a
+		// successful verdict can transition the UI capability back.
 		inst.notifyChange()
 	}
 }
@@ -1145,19 +1240,19 @@ func (inst *Instance) runRemoteRootProbe(parentCtx context.Context, key, host, c
 // the remote SSH host (matching internal/service/files.go's POSIX resolution)
 // and fails closed if SSH is unreachable or the resolved path lies outside roots.
 func checkRemotePathWithinRoots(ctx context.Context, host, path string, roots []string) bool {
-	if host == "" || strings.HasPrefix(host, "-") || strings.TrimSpace(path) == "" || len(roots) == 0 {
+	if host == "" || strings.HasPrefix(host, "-") || !filepath.IsAbs(path) || len(roots) == 0 {
 		return false
 	}
 	var b strings.Builder
 	b.WriteString("p=")
 	b.WriteString(shellQuote(path))
-	b.WriteString(`; while :; do d=$(dirname "$p"); b=$(basename "$p"); rd=$(cd -P "$d" 2>/dev/null && pwd -P) || exit 1; r="$rd/$b"; if [ -L "$r" ]; then p=$(readlink "$r") || exit 1; case "$p" in /*) ;; *) p="$rd/$p";; esac; else break; fi; done`)
-	b.WriteString(`; ok=0; for R in`)
+	b.WriteString(scopedpath.ResolveShell)
+	b.WriteString(` ok=0; for R in`)
 	for _, root := range roots {
 		b.WriteString(" ")
 		b.WriteString(shellQuote(filepath.Clean(root)))
 	}
-	b.WriteString(`; do RR=$(cd -P "$R" 2>/dev/null && pwd -P) || continue; case "$r" in "$RR"|"$RR"/*) ok=1;; esac; done; [ "$ok" = 1 ]`)
+	b.WriteString(`; do if RR=$(resolve_dir "$R"); then RR=${RR%??}; else continue; fi; if within_root "$RR"; then ok=1; fi; done; [ "$ok" = 1 ]`)
 
 	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, b.String())
 	return cmd.Run() == nil
@@ -1175,15 +1270,16 @@ func (inst *Instance) AllowedCwdForRun(ctx context.Context, on, cwd string) erro
 	if len(inst.allowedRoots) == 0 {
 		return nil
 	}
-	if strings.TrimSpace(cwd) == "" {
-		return fmt.Errorf("cwd is required when HERDREM_CORE_ROOTS is configured")
+	if !filepath.IsAbs(cwd) {
+		return fmt.Errorf("an absolute cwd is required when HERDREM_CORE_ROOTS is configured")
 	}
 	targetMachine := strings.TrimSpace(on)
 	if targetMachine == "" {
 		targetMachine = "local"
 	}
 	if targetMachine == "local" && inst.client.Transport().IsLocal() {
-		if !pathWithinAllowedRoots(cwd, inst.allowedRoots) {
+		real, err := filepath.EvalSymlinks(cwd)
+		if err != nil || !pathWithinAllowedRoots(real, inst.allowedRoots) {
 			return fmt.Errorf("cwd %q is outside approved core roots", cwd)
 		}
 		return nil
@@ -1206,27 +1302,27 @@ func (inst *Instance) AllowedCwdForRun(ctx context.Context, on, cwd string) erro
 // existing ancestor when the leaf does not exist yet so a symlinked parent can
 // never escape allowed roots.
 func evalPathStrict(p string) (string, bool) {
-	clean := filepath.Clean(p)
-	if real, err := filepath.EvalSymlinks(clean); err == nil {
-		return real, true
-	}
-	// If the path itself is a dangling symlink, fail closed.
-	if fi, err := os.Lstat(clean); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "", false
-	}
-	cur := clean
+	cur := filepath.Clean(p)
 	var tail []string
 	for {
+		real, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return filepath.Join(append([]string{real}, tail...)...), true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		// cur exists but did not resolve (dangling symlink, cycle, or a
+		// permission/denied lstat) — fail closed rather than walk past it.
+		if _, err := os.Lstat(cur); !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return "", false
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
-		if real, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{real}, tail...)
-			return filepath.Join(parts...), true
-		}
 	}
 }
 
@@ -1240,7 +1336,7 @@ func pathWithinAllowedRoots(path string, roots []string) bool {
 		if !rok {
 			continue
 		}
-		if clean == r || strings.HasPrefix(clean, r+string(os.PathSeparator)) {
+		if scopedpath.Contains(r, clean) {
 			return true
 		}
 	}
@@ -1698,6 +1794,11 @@ func (m *Manager) GetWithRev(ctx context.Context, sessionID string) (SessionView
 
 	if updated {
 		m.handleInstanceChange()
+	} else {
+		// A concurrent rebuild may have dropped the stale route before the
+		// terminal.get landed; rebuild so the post-write read below always
+		// reflects the freshest route table.
+		m.rebuildRoutes()
 	}
 	// Read the authoritative view and rev together under one lock so they
 	// always describe the exact same snapshot state.
@@ -1765,6 +1866,7 @@ func (m *Manager) RunTerminalWithRev(ctx context.Context, instanceID string, par
 	// warning note so the terminal still starts as a normal Core session.
 	var note string
 	if params.Labels != nil {
+		params.Labels = maps.Clone(params.Labels)
 		inst.mu.RLock()
 		ml := inst.layouts[targetMachine]
 		hasSpaces := len(ml.spaceMap) > 0
@@ -1783,17 +1885,37 @@ func (m *Manager) RunTerminalWithRev(ctx context.Context, instanceID string, par
 					note = "requested tab expired; started in target space"
 				}
 			}
+		} else if params.Labels["herdr.tab"] != "" {
+			delete(params.Labels, "herdr.tab")
+			note = "requested tab requires a space; started as standalone Core session"
 		}
 		inst.mu.RUnlock()
 	}
 
-	inst.mu.RLock()
+	inst.mu.Lock()
 	genBefore := inst.subGen
-	inst.mu.RUnlock()
+	inst.pendingRuns++
+	inst.mu.Unlock()
+	defer func() {
+		inst.mu.Lock()
+		inst.pendingRuns--
+		if inst.pendingRuns == 0 {
+			clear(inst.removedGen)
+		}
+		inst.mu.Unlock()
+	}()
 
 	term, err := inst.Client().RunTerminal(ctx, params)
 	if err != nil {
 		return SessionView{}, note, 0, err
+	}
+	if term.Address == "" {
+		// A run that returned no address may still have created the terminal
+		// server-side; surface it as uncertain instead of seeding junk state.
+		return SessionView{}, note, 0, &UncertainOutcomeError{
+			Op:     "terminal.run",
+			Detail: "core returned no terminal address; check before retrying",
+		}
 	}
 
 	seeded := false

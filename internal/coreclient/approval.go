@@ -100,6 +100,7 @@ func deriveCoreAgentHint(view SessionView) string {
 	if len(view.Argv) > 0 && view.Argv[0] != "" {
 		candidates = append(candidates, filepath.Base(view.Argv[0]))
 	}
+	fallback := ""
 	for _, c := range candidates {
 		c = strings.ToLower(strings.TrimSpace(c))
 		if c == "" {
@@ -111,9 +112,11 @@ func deriveCoreAgentHint(view SessionView) string {
 		if strings.Contains(c, "cursor") {
 			return "cursor"
 		}
-		return c
+		if fallback == "" {
+			fallback = c
+		}
 	}
-	return ""
+	return fallback
 }
 
 func detectCoreApprovalOptions(visible, agentHint string) (string, []ApprovalOption) {
@@ -185,6 +188,9 @@ func parseCursorArrowMenu(visible, agentHint string) []ApprovalOption {
 		low := strings.ToLower(text)
 		if !isKnownCursorItem(low) {
 			continue
+		}
+		if prevIdx != -1 && i-prevIdx == 2 && strings.TrimSpace(lines[prevIdx+1]) != "" {
+			return nil
 		}
 		if prevIdx != -1 && i-prevIdx > 2 {
 			// Start a fresh contiguous block nearer the bottom.
@@ -335,8 +341,8 @@ func shortApprovalLabel(full, fallback string) string {
 			s = head
 		}
 	}
-	if len(s) > 28 {
-		s = strings.TrimSpace(s[:27]) + "…"
+	if rs := []rune(s); len(rs) > 28 {
+		s = strings.TrimSpace(string(rs[:27])) + "…"
 	}
 	return s
 }

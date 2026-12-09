@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { bucket, displayAgent, paneTitle, workspaceLabel, spaceKey, spaceRefOfPane, paneSpaceKey } from '../../stores/connection'
-import type { Pane, SpaceRef } from '../../api/types'
+import { coreSessionBucket, coreSessionTitle } from '../../stores/coreSessions'
+import type { CoreSession, Pane, SpaceRef } from '../../api/types'
 
 const props = defineProps<{
   panes: Pane[]
+  coreSessions?: CoreSession[]
   canCreate?: boolean
   canWorktree?: boolean
 }>()
@@ -12,6 +14,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   openPane: [paneId: string]
+  openCore: [sessionId: string]
   openSpace: [space: SpaceRef]
   /** Built-in commands: 'new-workspace', 'new-shell' (pane-create capability) */
   command: [id: string]
@@ -151,6 +154,28 @@ const groups = computed<PalGroup[]>(() => {
     const groupTitle = (labelCounts.get(ws.label) || 0) > 1 ? `${ws.label} (${ws.host})` : ws.label
     push(`ws:${ws.key}`, groupTitle, items)
   }
+
+  const coreItems: PalItem[] = []
+  for (const s of props.coreSessions ?? []) {
+    if (statusFilter.value !== 'all' && coreSessionBucket(s) !== statusFilter.value) continue
+    const hay = [
+      coreSessionTitle(s),
+      s.native_address,
+      s.machine_id,
+      s.cwd,
+      s.space_label,
+      s.tab_label,
+    ].map((x) => (x || '').toLowerCase())
+    if (q && !hay.some((x) => x.includes(q))) continue
+    coreItems.push({
+      key: `core:${s.session_id}`,
+      kind: 'pane',
+      label: coreSessionTitle(s),
+      detail: `core · ${coreSessionBucket(s)}`,
+      run: () => emit('openCore', s.session_id),
+    })
+  }
+  push('core', 'Core sessions', coreItems)
   return out
 })
 

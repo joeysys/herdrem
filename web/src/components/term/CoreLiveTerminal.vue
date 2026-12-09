@@ -39,6 +39,7 @@ const coreStore = useCoreSessionsStore()
 const { isEink } = useTheme()
 
 const viewportEl = ref<HTMLElement | null>(null)
+const wrapEl = ref<HTMLElement | null>(null)
 const focused = ref(false)
 const renderedSgr = ref('')
 const gridCols = ref(props.initialCols || 80)
@@ -49,21 +50,42 @@ const appCursorKeys = ref(false)
 let emulator = new VtEmulator(gridCols.value, gridRows.value)
 let unsubEvents: (() => void) | null = null
 let paintTimer: ReturnType<typeof setTimeout> | null = null
+let paintFrame: number | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let resizeObserver: ResizeObserver | null = null
 let activeOpenedSessionId = ''
 let charWidth = 8
 let lineHeight = 19
+let lastWrapWidth = 0
+let lastWrapHeight = 0
 
 const attachState = computed(() => coreStore.getAttach(props.sessionId))
 const isOpen = computed(() => attachState.value?.status === 'open')
 const isInteractive = computed(() => props.mode === 'interactive')
+
+function publishScreen() {
+  emit('screenChange', {
+    visibleText: emulator.visiblePlainText(),
+    cols: emulator.cols,
+    rows: emulator.rows,
+    bracketedPaste: emulator.bracketedPaste,
+    appCursorKeys: emulator.appCursorKeys,
+  })
+}
 
 function flushPaint() {
   if (paintTimer) {
     clearTimeout(paintTimer)
     paintTimer = null
   }
+  if (paintFrame !== null) {
+    cancelAnimationFrame(paintFrame)
+    paintFrame = null
+  }
+  // Sticky scroll: only pin to bottom when the viewport is already at (or near)
+  // the bottom so reading scrollback isn't yanked away by incoming output.
+  const el = viewportEl.value
+  const stick = el ? el.scrollHeight - el.scrollTop - el.clientHeight <= 16 : false
   renderedSgr.value = emulator.renderSgrText({
     includeScrollback: !emulator.altScreen,
     maxScrollback: 300,
@@ -73,17 +95,11 @@ function flushPaint() {
   gridRows.value = emulator.rows
   bracketedPaste.value = emulator.bracketedPaste
   appCursorKeys.value = emulator.appCursorKeys
-  emit('screenChange', {
-    visibleText: emulator.visiblePlainText(),
-    cols: emulator.cols,
-    rows: emulator.rows,
-    bracketedPaste: emulator.bracketedPaste,
-    appCursorKeys: emulator.appCursorKeys,
-  })
+  publishScreen()
   void nextTick(() => {
-    const el = viewportEl.value
-    if (el && !emulator.altScreen) {
-      el.scrollTop = el.scrollHeight
+    const cur = viewportEl.value
+    if (cur && cur === el && stick && !emulator.altScreen) {
+      cur.scrollTop = cur.scrollHeight
     }
   })
 }
@@ -94,7 +110,11 @@ function schedulePaint() {
     paintTimer = setTimeout(flushPaint, EINK_TERM_PAINT_MS)
     return
   }
-  flushPaint()
+  if (paintFrame !== null) return
+  paintFrame = requestAnimationFrame(() => {
+    paintFrame = null
+    flushPaint()
+  })
 }
 
 function measureCellMetrics(): { cols: number; rows: number } | null {
@@ -104,24 +124,29 @@ function measureCellMetrics(): { cols: number; rows: number } | null {
   const h = el.clientHeight
   if (w <= 0 || h <= 0) return null
   try {
-    const probe = document.createElement('span')
-    const cs = getComputedStyle(el)
-    probe.style.fontFamily = cs.fontFamily || 'monospace'
-    probe.style.fontSize = cs.fontSize || '13px'
-    probe.style.lineHeight = cs.lineHeight || '1.45'
-    probe.style.visibility = 'hidden'
-    probe.style.position = 'absolute'
+    // Measure against a real .ansi-stream <pre> so cell metrics match what the
+    // painted stream actually renders, not the viewport's shorthand font.
+    const probe = document.createElement('pre')
+    probe.className = 'ansi-stream'
+    probe.style.cssText = 'visibility:hidden;position:absolute;width:max-content;pointer-events:none'
     probe.textContent = 'M'.repeat(40)
     el.appendChild(probe)
-    const rect = probe.getBoundingClientRect()
-    el.removeChild(probe)
-    if (rect.width > 0) charWidth = rect.width / 40
-    if (rect.height > 0) lineHeight = rect.height
+    try {
+      const rect = probe.getBoundingClientRect()
+      if (rect.width > 0) charWidth = rect.width / 40
+      if (rect.height > 0) lineHeight = rect.height
+    } finally {
+      probe.remove()
+    }
   } catch {
     /* keep defaults in jsdom */
   }
-  const cols = Math.max(20, Math.min(300, Math.floor((w - 24) / Math.max(4, charWidth))))
-  const rows = Math.max(8, Math.min(120, Math.floor((h - 16) / Math.max(10, lineHeight))))
+  const cs = getComputedStyle(el)
+  const px = (value: string) => Number.parseFloat(value) || 0
+  const contentWidth = w - px(cs.paddingLeft) - px(cs.paddingRight)
+  const contentHeight = h - px(cs.paddingTop) - px(cs.paddingBottom)
+  const cols = Math.max(20, Math.min(300, Math.floor(contentWidth / Math.max(4, charWidth))))
+  const rows = Math.max(8, Math.min(120, Math.floor(contentHeight / Math.max(10, lineHeight))))
   return { cols, rows }
 }
 
@@ -129,6 +154,11 @@ function startAttach(resumed = false) {
   stopAttach()
   const sid = props.sessionId
   if (!sid) return
+  const wrap = wrapEl.value
+  if (wrap) {
+    lastWrapWidth = wrap.clientWidth
+    lastWrapHeight = wrap.clientHeight
+  }
 
   const measured = isInteractive.value ? measureCellMetrics() : null
   const cols = measured?.cols || props.initialCols || 80
@@ -150,6 +180,7 @@ function startAttach(resumed = false) {
           coreStore.resizeAttach(sid, current.cols, current.rows)
         }
       }
+      if (isInteractive.value && focused.value) coreStore.focusAttach(sid, true)
       flushPaint()
       return
     }
@@ -181,6 +212,10 @@ function stopAttach() {
   if (paintTimer) {
     clearTimeout(paintTimer)
     paintTimer = null
+  }
+  if (paintFrame !== null) {
+    cancelAnimationFrame(paintFrame)
+    paintFrame = null
   }
   if (resizeTimer) {
     clearTimeout(resizeTimer)
@@ -229,11 +264,12 @@ function onBlur() {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (!isInteractive.value || !isOpen.value) return
+  if (!isInteractive.value) return
+  e.stopPropagation()
+  if (!isOpen.value) return
   const bytes = encodeKeyboardEventToVt(e, emulator.appCursorKeys)
   if (!bytes) return
   e.preventDefault()
-  e.stopPropagation()
   coreStore.sendAttachBytes(props.sessionId, bytes)
 }
 
@@ -272,9 +308,18 @@ watch(
 )
 
 onMounted(() => {
-  if (typeof ResizeObserver !== 'undefined' && viewportEl.value) {
-    resizeObserver = new ResizeObserver(() => handleInteractiveResize())
-    resizeObserver.observe(viewportEl.value)
+  if (typeof ResizeObserver !== 'undefined' && wrapEl.value) {
+    // Observe the wrapper, not the viewport: the internal status bar height must
+    // not feed back into terminal resizes.
+    resizeObserver = new ResizeObserver(() => {
+      const w = wrapEl.value
+      if (!w) return
+      if (w.clientWidth === lastWrapWidth && w.clientHeight === lastWrapHeight) return
+      lastWrapWidth = w.clientWidth
+      lastWrapHeight = w.clientHeight
+      handleInteractiveResize()
+    })
+    resizeObserver.observe(wrapEl.value)
   }
   startAttach(false)
 })
@@ -287,7 +332,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="core-live-wrap">
+  <div ref="wrapEl" class="core-live-wrap">
     <div class="core-live-status" role="status">
       <span class="live-mode-pill" :class="mode">
         {{ mode === 'interactive' ? 'Live Interactive' : 'Live Observe (read-only)' }}
@@ -331,7 +376,7 @@ onUnmounted(() => {
       <div v-if="attachState?.status === 'opening' && !renderedSgr" class="live-empty">
         Opening framed VT stream…
       </div>
-      <AnsiStream v-else :raw="renderedSgr || '(Waiting for terminal paint…)'" />
+      <AnsiStream v-else :raw="renderedSgr || '(Waiting for terminal paint…)'" :valid-paths="[]" />
     </div>
   </div>
 </template>

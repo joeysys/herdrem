@@ -108,7 +108,7 @@ describe('App Core sessions in Spaces view & source filter', () => {
     expect(wrapper.text()).toContain('TUI Space')
     expect(wrapper.text()).not.toContain('Desktop Space')
 
-    // Enter a TUI Space (setting activeSpaceId), then switch sourceFilter to 'core':
+    // Enter a TUI Space (setting activeSpace), then switch sourceFilter to 'core':
     // Core sessions MUST remain visible instead of rendering a blank list.
     const tuiSpaceCard = wrapper.find('.space-card')
     expect(tuiSpaceCard.exists()).toBe(true)
@@ -121,6 +121,52 @@ describe('App Core sessions in Spaces view & source filter', () => {
     expect(wrapper.find('.core-spaces-wrap').exists()).toBe(true)
     expect(wrapper.text()).toContain('Desktop Space')
     expect(wrapper.find('[data-session-id="core:local:local:t1"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('forces the All source on a Core-only relay even when localStorage persists tui', async () => {
+    safeStorage.setItem('herdrem_viewmode', 'spaces')
+    safeStorage.setItem('herdrem_core_source_filter', 'tui')
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const core = useCoreSessionsStore()
+
+    // No 'agents' feature -> core-only: stale 'tui' filter must not hide Core sessions.
+    conn.setHello('0.2.0', ['core-sessions'])
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkCoreSession()],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+
+    expect(wrapper.find('[data-session-id="core:local:local:t1"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Desktop Space')
+    // The TUI source chip is not rendered on a Core-only relay.
+    const chips = wrapper.findAll('.src-chip').map((b) => b.text())
+    expect(chips.some((t) => t.startsWith('TUI'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('opens a Core session card with Space as well as Enter', async () => {
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const core = useCoreSessionsStore()
+
+    conn.setHello('0.2.0', ['core-sessions'])
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkCoreSession()],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+
+    const card = wrapper.find('[data-core-session-id="core:local:local:t1"]')
+    expect(card.exists()).toBe(true)
+    await card.trigger('keydown', { key: ' ' })
+    await nextTick()
+    expect(core.activeSessionId).toBe('core:local:local:t1')
+    expect(wrapper.find('.core-view').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -279,5 +325,35 @@ describe('App Core sessions in Spaces view & source filter', () => {
       'shared · local / box-1',
     ]))
     wrapper.unmount()
+  })
+
+  it('restores focus to the Create button when the New Core modal closes on Escape', async () => {
+    const wrapper = mount(App, { attachTo: document.body })
+    try {
+      const conn = useConnectionStore()
+      const core = useCoreSessionsStore()
+      conn.setHello('0.2.0', ['core-sessions'])
+      core.applySnapshot({
+        type: 'core_sessions',
+        sessions: [mkCoreSession()],
+        sources: [{ instance_id: 'local', health: 'ready' }],
+      })
+      await nextTick()
+
+      const createBtn = wrapper.get('[aria-label="Create"]')
+      await createBtn.trigger('click')
+      const item = wrapper.findAll('.new-pane-item').find((b) => b.text().includes('New Core session'))
+      expect(item).toBeTruthy()
+      await item!.trigger('click')
+      const modal = wrapper.find('.core-modal')
+      expect(modal.exists()).toBe(true)
+
+      await modal.trigger('keydown', { key: 'Escape' })
+      await nextTick()
+      expect(wrapper.find('.core-modal').exists()).toBe(false)
+      expect(document.activeElement).toBe(createBtn.element)
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

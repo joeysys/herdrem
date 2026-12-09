@@ -1,11 +1,27 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useCoreSessionsStore } from '../../stores/coreSessions'
 
 const emit = defineEmits<{ close: [] }>()
 const coreStore = useCoreSessionsStore()
 
-const instanceId = ref(coreStore.sources[0]?.instance_id || 'local')
+const instanceId = ref('')
+const formError = ref('')
+// Keep the chosen instance while it stays ready; when the source list changes
+// prefer a ready one, then the current pick, then the first entry.
+watch(
+  () => coreStore.sources,
+  (sources) => {
+    if (sources.some((s) => s.instance_id === instanceId.value && s.health === 'ready')) return
+    instanceId.value =
+      (
+        sources.find((s) => s.health === 'ready') ??
+        sources.find((s) => s.instance_id === instanceId.value) ??
+        sources[0]
+      )?.instance_id ?? ''
+  },
+  { immediate: true },
+)
 const machineId = ref('local')
 const mode = ref<'shell' | 'agent' | 'line'>('shell')
 const agent = ref('claude')
@@ -66,7 +82,55 @@ watch(spaceId, () => {
   tabId.value = ''
 })
 
+const modalEl = ref<HTMLElement | null>(null)
+let prevFocus: HTMLElement | null = null
+
+onMounted(() => {
+  const ae = document.activeElement
+  if (ae instanceof HTMLElement) prevFocus = ae
+  modalEl.value?.focus()
+})
+
+onBeforeUnmount(() => {
+  if (prevFocus?.isConnected) prevFocus.focus()
+})
+
+function onModalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('close')
+    return
+  }
+  if (e.key !== 'Tab') return
+  const root = modalEl.value
+  if (!root) return
+  const items = [...root.querySelectorAll<HTMLElement>(
+    'button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),a[href]',
+  )].filter((el) => !el.closest('[hidden]'))
+  if (!items.length) return
+  const idx = items.indexOf(document.activeElement as HTMLElement)
+  e.preventDefault()
+  const next = e.shiftKey
+    ? idx <= 0
+      ? items[items.length - 1]
+      : items[idx - 1]
+    : idx < 0 || idx === items.length - 1
+      ? items[0]
+      : items[idx + 1]
+  next.focus()
+}
+
 function submit() {
+  formError.value = ''
+  if (!coreStore.sources.length) {
+    formError.value = 'Waiting for available Core instances.'
+    return
+  }
+  if (mode.value === 'line' && !commandLine.value.trim()) {
+    formError.value = 'Enter a command.'
+    return
+  }
   const selectedSpace = spaceId.value
     ? availableSpaces.value.find((sp) => sp.id === spaceId.value)
     : undefined
@@ -81,18 +145,28 @@ function submit() {
   }
   if (mode.value === 'agent') {
     payload.agent = agent.value
-  } else if (mode.value === 'line' && commandLine.value.trim()) {
+  } else if (mode.value === 'line') {
     payload.line = commandLine.value.trim()
   }
   if (coreStore.runSession(payload)) {
     emit('close')
+  } else {
+    formError.value = 'Not connected. Session was not launched.'
   }
 }
 </script>
 
 <template>
   <div class="core-modal-backdrop" role="presentation" @click.self="emit('close')">
-    <div class="core-modal" role="dialog" aria-modal="true" aria-label="New Core session">
+    <div
+      ref="modalEl"
+      class="core-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="New Core session"
+      tabindex="-1"
+      @keydown="onModalKeydown"
+    >
       <header class="cm-head">
         <h3>New Core session</h3>
         <button type="button" class="cm-close" aria-label="Close" @click="emit('close')">✕</button>
@@ -177,6 +251,8 @@ function submit() {
           No shared herdr-app layout detected. New sessions will be grouped by Core project or directory.
         </p>
 
+        <p v-if="formError" class="cm-error" role="alert">{{ formError }}</p>
+
         <div class="cm-actions">
           <button type="button" class="cm-cancel" @click="emit('close')">Cancel</button>
           <button type="submit" class="cm-submit">Launch</button>
@@ -245,6 +321,14 @@ function submit() {
   margin: 0;
   font-size: var(--text-2xs);
   color: var(--muted);
+}
+.cm-error {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--red);
+}
+.core-modal:focus {
+  outline: none;
 }
 .cm-actions {
   display: flex;

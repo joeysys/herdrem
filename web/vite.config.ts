@@ -93,6 +93,8 @@ export default defineConfig(({ mode }) => {
         '/preview-tab': 'http://localhost:8766',
         '/preview-tab.js': 'http://localhost:8766',
         '/preview-auth': 'http://localhost:8766',
+        '/session-auth': 'http://localhost:8766',
+        '/session-logout': 'http://localhost:8766',
       },
     },
     build: {

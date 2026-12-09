@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,8 +28,10 @@ type fakeCoreServer struct {
 	subs                 []net.Conn
 	sendCount            atomic.Int32
 	runCount             atomic.Int32
+	keysCount            atomic.Int32
 	docGetCount          atomic.Int32
 	sendDelay            time.Duration
+	keysDelay            time.Duration
 	runDelay             time.Duration
 	getDelay             time.Duration
 	readResult           ReadResult
@@ -168,9 +171,14 @@ func (s *fakeCoreServer) serveConn(c net.Conn) {
 		case "terminal.keys":
 			var p KeysParams
 			_ = json.Unmarshal(req.Params, &p)
+			s.keysCount.Add(1)
 			s.mu.Lock()
 			s.lastKeys = append([]string(nil), p.Keys...)
+			delay := s.keysDelay
 			s.mu.Unlock()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
 			writeRPCResult(c, req.ID, KeysResult{Turn: 1})
 		case "terminal.run":
 			s.runCount.Add(1)
@@ -364,6 +372,31 @@ func TestClientWriteTimeout_NoDuplicateRetryOrFalseAttribution(t *testing.T) {
 	if got := srv.runCount.Load(); got != 1 {
 		t.Fatalf("terminal.run called %d times, want 1 (no blind retry)", got)
 	}
+
+	// terminal.keys timeout is uncertain (the keypress may have landed) and
+	// must never be retried blindly either.
+	srv.keysDelay = 300 * time.Millisecond
+	_, err = cli.SendKeys(context.Background(), KeysParams{Terminal: "t1", Keys: []string{"enter"}})
+	var uncertain *UncertainOutcomeError
+	if !errors.As(err, &uncertain) {
+		t.Fatalf("SendKeys err = %v, want UncertainOutcomeError", err)
+	}
+	if got := srv.keysCount.Load(); got != 1 {
+		t.Fatalf("terminal.keys called %d times, want 1 (no blind retry)", got)
+	}
+}
+
+func TestClientProbe_StdioImmediateExitIsOffline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stdio transport requires a unix-like command environment")
+	}
+	// `true` exits immediately: the hello read hits EOF, which must classify
+	// as offline rather than a generic failure.
+	cli := NewClient(NewStdioTransport("true", true))
+	res := cli.Probe(context.Background(), "local")
+	if res.Health != SourceOffline || !errors.Is(res.Err, ErrOffline) {
+		t.Fatalf("stdio probe = (%s, %v), want offline/ErrOffline", res.Health, res.Err)
+	}
 }
 
 func TestDeriveAgentState(t *testing.T) {
@@ -383,5 +416,31 @@ func TestDeriveAgentState(t *testing.T) {
 		if got := DeriveAgentState(tc.term); got != tc.want {
 			t.Errorf("%s: DeriveAgentState() = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRPCCall_NullIDErrorIsProtocolFailure(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	rc := &rpcConn{
+		rw:  clientSide,
+		r:   bufio.NewReaderSize(clientSide, 64<<10),
+		seq: new(atomic.Uint64),
+	}
+	go func() {
+		defer serverSide.Close()
+		r := bufio.NewReader(serverSide)
+		if _, err := readLineLimited(r, maxRPCLineBytes); err != nil {
+			return
+		}
+		// Uncorrelated protocol-level error: id null, no matching request.
+		_, _ = serverSide.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"protocol failure"}}` + "\n"))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := rc.call(ctx, "terminal.list", nil, nil)
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Message != "protocol failure" {
+		t.Fatalf("call err = %v, want RPCError protocol failure", err)
 	}
 }

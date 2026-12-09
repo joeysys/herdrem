@@ -444,6 +444,7 @@ const BOX_TOP_RE = /^\s*[┌╭╔][─═┬╦]+[┐╮╗]\s*$/
 const BOX_SEP_RE = /^\s*(?:[├╠╞][─═┼╬╪]+[┤╣╡]|[─═]+[┼╬╪][─═┼╬╪]+)\s*$/
 const BOX_BOT_RE = /^\s*[└╰╚][─═┴╩]+[┘╯╝]\s*$/
 const BOX_CELL_DELIM_RE = /[│║]/
+const BOX_FRAMED_SEP_RE = /^\s*[├╠╞][─═┼╬╪]+[┤╣╡]\s*$/
 const BOX_WRAP_END_RE = /[-/（(、：:]$/u
 
 function boxColCount(sepLine: string): number {
@@ -451,27 +452,22 @@ function boxColCount(sepLine: string): number {
   return junctions ? junctions.length + 1 : 0
 }
 
-function splitBoxLine(line: string, colCount: number): { raw: string[]; trimmed: string[] } {
-  let inner = line
-  const lead = inner.match(/^\s*[│║]/)
-  if (lead) inner = inner.slice(lead[0].length)
-  const trail = inner.match(/[│║]\s*$/)
-  if (trail) inner = inner.slice(0, inner.length - trail[0].length)
-  const raw = inner.split(/[│║]/)
+function splitBoxLine(line: string, colCount: number, frameIndent: number | undefined): { raw: string[]; trimmed: string[] } {
+  // Frame glyphs are stripped only for framed tables — and a leading │ counts
+  // as an edge only when it sits at the frame's own column, so matching the
+  // known frame indent distinguishes table indentation from a clipped empty
+  // first cell. The left-pad rule preserves the clipped borderless
+  // continuation case.
+  const leading = line.match(/^[ \t]*(?=[│║])/)?.[0].length
+  const content = frameIndent !== undefined && leading === frameIndent ? line.slice(frameIndent + 1) : line
+  const raw = (frameIndent === undefined ? content : content.replace(/[│║]\s*$/, '')).split(BOX_CELL_DELIM_RE)
   const trimmed = raw.map((c) => c.trim())
-  if (colCount > 0 && trimmed.length < colCount && trimmed[0] === '') {
-    const pad = colCount - trimmed.length
-    return {
-      raw: [...Array<string>(pad).fill(''), ...raw],
-      trimmed: [...Array<string>(pad).fill(''), ...trimmed],
-    }
-  }
-  if (colCount > 0 && trimmed.length < colCount) {
-    const pad = colCount - trimmed.length
-    return {
-      raw: [...raw, ...Array<string>(pad).fill('')],
-      trimmed: [...trimmed, ...Array<string>(pad).fill('')],
-    }
+  const pad = colCount - trimmed.length
+  if (pad > 0) {
+    const empty = Array<string>(pad).fill('')
+    return frameIndent === undefined && trimmed[0] === ''
+      ? { raw: [...empty, ...raw], trimmed: [...empty, ...trimmed] }
+      : { raw: [...raw, ...empty], trimmed: [...trimmed, ...empty] }
   }
   return { raw, trimmed }
 }
@@ -503,7 +499,8 @@ function parseBoxTable(
 ): { end: number; colCount: number; header: string[][]; rows: string[][][] } | null {
   let idx = start
   const headerRawLines: string[] = []
-  if (BOX_TOP_RE.test(lines[idx]!)) {
+  const hasTopBorder = BOX_TOP_RE.test(lines[idx]!)
+  if (hasTopBorder) {
     idx++
     while (idx < lines.length && headerRawLines.length < 6 && !BOX_SEP_RE.test(lines[idx]!)) {
       if (!BOX_CELL_DELIM_RE.test(lines[idx]!)) return null
@@ -524,11 +521,13 @@ function parseBoxTable(
 
   const colCount = boxColCount(lines[idx]!)
   if (colCount < 2) return null
+  const frameLine = hasTopBorder ? lines[start] : BOX_FRAMED_SEP_RE.test(lines[idx]!) ? lines[idx] : undefined
+  const frameIndent = frameLine?.match(/^[ \t]*/)?.[0].length
   idx++ // consume header separator
 
   const header: string[][] = Array.from({ length: colCount }, () => [])
   for (const hl of headerRawLines) {
-    const { trimmed } = splitBoxLine(hl, colCount)
+    const { trimmed } = splitBoxLine(hl, colCount, frameIndent)
     for (let c = 0; c < colCount; c++) {
       if (trimmed[c]) header[c]!.push(trimmed[c]!)
     }
@@ -548,7 +547,7 @@ function parseBoxTable(
       continue
     }
     if (!l.trim() || !BOX_CELL_DELIM_RE.test(l)) break
-    const split = splitBoxLine(l, colCount)
+    const split = splitBoxLine(l, colCount, frameIndent)
     segments.push({ kind: 'line', ...split })
     idx++
   }

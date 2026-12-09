@@ -20,7 +20,7 @@ func uploadFS(t *testing.T) (*FileService, string) {
 		}
 		return nil
 	}, nil)
-	fs.SetAllowedHosts([]string{"box"})
+	fs.SetAllowedHosts([]string{"local", "box"})
 	return fs, root
 }
 

@@ -531,3 +531,103 @@ func TestFileService_DynamicRootRevocationBlocksRemoteCommitAndGitWithoutStartin
 		t.Fatalf("remotePolicySSHCommand calls with empty roots = %d, want 0", sshCalls)
 	}
 }
+
+// The remote listing path must dispatch through the remotePolicySSHCommand
+// seam so the policy script and the read execute in one SSH invocation; the
+// fake seam runs the generated script locally — no SSH is involved.
+func TestListRemoteScopedUsesPolicySeam(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir with space's")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("note.txt", filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := NewFileService(nil, nil)
+	fs.SetAllowedHosts([]string{"user@rohan"})
+	var activeRoots []ScopedRoot
+	fs.SetScopedRoots(func(host string) []ScopedRoot {
+		if host == "user@rohan" {
+			return append([]ScopedRoot(nil), activeRoots...)
+		}
+		return nil
+	})
+	activeRoots = []ScopedRoot{{Path: dir}}
+
+	orig := remotePolicySSHCommand
+	t.Cleanup(func() { remotePolicySSHCommand = orig })
+	var scripts []string
+	remotePolicySSHCommand = func(ctx context.Context, host, script string) *exec.Cmd {
+		scripts = append(scripts, script)
+		return exec.CommandContext(ctx, "sh", "-c", script)
+	}
+
+	wantEntries := func(ents []FileEntry) {
+		t.Helper()
+		byName := map[string]FileEntry{}
+		for _, e := range ents {
+			byName[e.Name] = e
+		}
+		if byName["note.txt"].Type != "file" || byName["sub dir"].Type != "dir" || byName["link.txt"].Type != "link" {
+			t.Fatalf("entries = %+v", ents)
+		}
+	}
+
+	ents, err := fs.List(context.Background(), "user@rohan", dir)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(scripts) != 1 {
+		t.Fatalf("remotePolicySSHCommand calls = %d, want 1", len(scripts))
+	}
+	wantEntries(ents)
+
+	// A "/" session root must pass the lexical precheck (previously rejected
+	// before the policy script ran) while the approved root still confines
+	// the listing to dir.
+	activeRoots = []ScopedRoot{{Path: string(filepath.Separator), ApprovedRoots: []string{dir}}}
+	ents, err = fs.List(context.Background(), "user@rohan", dir)
+	if err != nil {
+		t.Fatalf("List with / root: %v", err)
+	}
+	if len(scripts) != 2 {
+		t.Fatalf("remotePolicySSHCommand calls = %d, want 2", len(scripts))
+	}
+	wantEntries(ents)
+}
+
+func TestFileServiceHostOKLocalMustBeListed(t *testing.T) {
+	// Default (nil allowlist): local-only.
+	fs := NewFileService(nil, nil)
+	if !fs.hostOK("local") || !fs.hostOK("") {
+		t.Fatal("default allowlist must allow local")
+	}
+	if fs.hostOK("user@rohan") {
+		t.Fatal("default allowlist must deny remote hosts")
+	}
+
+	// A configured allowlist is honored exactly: local must be listed so an
+	// incompatible TUI local backend can be excluded.
+	fs.SetAllowedHosts([]string{"user@rohan"})
+	if fs.hostOK("local") || fs.hostOK("") {
+		t.Fatal("unlisted local must be denied once an allowlist is configured")
+	}
+	if !fs.hostOK("user@rohan") {
+		t.Fatal("listed remote must be allowed")
+	}
+	if fs.hostOK("-oProxyCommand=x") {
+		t.Fatal("option-like host must be denied")
+	}
+
+	fs.SetAllowedHosts([]string{"local", "user@rohan"})
+	if !fs.hostOK("local") {
+		t.Fatal("listed local must be allowed")
+	}
+}

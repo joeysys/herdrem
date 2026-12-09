@@ -526,4 +526,189 @@ describe('useCoreSessionsStore', () => {
     expect(store.getDraft(sid)).toBe('unsent draft\nclipped command')
     expect(ws.send).toHaveBeenCalledTimes(1)
   })
+
+  it('cancels the post-ack delayed read when the session closes or switches within 350ms', () => {
+    vi.useFakeTimers()
+    try {
+      const store = useCoreSessionsStore()
+      const sid = 'core:local:local:t1'
+      const sid2 = 'core:local:local:t2'
+      store.applySnapshot({
+        type: 'core_sessions',
+        rev: 1,
+        sessions: [sampleSession({ session_id: sid }), sampleSession({ session_id: sid2, native_address: 't2' })],
+        sources: [{ instance_id: 'local', health: 'ready' }],
+      })
+      store.openSession(sid)
+      vi.mocked(ws.send).mockClear()
+
+      store.sendKeys(sid, ['enter'])
+      const keyReq = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+      store.applyAck({
+        type: 'core_session_ack',
+        op: 'core_session_keys',
+        session_id: sid,
+        turn: 1,
+        request_id: keyReq.request_id,
+      })
+
+      // Closing before the 350ms delay elapses cancels the read entirely.
+      store.closeSession()
+      vi.advanceTimersByTime(500)
+      expect(
+        vi.mocked(ws.send).mock.calls.filter((c) => (c[0] as { type: string }).type === 'core_session_read'),
+      ).toHaveLength(0)
+
+      // Switching to another session cancels the old session's delayed read;
+      // only the new session's own open read is issued.
+      store.openSession(sid)
+      vi.mocked(ws.send).mockClear()
+      store.sendKeys(sid, ['enter'])
+      const keyReq2 = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+      store.applyAck({
+        type: 'core_session_ack',
+        op: 'core_session_keys',
+        session_id: sid,
+        turn: 1,
+        request_id: keyReq2.request_id,
+      })
+      store.openSession(sid2)
+      vi.mocked(ws.send).mockClear()
+      vi.advanceTimersByTime(500)
+      const reads = vi.mocked(ws.send).mock.calls.filter(
+        (c) => (c[0] as { type: string }).type === 'core_session_read',
+      )
+      expect(reads).toHaveLength(0)
+
+      // And a completed delayed read targets the right session.
+      store.sendKeys(sid2, ['enter'])
+      const keyReq3 = vi.mocked(ws.send).mock.calls[0][0] as { request_id: string }
+      store.applyAck({
+        type: 'core_session_ack',
+        op: 'core_session_keys',
+        session_id: sid2,
+        turn: 1,
+        request_id: keyReq3.request_id,
+      })
+      vi.advanceTimersByTime(349)
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_session_read' }))
+      vi.advanceTimersByTime(2)
+      expect(ws.send).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'core_session_read', session_id: sid2 }),
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('leaves loading and notes untouched for unmatched read and keys errors', () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t1'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [sampleSession({ session_id: sid })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.openSession(sid)
+    expect(store.loading).toBe(true)
+
+    // A read error for an unknown request must not clear the active read spinner.
+    store.applyError({
+      type: 'error',
+      op: 'core_session_read',
+      message: 'stale read failure',
+      req_id: 'req-from-before-reconnect',
+    })
+    expect(store.loading).toBe(true)
+
+    // A keys error for an unknown request must not scribble on the session note.
+    store.applyError({
+      type: 'error',
+      op: 'core_session_keys',
+      message: 'stale key failure',
+      request_id: 'stale-key-req',
+    })
+    expect(store.sendNote(sid)).toBe('')
+
+    // A keys error for a pending request on a session that is no longer active
+    // must not surface on the non-active session either.
+    const other = 'core:local:local:t2'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      sessions: [sampleSession({ session_id: sid }), sampleSession({ session_id: other, native_address: 't2' })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.sendKeys(other, ['enter'])
+    const keyReq = vi.mocked(ws.send).mock.calls[vi.mocked(ws.send).mock.calls.length - 1][0] as {
+      request_id: string
+    }
+    store.applyError({
+      type: 'error',
+      op: 'core_session_keys',
+      message: 'keys failed on other session',
+      request_id: keyReq.request_id,
+    })
+    expect(store.sendNote(other)).toBe('')
+    expect(store.sendNote(sid)).toBe('')
+  })
+
+  it('maps an id-less send error to the single pending request and clears send state', () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t1'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [sampleSession({ session_id: sid })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.openSession(sid)
+    store.sendDraft(sid, 'echo hi')
+
+    store.applyError({ type: 'error', op: 'core_session_send', message: 'relay rejected' })
+    expect(store.isSending(sid)).toBe(false)
+    expect(store.sendNote(sid)).toBe('relay rejected')
+
+    // With no active session the id-less error cannot be attributed — pending
+    // send state for the other session stays put.
+    const other = 'core:local:local:t2'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      sessions: [sampleSession({ session_id: sid }), sampleSession({ session_id: other, native_address: 't2' })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.sendDraft(other, 'echo other')
+    store.applyError({ type: 'error', op: 'core_session_send', message: 'unattributable' })
+    expect(store.isSending(other)).toBe(true)
+    expect(store.sendNote(other)).toBe('Sending...')
+  })
+
+  it('clears loading on disconnect even with no in-flight sends', () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t1'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [sampleSession({ session_id: sid })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.openSession(sid)
+    expect(store.loading).toBe(true)
+    store.noteDisconnect()
+    expect(store.loading).toBe(false)
+  })
+
+  it('refuses reads for sessions absent from an accepted snapshot', () => {
+    const store = useCoreSessionsStore()
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [sampleSession({ session_id: 'core:local:local:t2', native_address: 't2' })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    expect(store.requestRead('core:local:local:t1')).toBe(false)
+    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_session_read' }))
+  })
 })

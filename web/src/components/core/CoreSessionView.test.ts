@@ -42,6 +42,13 @@ beforeEach(() => {
   vi.mocked(ws.send).mockClear()
 })
 
+// Live-terminal paints are coalesced through requestAnimationFrame — wait one
+// frame plus a Vue tick before asserting on live screen state.
+async function waitPaint() {
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  await nextTick()
+}
+
 describe('CoreSessionView', () => {
   it('hides Files/Git buttons when capabilities are false and shows them when true', async () => {
     const conn = useConnectionStore()
@@ -248,7 +255,7 @@ describe('CoreSessionView', () => {
       session_id: 'core:local:local:t1',
       data_b64: btoa('\x1b[?2004h'),
     })
-    await nextTick()
+    await waitPaint()
     await w.find('textarea.core-draft-input').setValue('line A\nline B')
     await nextTick()
     vi.mocked(ws.send).mockClear()
@@ -278,7 +285,7 @@ describe('CoreSessionView', () => {
       session_id: 'core:local:local:t1',
       data_b64: btoa('[sudo] password for user:'),
     })
-    await nextTick()
+    await waitPaint()
     const pwInput = w.find('input.core-secret-input')
     expect(pwInput.exists()).toBe(true)
     await pwInput.setValue('my-secret')
@@ -294,6 +301,104 @@ describe('CoreSessionView', () => {
     }))
     // Password field clears immediately after submit.
     expect((pwInput.element as HTMLInputElement).value).toBe('')
+
+    // 3. A half-typed secret is wiped when the live attach drops; while the
+    //    stream is down the banner explains how to reconnect instead of
+    //    offering a no-op "Switch to Live Attach" button.
+    await pwInput.setValue('partial-secret')
+    core.applyAttachClosed({
+      type: 'core_attach_closed',
+      attach_id: 'att-1',
+      session_id: 'core:local:local:t1',
+      reason: 'disconnected',
+    })
+    await nextTick()
+    const banner = w.find('.core-banner.secret')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('Live Attach is not connected. Reconnect to continue securely.')
+    expect(banner.find('.secret-switch-btn').exists()).toBe(false)
+
+    // Re-opening the stream brings the secret form back with an empty value.
+    vi.mocked(ws.send).mockClear()
+    core.openAttach('core:local:local:t1', 'interactive', 80, 24)
+    const reopenReq = vi.mocked(ws.send).mock.calls[0][0] as { req_id?: string }
+    core.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-2',
+      session_id: 'core:local:local:t1',
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: reopenReq.req_id,
+    })
+    // The fresh stream re-prints the prompt; the secret form must come back
+    // empty — the half-typed value was wiped when the attach dropped.
+    core.applyAttachData({
+      type: 'core_attach_data',
+      attach_id: 'att-2',
+      session_id: 'core:local:local:t1',
+      data_b64: btoa('[sudo] password for user:'),
+    })
+    await waitPaint()
+    const pwInput2 = w.find('input.core-secret-input')
+    expect(pwInput2.exists()).toBe(true)
+    expect((pwInput2.element as HTMLInputElement).value).toBe('')
+    w.unmount()
+  })
+
+  it('drops back to text on finish and stops all reads once the session is removed', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('0.2.0', ['core-sessions', 'core-attach'])
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ capabilities: { read: true, send: true, keys: true, attach: true, files: false, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+
+    vi.useFakeTimers()
+    const w = mount(CoreSessionView, {
+      props: { sessionId: 'core:local:local:t1' },
+      global: { stubs: { CoreLiveTerminal: true } },
+    })
+    await nextTick()
+
+    // Enter Observe mode (terminal stubbed), then the session finishes.
+    await w.findAll('.mode-btn')[1].trigger('click')
+    vi.mocked(ws.send).mockClear()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ terminal_state: 'finished', capabilities: { read: true, send: true, keys: true, attach: true, files: false, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+
+    // canAttach dropped -> watcher forces text view and issues exactly one read.
+    expect(w.find('.core-reader-wrap').exists()).toBe(true)
+    const reads = vi.mocked(ws.send).mock.calls.filter((c) => (c[0] as { type: string }).type === 'core_session_read')
+    expect(reads).toHaveLength(1)
+    expect(w.text()).toContain('Terminal process exited')
+
+    // The session then disappears from an authoritative snapshot: removed
+    // banner shows, input is disabled, and no further reads are issued even
+    // after the poll interval fires.
+    vi.mocked(ws.send).mockClear()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+    expect(w.text()).toContain('This Core session was removed')
+    expect(w.find('textarea.core-draft-input').attributes('disabled')).toBeDefined()
+
+    vi.advanceTimersByTime(4000)
+    await nextTick()
+    expect(ws.send).not.toHaveBeenCalled()
+
+    vi.useRealTimers()
     w.unmount()
   })
 })

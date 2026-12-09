@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -121,10 +122,11 @@ func (rc *rpcConn) call(ctx context.Context, method string, params any, out any)
 		case <-stopWatch:
 		}
 	}()
-	defer func() {
+	stopWatching := sync.OnceFunc(func() {
 		close(stopWatch)
 		<-watchDone
-	}()
+	})
+	defer stopWatching()
 
 	if _, err := rc.rw.Write(payload); err != nil {
 		if ctx.Err() != nil {
@@ -145,9 +147,19 @@ func (rc *rpcConn) call(ctx context.Context, method string, params any, out any)
 		if err := json.Unmarshal(line, &resp); err != nil {
 			return fmt.Errorf("decode %s response: %w", method, err)
 		}
+		// An uncorrelated error response (null ID) is a protocol-level failure,
+		// not an unsolicited notification to skip.
+		if resp.ID == nil && resp.Error != nil {
+			stopWatching()
+			return resp.Error
+		}
 		// Skip unsolicited notifications while waiting for our reply.
 		if resp.ID == nil || *resp.ID != id {
 			continue
+		}
+		stopWatching()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if resp.Error != nil {
 			return resp.Error
@@ -191,6 +203,25 @@ func ValidateHello(hello HelloResult) ([]string, error) {
 	return nil, nil
 }
 
+// classifyHelloError maps a failed `hello` RPC to the typed startup errors:
+// an unsupported-generation RPC error means the peer speaks an incompatible
+// protocol, while transport-level failures (closed pipe/socket, EOF) mean the
+// instance is offline — a real RPC error of any other kind is returned as-is.
+func classifyHelloError(err error) error {
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Kind() == "unsupported_generation" {
+			return fmt.Errorf("%w: %w", ErrIncompatible, rpcErr)
+		}
+		return err
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
+		return fmt.Errorf("%w: %w", ErrOffline, err)
+	}
+	return err
+}
+
 // Handshake opens a connection, executes `hello`, and verifies generation and
 // required methods. The returned rpcConn stays open for the caller to use or close.
 func (c *Client) handshakeConn(ctx context.Context) (*rpcConn, HelloResult, error) {
@@ -202,11 +233,7 @@ func (c *Client) handshakeConn(ctx context.Context) (*rpcConn, HelloResult, erro
 	err = rc.call(ctx, "hello", map[string]any{"generation": SupportedGeneration}, &hello)
 	if err != nil {
 		_ = rc.Close()
-		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) && rpcErr.Kind() == "unsupported_generation" {
-			return nil, HelloResult{}, fmt.Errorf("%w: %v", ErrIncompatible, rpcErr)
-		}
-		return nil, HelloResult{}, err
+		return nil, HelloResult{}, classifyHelloError(err)
 	}
 	if _, err := ValidateHello(hello); err != nil {
 		_ = rc.Close()
@@ -236,11 +263,16 @@ func (c *Client) Probe(ctx context.Context, instanceID string) ProbeResult {
 
 	var hello HelloResult
 	if err := rc.call(tctx, "hello", map[string]any{"generation": SupportedGeneration}, &hello); err != nil {
-		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) && rpcErr.Kind() == "unsupported_generation" {
+		err = classifyHelloError(err)
+		if errors.Is(err, ErrIncompatible) {
+			var rpcErr *RPCError
+			msg := err.Error()
+			if errors.As(err, &rpcErr) {
+				msg = rpcErr.Message
+			}
 			res.Health = SourceIncompatible
-			res.Detail = fmt.Sprintf("unsupported protocol generation (%s)", rpcErr.Message)
-			res.Err = fmt.Errorf("%w: %v", ErrIncompatible, rpcErr)
+			res.Detail = fmt.Sprintf("unsupported protocol generation (%s)", msg)
+			res.Err = err
 			return res
 		}
 		res.Health = SourceOffline
@@ -422,12 +454,20 @@ func (c *Client) SendText(ctx context.Context, params SendParams) (SendResult, e
 	}
 }
 
-// SendKeys presses named keys via `terminal.keys`.
+// SendKeys presses named keys via `terminal.keys`. Never auto-retries on
+// timeout: a second submission could double-press the same keys.
 func (c *Client) SendKeys(ctx context.Context, params KeysParams) (KeysResult, error) {
 	tctx, cancel := c.withWriteTimeout(ctx)
 	defer cancel()
 	var res KeysResult
 	err := c.callOnce(tctx, "terminal.keys", params, &res)
+	if isTimeoutErr(err) {
+		return KeysResult{}, &UncertainOutcomeError{
+			Op:     "terminal.keys",
+			Detail: "request timed out; not retried to avoid duplicate input",
+			Cause:  err,
+		}
+	}
 	return res, err
 }
 

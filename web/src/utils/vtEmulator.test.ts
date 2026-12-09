@@ -82,4 +82,139 @@ describe('VtEmulator', () => {
     const ctrlD = new KeyboardEvent('keydown', { key: 'd', ctrlKey: true })
     expect([...encodeKeyboardEventToVt(ctrlD, false)!]).toEqual([4])
   })
+
+  it('clamps vertical cursor moves at scroll margins only inside the region', () => {
+    const vt = new VtEmulator(20, 8)
+    vt.writeText('\x1b[3;6r') // DECSTBM: rows 3..6 → scrollTop=2, scrollBottom=5
+
+    // Cursor above the region clamps at the screen edge, not the top margin.
+    vt.writeText('\x1b[2;4H\x1b[A')
+    expect(vt.cursorRow).toBe(0)
+    vt.writeText('\x1b[2;4H\x1b[F')
+    expect(vt.cursorRow).toBe(0)
+
+    // Cursor below the region clamps at the screen edge, not the bottom margin.
+    vt.writeText('\x1b[7;4H\x1b[B')
+    expect(vt.cursorRow).toBe(7)
+    vt.writeText('\x1b[7;4H\x1b[E')
+    expect(vt.cursorRow).toBe(7)
+
+    // Cursor inside the region still stops at the margins.
+    vt.writeText('\x1b[3;4H\x1b[2A')
+    expect(vt.cursorRow).toBe(2)
+    vt.writeText('\x1b[6;4H\x1b[2B')
+    expect(vt.cursorRow).toBe(5)
+    vt.writeText('\x1b[4;4H\x1b[5A')
+    expect(vt.cursorRow).toBe(2)
+    vt.writeText('\x1b[4;4H\x1b[5E')
+    expect(vt.cursorRow).toBe(5)
+  })
+
+  it('ignores CSI sequences containing intermediate bytes instead of misparsing them', () => {
+    const vt = new VtEmulator(20, 3)
+    // CSI 1 SP G (intermediate byte before the final) must not run CHA —
+    // the old path read the param and moved the cursor to col 0.
+    vt.writeText('AB\x1b[1 GC')
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('ABC')
+    // A valid CSI right after still works.
+    vt.writeText('\x1b[1;1HZ')
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('ZBC')
+  })
+
+  it('recovers to ground after a DCS terminated across a repeated ESC', () => {
+    const vt = new VtEmulator(20, 3)
+    // DCS payload interrupted by ESC ESC \ : the doubled ESC must not eat the ST.
+    vt.writeText('A\x1bPpayload\x1b\x1b\\B')
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('AB')
+  })
+
+  it('does not leak replacement characters when RIS lands mid-UTF-8 sequence', () => {
+    const vt = new VtEmulator(20, 3)
+    const encoder = new TextEncoder()
+    vt.writeText('discard me')
+    vt.writeBytes(encoder.encode('€').subarray(0, 2)) // incomplete 3-byte sequence held by the decoder
+    vt.writeText('\x1bc') // RIS must clear the grid AND drop pending multibyte state
+    vt.writeBytes(encoder.encode('ok'))
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('ok')
+  })
+
+  it('keeps combining marks on the base glyph cell without advancing columns', () => {
+    const vt = new VtEmulator(20, 3)
+    vt.writeText('e\u0301x') // e + combining acute + x
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('e\u0301x')
+    expect(vt.cursorCol).toBe(2)
+  })
+
+  it('keeps a VS16 emoji variation selector on the base glyph cell', () => {
+    const vt = new VtEmulator(20, 3)
+    vt.writeText('✈️x')
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('✈️x')
+    expect(vt.cursorCol).toBe(2)
+  })
+
+  it('maps SGR 4:n colon underline styles without touching colors', () => {
+    const vt = new VtEmulator(20, 3)
+    vt.writeText('\x1b[4:3mX\x1b[4:0mY')
+    expect(vt.renderSgrText({ includeScrollback: false }).split('\n')[0]).toBe('\x1b[4mX\x1b[0mY')
+  })
+
+  it('highlights the leading cell when the cursor sits on a wide continuation', () => {
+    const vt = new VtEmulator(10, 3)
+    vt.writeText('AあB\x1b[3G')
+    expect(vt.cursorCol).toBe(2)
+    expect(vt.renderSgrText({ showCursor: true }).split('\n')[0]).toBe('A\x1b[7mあ\x1b[0mB')
+  })
+
+  it('highlights the cursor cell: 38;5;7 is not inverse, real inverse toggles off', () => {
+    const vt = new VtEmulator(10, 2)
+    vt.writeText('\x1b[38;5;7mX\x1b[0m \x1b[7mY')
+    // Cursor on the palette-colored X: palette index 7 must not be mistaken
+    // for SGR inverse, so ;7 is appended.
+    vt.writeText('\x1b[1G')
+    expect(vt.renderSgrText({ showCursor: true })).toContain('\x1b[38;5;7;7m')
+    // Cursor on the genuinely inverse Y: ;27 appended to toggle it back off.
+    vt.writeText('\x1b[3G')
+    expect(vt.renderSgrText({ showCursor: true })).toContain('7;27m')
+  })
+
+  it('repairs wide-cell halves after DCH deletes across a CJK glyph', () => {
+    const vt = new VtEmulator(10, 3)
+    vt.writeText('AあB')
+    // Cursor on B (col 3): delete it, leaving あ alone, then erase must not
+    // leave a dangling continuation cell.
+    vt.writeText('\x1b[4G\x1b[P')
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('Aあ')
+    vt.writeText('\x1b[2G\x1b[P') // delete the あ lead cell
+    const line = vt.visiblePlainText().split('\n')[0]
+    expect(line).toBe('A')
+    expect(vt.renderSgrText({ includeScrollback: false })).not.toContain('あ')
+  })
+
+  it('consumes SGR 58 underline-color operands without changing rendition', () => {
+    const vt = new VtEmulator(20, 3)
+    vt.writeText('\x1b[31;58;2;1;2;3mX\x1b[0m')
+    const sgr = vt.renderSgrText({ includeScrollback: false })
+    expect(sgr).toContain('\x1b[31mX')
+    expect(sgr).not.toContain('58')
+    // Incomplete operands are swallowed, not reinterpreted as SGRs.
+    vt.reset()
+    vt.writeText('\x1b[58;2mY')
+    expect(vt.renderSgrText({ includeScrollback: false })).toContain('Y')
+    expect(vt.renderSgrText({ includeScrollback: false })).not.toContain('\x1b[2mY')
+  })
+
+  it('encodes AltGraph output as the printable char and astral keys as UTF-8', () => {
+    // AltGr on e.g. a German layout: key '@' with ctrl+alt (AltGraph) must NOT
+    // become ESC@ — it is printable text.
+    const altGr = new KeyboardEvent('keydown', { key: '@', ctrlKey: true, altKey: true })
+    expect(new TextDecoder().decode(encodeKeyboardEventToVt(altGr, false)!)).toBe('@')
+
+    // A plain Alt+x chord still sends ESC-prefixed x.
+    const altX = new KeyboardEvent('keydown', { key: 'x', altKey: true })
+    expect(new TextDecoder().decode(encodeKeyboardEventToVt(altX, false)!)).toBe('\x1bx')
+
+    // Astral printable characters (surrogate pairs) go through as UTF-8.
+    const emoji = new KeyboardEvent('keydown', { key: '😀' })
+    expect(new TextDecoder().decode(encodeKeyboardEventToVt(emoji, false)!)).toBe('😀')
+  })
 })

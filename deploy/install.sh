@@ -108,14 +108,25 @@ env_file="$config_dir/herdrem.env"
 unit_dir="$HOME/.config/systemd/user"
 unit_file="$unit_dir/herdrem.service"
 
+path_begin='# BEGIN herdrem-install.sh managed PATH'
+path_end='# END herdrem-install.sh managed PATH'
+
 # Read the last active HERDREM_BACKENDS assignment from an env file (matching
 # systemd EnvironmentFile= / herdrem env-file precedence) so re-running
 # `./deploy/install.sh` without flags preserves an existing Core-only or
 # dual-backend deployment instead of silently reverting to TUI-only.
 read_env_backends() {
-    local file="$1" line val found=""
+    local file="$1" line val found="" managed='' inside=0
     [[ -f "$file" ]] || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "$path_begin" ]]; then
+            inside=1
+            continue
+        fi
+        if [[ "$line" == "$path_end" ]]; then
+            inside=0
+            continue
+        fi
         line="${line#"${line%%[![:space:]]*}"}"
         [[ -n "$line" && "${line:0:1}" != "#" ]] || continue
         line="${line#export }"
@@ -129,9 +140,16 @@ read_env_backends() {
             elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
                 val="${val:1:${#val}-2}"
             fi
-            found="$val"
+            if (( inside )); then
+                managed="$val"
+            else
+                found="$val"
+            fi
         fi
     done <"$file"
+    # A user-set assignment outside the managed block wins on rerun; a legacy
+    # managed HERDREM_BACKENDS migrates out of the block as the fallback.
+    found="${found:-$managed}"
     [[ -n "$found" ]] || return 1
     printf '%s\n' "$found"
 }
@@ -550,8 +568,6 @@ systemd_quote() {
     printf '"%s"' "$value"
 }
 
-path_begin='# BEGIN herdrem-install.sh managed PATH'
-path_end='# END herdrem-install.sh managed PATH'
 path_value="$install_dir"
 if [[ -n "$herdr_bin_dir" && ":$path_value:" != *":$herdr_bin_dir:"* ]]; then
     path_value="$path_value:$herdr_bin_dir"
@@ -562,30 +578,41 @@ fi
 path_value="$path_value:/usr/local/bin:/usr/bin:/bin"
 
 managed_block="$path_begin"
-if [[ "$normalized_backends" != "tui" ]] || (( backends_explicit )); then
-    managed_block+=$'\n'"HERDREM_BACKENDS=$(systemd_quote "$normalized_backends")"
-fi
 if [[ -n "$herdr_path" ]]; then
     managed_block+=$'\n'"HERDR_BIN=$(systemd_quote "$herdr_path")"
 fi
 managed_block+=$'\n'"PATH=$(systemd_quote "$path_value")"
 managed_block+=$'\n'"$path_end"
 
-if grep -qFx -- "$path_begin" "$env_file"; then
-    grep -qFx -- "$path_end" "$env_file" || die "incomplete managed PATH block in $env_file"
-    temp_env="$(mktemp "${env_file}.XXXXXX")"
-    awk -v begin="$path_begin" -v end="$path_end" '
-        $0 == begin { skip = 1; next }
-        skip && $0 == end { skip = 0; next }
-        !skip { print }
-    ' "$env_file" >"$temp_env"
-    printf '\n%s\n' "$managed_block" >>"$temp_env"
-    chmod 0600 "$temp_env"
-    mv -- "$temp_env" "$env_file"
-else
-    printf '\n%s\n' "$managed_block" >>"$env_file"
-    chmod 0600 "$env_file"
+backend_line=''
+if [[ "$normalized_backends" != "tui" ]] || (( backends_explicit )); then
+    backend_line="HERDREM_BACKENDS=$(systemd_quote "$normalized_backends")"
 fi
+
+# Single atomic rewrite: strip the managed block (failing on an incomplete
+# one), and — only when --backends was passed explicitly — replace the last
+# user HERDREM_BACKENDS in place. Otherwise the backend line is appended once
+# if no user assignment exists, then the fresh managed block is appended.
+temp_env="$(mktemp "${env_file}.XXXXXX")"
+if ! awk -v begin="$path_begin" -v end="$path_end" -v explicit="$backends_explicit" -v backend="$backend_line" '
+    $0 == begin { skip = 1; next }
+    skip && $0 == end { skip = 0; next }
+    !skip {
+        lines[++n] = $0
+        if ($0 ~ /^[[:space:]]*(export[[:space:]]+)?HERDREM_BACKENDS=/) last = n
+    }
+    END {
+        if (skip) exit 1
+        for (i = 1; i <= n; i++) if (explicit && i == last) print backend; else print lines[i]
+        if (!last && backend != "") print backend
+    }
+' "$env_file" >"$temp_env"; then
+    rm -f -- "$temp_env"
+    die "incomplete managed PATH block in $env_file"
+fi
+printf '\n%s\n' "$managed_block" >>"$temp_env"
+chmod 0600 "$temp_env"
+mv -- "$temp_env" "$env_file"
 
 render_unit() {
     local target="$1"

@@ -26,6 +26,8 @@ import type {
 
 export type SourceFilter = 'all' | 'tui' | 'core'
 
+type PendingCoreRequest = { sessionId: string; scope: string; epoch: number }
+
 export interface CoreAttachSessionState {
   status: 'opening' | 'open' | 'closed' | 'error'
   attachId: string
@@ -68,6 +70,12 @@ export function coreSessionTitle(s: CoreSession): string {
     if (base) return base
   }
   return s.native_address || s.session_id
+}
+
+/** Status bucket used by the shared status filter chips: done/blocked/working/idle. */
+export function coreSessionBucket(s: CoreSession): string {
+  if (s.terminal_state === 'finished') return 'done'
+  return ['blocked', 'working', 'done'].includes(s.agent_state) ? s.agent_state : 'idle'
 }
 
 export function coreCwdBase(s: CoreSession): string {
@@ -119,6 +127,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   let lastSnapshotRev = 0
 
   const sessions = ref<CoreSession[]>([])
+  const hasSnapshot = ref(false)
   const sources = ref<CoreSourceStatus[]>([])
   const spaces = ref<CoreSpaceInfo[]>([])
   const activeSessionId = ref('')
@@ -142,7 +151,8 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   const attachBySession = ref<Record<string, CoreAttachSessionState>>({})
 
   const pendingSendByReqId = new Map<string, { sessionId: string; text: string; scope: string; epoch: number }>()
-  const pendingReadByReqId = new Map<string, { sessionId: string; scope: string; epoch: number }>()
+  const pendingReadByReqId = new Map<string, PendingCoreRequest>()
+  const pendingKeysByReqId = new Map<string, PendingCoreRequest>()
   const pendingApproveByReqId = new Map<string, { sessionId: string; promptId: string; scope: string; epoch: number }>()
   const pendingAttachOpenByReqId = new Map<string, { sessionId: string; mode: CoreAttachMode; cols: number; rows: number; scope: string; epoch: number }>()
   const activeAttachOpenReqBySession = new Map<string, string>()
@@ -159,6 +169,40 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
 
   function scopedKey(sessionId: string, scope = relayScope.value): string {
     return `${scope}::${sessionId}`
+  }
+
+  // Post-send reads are delayed briefly so the remote terminal can process
+  // input; the delay is scoped to the session/epoch that scheduled it.
+  let delayedRead: ReturnType<typeof setTimeout> | undefined
+  function cancelDelayedRead() {
+    clearTimeout(delayedRead)
+    delayedRead = undefined
+  }
+  function scheduleRead(sessionId: string) {
+    if (sessionId !== activeSessionId.value) return
+    cancelDelayedRead()
+    const epoch = connEpoch
+    const scope = relayScope.value
+    delayedRead = setTimeout(() => {
+      delayedRead = undefined
+      if (epoch === connEpoch && scope === relayScope.value && sessionId === activeSessionId.value) {
+        requestRead(sessionId)
+      }
+    }, 350)
+  }
+
+  // Uncorrelated errors (no request_id) may only be attributed when exactly
+  // one request of that op is pending for the current session/epoch/scope.
+  function errorRequestID<T extends PendingCoreRequest>(
+    id: string | undefined,
+    pending: Map<string, T>,
+  ): string | undefined {
+    if (id || pending.size !== 1) return id
+    const [candidate, record] = pending.entries().next().value!
+    return record.epoch === connEpoch && record.scope === relayScope.value &&
+      record.sessionId === activeSessionId.value
+      ? candidate
+      : undefined
   }
 
   function loadCache(): Record<string, CoreContentCacheEntry> {
@@ -220,6 +264,20 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
 
   function isSending(sessionId: string): boolean {
     return Boolean(activeSendReqBySession.value[sessionId])
+  }
+
+  /**
+   * Appends a file path to a live session's local draft (for "fill into
+   * terminal" actions in the file browser/preview). Never touches TUI panes.
+   */
+  function fillDraftPath(sessionId: string, path: string): boolean {
+    if (!sessionId || !path) return false
+    const s = sessions.value.find((x) => x.session_id === sessionId)
+    if (!s || s.terminal_state === 'finished' || !s.capabilities.send) return false
+    const existing = getDraft(sessionId)
+    const next = existing && !/\s$/.test(existing) ? `${existing} ${path}` : `${existing}${path}`
+    setDraft(sessionId, next)
+    return true
   }
 
   function sendNote(sessionId: string): string {
@@ -298,6 +356,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     sessions.value = msg.sessions || []
     sources.value = msg.sources || []
     spaces.value = msg.spaces || []
+    hasSnapshot.value = true
     // Drop cached approval prompts for any session that is no longer live+blocked
     // or whose turn moved forward.
     const liveBlocked = new Map<string, number>()
@@ -355,8 +414,10 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     if (msg.req_id) {
       const pending = pendingReadByReqId.get(msg.req_id)
       // Drop any request-scoped read reply whose req_id is unknown (e.g. cleared
-      // on relay switch or disconnect) or belongs to a prior epoch/scope.
-      if (!pending || pending.epoch !== connEpoch || pending.scope !== relayScope.value) {
+      // on relay switch or disconnect), belongs to a prior epoch/scope, or was
+      // issued for a different session.
+      if (!pending || pending.epoch !== connEpoch || pending.scope !== relayScope.value ||
+        pending.sessionId !== msg.session_id) {
         pendingReadByReqId.delete(msg.req_id)
         return
       }
@@ -405,9 +466,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       if (getDraft(pending.sessionId) === pending.text) {
         setDraft(pending.sessionId, '')
       }
-      if (pending.sessionId === activeSessionId.value) {
-        setTimeout(() => requestRead(pending.sessionId), 350)
-      }
+      scheduleRead(pending.sessionId)
       return
     }
 
@@ -424,9 +483,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       }
       clearApproval(pending.sessionId)
       setApprovalNote(pending.sessionId, '')
-      if (pending.sessionId === activeSessionId.value) {
-        setTimeout(() => requestRead(pending.sessionId), 350)
-      }
+      scheduleRead(pending.sessionId)
       return
     }
 
@@ -448,8 +505,16 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     }
 
     // Key acknowledgements (`core_session_keys`) never release a pending text send lock.
+    if (msg.op === 'core_session_keys' && msg.request_id) {
+      const pending = pendingKeysByReqId.get(msg.request_id)
+      if (!pending) return
+      pendingKeysByReqId.delete(msg.request_id)
+      if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+      scheduleRead(pending.sessionId)
+      return
+    }
     if (sid && sid === activeSessionId.value) {
-      setTimeout(() => requestRead(sid), 350)
+      scheduleRead(sid)
     }
   }
 
@@ -496,7 +561,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
 
   function applyAttachResize(msg: CoreAttachResize) {
     const cur = attachBySession.value[msg.session_id]
-    if (!cur || cur.attachId !== msg.attach_id) return
+    if (!cur || cur.status !== 'open' || cur.attachId !== msg.attach_id) return
     attachBySession.value = {
       ...attachBySession.value,
       [msg.session_id]: { ...cur, cols: msg.cols, rows: msg.rows },
@@ -506,13 +571,13 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
 
   function applyAttachData(msg: CoreAttachData) {
     const cur = attachBySession.value[msg.session_id]
-    if (!cur || cur.attachId !== msg.attach_id) return
+    if (!cur || cur.status !== 'open' || cur.attachId !== msg.attach_id) return
     emitAttachEvent(msg.session_id, { kind: 'data', msg })
   }
 
   function applyAttachClosed(msg: CoreAttachClosed) {
     const cur = attachBySession.value[msg.session_id]
-    if (!cur || !cur.attachId || cur.attachId !== msg.attach_id) return
+    if (!cur || cur.status !== 'open' || !cur.attachId || cur.attachId !== msg.attach_id) return
     attachBySession.value = {
       ...attachBySession.value,
       [msg.session_id]: {
@@ -528,13 +593,14 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
 
   function applyError(msg: ErrorMsg) {
     if (msg.op === 'core_session_send') {
-      if (!msg.request_id) return
-      const pending = pendingSendByReqId.get(msg.request_id)
+      const reqId = errorRequestID(msg.request_id, pendingSendByReqId)
+      if (!reqId) return
+      const pending = pendingSendByReqId.get(reqId)
       if (!pending) return
-      pendingSendByReqId.delete(msg.request_id)
+      pendingSendByReqId.delete(reqId)
       if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
 
-      if (activeSendReqBySession.value[pending.sessionId] === msg.request_id) {
+      if (activeSendReqBySession.value[pending.sessionId] === reqId) {
         const nextActive = { ...activeSendReqBySession.value }
         delete nextActive[pending.sessionId]
         activeSendReqBySession.value = nextActive
@@ -550,10 +616,16 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     }
 
     if (msg.op === 'core_session_keys') {
+      const reqId = errorRequestID(msg.request_id, pendingKeysByReqId)
+      if (!reqId) return
+      const pending = pendingKeysByReqId.get(reqId)
+      if (!pending) return
+      pendingKeysByReqId.delete(reqId)
+      if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+      if (pending.sessionId !== activeSessionId.value) return
       // Key failures never unlock an in-flight core_session_send request.
-      const sid = activeSessionId.value
-      if (sid && !activeSendReqBySession.value[sid]) {
-        setSendNote(sid, msg.message || 'Could not send keys.')
+      if (!activeSendReqBySession.value[pending.sessionId]) {
+        setSendNote(pending.sessionId, msg.message || 'Could not send keys.')
       }
       return
     }
@@ -568,12 +640,13 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     }
 
     if (msg.op === 'core_session_approve') {
-      if (msg.request_id) {
-        const pending = pendingApproveByReqId.get(msg.request_id)
+      const approveReqId = errorRequestID(msg.request_id, pendingApproveByReqId)
+      if (approveReqId) {
+        const pending = pendingApproveByReqId.get(approveReqId)
         if (!pending) return
-        pendingApproveByReqId.delete(msg.request_id)
+        pendingApproveByReqId.delete(approveReqId)
         if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
-        if (activeApproveReqBySession.value[pending.sessionId] === msg.request_id) {
+        if (activeApproveReqBySession.value[pending.sessionId] === approveReqId) {
           const nextActive = { ...activeApproveReqBySession.value }
           delete nextActive[pending.sessionId]
           activeApproveReqBySession.value = nextActive
@@ -590,13 +663,14 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     }
 
     if (msg.op === 'core_attach_open') {
-      if (msg.req_id && pendingAttachOpenByReqId.has(msg.req_id)) {
-        const pending = pendingAttachOpenByReqId.get(msg.req_id)!
-        pendingAttachOpenByReqId.delete(msg.req_id)
+      const openReqId = errorRequestID(msg.req_id, pendingAttachOpenByReqId)
+      if (openReqId && pendingAttachOpenByReqId.has(openReqId)) {
+        const pending = pendingAttachOpenByReqId.get(openReqId)!
+        pendingAttachOpenByReqId.delete(openReqId)
         if (
           pending.epoch !== connEpoch ||
           pending.scope !== relayScope.value ||
-          activeAttachOpenReqBySession.get(pending.sessionId) !== msg.req_id
+          activeAttachOpenReqBySession.get(pending.sessionId) !== openReqId
         ) {
           return
         }
@@ -637,17 +711,18 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     }
 
     if (msg.op === 'core_session_read') {
-      if (msg.req_id && pendingReadByReqId.has(msg.req_id)) {
-        const pending = pendingReadByReqId.get(msg.req_id)!
-        pendingReadByReqId.delete(msg.req_id)
-        if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+      const reqId = errorRequestID(msg.req_id, pendingReadByReqId)
+      if (!reqId) return
+      const pending = pendingReadByReqId.get(reqId)
+      if (!pending) return
+      pendingReadByReqId.delete(reqId)
+      if (pending.epoch !== connEpoch || pending.scope !== relayScope.value) return
+      if (pending.sessionId !== activeSessionId.value) return
+      loading.value = false
+      if (!activeSendReqBySession.value[pending.sessionId]) {
+        setSendNote(pending.sessionId, msg.message || 'Could not read terminal output.')
       }
-      if (activeSessionId.value) {
-        loading.value = false
-        if (!activeSendReqBySession.value[activeSessionId.value]) {
-          setSendNote(activeSessionId.value, msg.message || 'Could not read terminal output.')
-        }
-      }
+      return
     }
   }
 
@@ -669,6 +744,9 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   function noteDisconnect() {
     connEpoch++
     lastSnapshotRev = 0
+    loading.value = false
+    pendingKeysByReqId.clear()
+    cancelDelayedRead()
     pendingReadByReqId.clear()
     pendingAttachOpenByReqId.clear()
     activeAttachOpenReqBySession.clear()
@@ -713,18 +791,22 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   }
 
   function openSession(sessionId: string) {
+    cancelDelayedRead()
     activeSessionId.value = sessionId
-    loading.value = true
-    requestRead(sessionId)
+    loading.value = requestRead(sessionId)
   }
 
   function closeSession() {
+    cancelDelayedRead()
     activeSessionId.value = ''
     loading.value = false
   }
 
   function requestRead(sessionId = activeSessionId.value, lines = 300) {
     if (!sessionId) return false
+    // A session absent from an already-received authoritative snapshot was
+    // removed — skip the read entirely instead of racing a doomed request.
+    if (hasSnapshot.value && !sessions.value.some((s) => s.session_id === sessionId)) return false
     const reqId = uid()
     pendingReadByReqId.set(reqId, { sessionId, scope: relayScope.value, epoch: connEpoch })
     const ok = ws.send({
@@ -774,17 +856,26 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   function sendKeys(sessionId: string, keys: string[]): boolean {
     if (!sessionId || !keys.length) return false
     const requestId = uid()
+    // Bound the pending map: drop the oldest entry once the cap is reached.
+    if (pendingKeysByReqId.size >= 256) {
+      const oldest = pendingKeysByReqId.keys().next().value
+      if (oldest !== undefined) pendingKeysByReqId.delete(oldest)
+    }
+    pendingKeysByReqId.set(requestId, { sessionId, scope: relayScope.value, epoch: connEpoch })
     const ok = ws.send({
       type: 'core_session_keys',
       session_id: sessionId,
       keys,
       request_id: requestId,
     })
-    if (!ok && !activeSendReqBySession.value[sessionId]) {
-      setSendNote(sessionId, 'Not connected. Keys were not sent.')
+    if (!ok) {
+      pendingKeysByReqId.delete(requestId)
+      if (!activeSendReqBySession.value[sessionId]) {
+        setSendNote(sessionId, 'Not connected. Keys were not sent.')
+      }
       return false
     }
-    return ok
+    return true
   }
 
   function runSession(opts: Omit<CoreSessionRunReq, 'type' | 'req_id'>): boolean {
@@ -992,6 +1083,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     connEpoch++
     lastSnapshotRev = 0
     sessions.value = []
+    hasSnapshot.value = false
     sources.value = []
     spaces.value = []
     activeSessionId.value = ''
@@ -1005,15 +1097,18 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     attachBySession.value = {}
     pendingSendByReqId.clear()
     pendingReadByReqId.clear()
+    pendingKeysByReqId.clear()
     pendingApproveByReqId.clear()
     pendingAttachOpenByReqId.clear()
     activeAttachOpenReqBySession.clear()
     pendingAttachInputByReqId.clear()
+    cancelDelayedRead()
   }
 
   return {
     relayScope,
     sessions,
+    hasSnapshot,
     sources,
     spaces,
     sourceFilter,
@@ -1033,6 +1128,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     getDraft,
     setDraft,
     isSending,
+    fillDraftPath,
     sendNote,
     setSendNote,
     getApproval,

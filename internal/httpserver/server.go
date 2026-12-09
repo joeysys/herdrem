@@ -1111,6 +1111,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close(websocket.StatusInternalError, "")
 
+	// Allow a full 256 KiB attach input plus its base64 and JSON overhead.
+	conn.SetReadLimit(512 << 10)
+
 	ctx := r.Context()
 
 	// Send hello — only advertise TUI features when the TUI backend is enabled.

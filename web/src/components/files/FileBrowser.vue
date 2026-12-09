@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useFilesStore } from '../../stores/files'
 import { useConnectionStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { useHaptic } from '../../composables/useHaptic'
 import { useTheme } from '../../composables/useTheme'
 import { useUploadsStore, type UploadItem } from '../../stores/uploads'
@@ -15,6 +16,7 @@ import type { FileEntry } from '../../api/types'
 const files = useFilesStore()
 const conn = useConnectionStore()
 const term = useTerminalStore()
+const coreSessions = useCoreSessionsStore()
 const uploads = useUploadsStore()
 const { haptic } = useHaptic()
 const { isEink } = useTheme()
@@ -146,10 +148,21 @@ function toggleStar(e: FileEntry) {
   safeStorage.setItem(STAR_KEY, JSON.stringify([...starred.value]))
 }
 
+/** Fill a path into the owning terminal — a Core session draft for `core:*`
+ * targets, the TUI pane otherwise (never falls back to TUI for Core ids). */
+function fillTerminalPath(path: string) {
+  const id = files.paneId
+  if (id.startsWith('core:')) {
+    coreSessions.fillDraftPath(id, path)
+    return
+  }
+  term.fillPath(path)
+}
+
 function fillEntryPath(e: FileEntry) {
   haptic()
   const rel = getRelativePath(e)
-  term.fillPath(rel)
+  fillTerminalPath(rel)
 }
 
 const currentDirRelPath = computed(() => {
@@ -162,7 +175,7 @@ const currentDirRelPath = computed(() => {
 
 function fillCurrentDir() {
   haptic()
-  term.fillPath(currentDirRelPath.value)
+  fillTerminalPath(currentDirRelPath.value)
 }
 
 function onEntry(name: string, type: string) {
@@ -285,7 +298,7 @@ function uploadedRelPath(it: UploadItem): string {
 
 function fillUploaded(it: UploadItem) {
   haptic()
-  term.fillPath(uploadedRelPath(it))
+  fillTerminalPath(uploadedRelPath(it))
 }
 
 function statusText(it: UploadItem): string {

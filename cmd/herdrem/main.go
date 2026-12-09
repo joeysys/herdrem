@@ -129,6 +129,7 @@ func main() {
 	// Optional TUI backend (skipped completely in core-only mode).
 	var client herdr.Client
 	var poller *poll.Poller
+	var activeHosts []string
 	if tuiEnabled {
 		// Herdr client — real CLI when available, fake otherwise (dev).
 		// In production (--require-herdr), a missing CLI is a fatal error so
@@ -155,7 +156,6 @@ func main() {
 		// (protocol >= 22). In TUI-only mode an incompatible host exits startup;
 		// when Core is also enabled, incompatible TUI hosts are logged and skipped
 		// so Core sessions stay available.
-		var activeHosts []string
 		if client != nil {
 			for _, host := range cfg.Hosts() {
 				st, err := client.ServerStatus(context.Background(), host)
@@ -182,7 +182,9 @@ func main() {
 				}
 				activeHosts = append(activeHosts, host)
 			}
-			if len(activeHosts) > 0 {
+			if len(activeHosts) == 0 {
+				client = nil
+			} else {
 				poller = poll.New(client, activeHosts, cfg.Kinds(), h, logger, 0)
 				poller.SetStatePath(cfg.DataDir + "/poller_state.json")
 				applyTiming := func(p store.Prefs) {
@@ -251,7 +253,7 @@ func main() {
 		}
 		return out
 	}
-	fileAllowedHosts := mergeAllowedHosts(tuiEnabled, cfg.Hosts(), coreMgr)
+	fileAllowedHosts := mergeAllowedHosts(tuiEnabled, activeHosts, coreMgr)
 	fileSvc := service.NewFileService(fileRoots, logger)
 	fileSvc.SetScopedRoots(func(host string) []service.ScopedRoot {
 		var out []service.ScopedRoot
@@ -315,7 +317,7 @@ func main() {
 	// Core File/Git host mappings (HERDREM_CORE_HOST_MAP) must never expand
 	// TUI pane/session/worktree SSH authorization.
 	if tuiEnabled {
-		svc.SetAllowedHosts(cfg.Hosts())
+		svc.SetAllowedHosts(activeHosts)
 	}
 
 	// Web Push is off until a browser on a stable origin turns it on.
@@ -403,8 +405,13 @@ func main() {
 	if poller != nil {
 		go poller.Run(ctx)
 	}
+	var coreDone chan struct{}
 	if coreMgr != nil {
-		go coreMgr.Run(ctx)
+		coreDone = make(chan struct{})
+		go func() {
+			defer close(coreDone)
+			coreMgr.Run(ctx)
+		}()
 	}
 
 	// Tunnel error channel — if --tunnel is requested and cloudflared fails, cancel server
@@ -437,6 +444,13 @@ func main() {
 		exitCode = 1
 	}
 	cancel()
+	if coreDone != nil {
+		select {
+		case <-coreDone:
+		case <-time.After(5 * time.Second):
+			logger.Warn("timed out waiting for Core subscriptions to close")
+		}
+	}
 	_ = httpSrv.Shutdown(context.Background())
 	if pprofSrv != nil {
 		_ = pprofSrv.Shutdown(context.Background())

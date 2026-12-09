@@ -2,6 +2,11 @@
 import { computed, ref } from 'vue'
 import { useAgentsStore } from '../../stores/connection'
 
+const props = defineProps<{
+  coreCounts?: { blocked: number; working: number; done: number }
+  coreOnly?: boolean
+}>()
+
 const agents = useAgentsStore()
 const touchedUnavailable = ref(false)
 
@@ -49,12 +54,12 @@ const uncommittedReason = computed(() => {
 
 function statValue(v: (typeof STATUSES)[number]['v']): string | number {
   if (v === 'uncommitted') return agents.uncommittedSummary.display
-  return agents.counts[v]
+  return (agents.counts[v] || 0) + (props.coreCounts?.[v] || 0)
 }
 
 function statAriaLabel(s: (typeof STATUSES)[number]): string {
   if (s.v === 'uncommitted') return uncommittedAriaLabel.value
-  return `Filter by ${s.label}: ${agents.counts[s.v]}`
+  return `Filter by ${s.label}: ${(agents.counts[s.v] || 0) + (props.coreCounts?.[s.v] || 0)}`
 }
 
 function onStatClick(v: (typeof STATUSES)[number]['v']) {
@@ -113,8 +118,8 @@ function onStatClick(v: (typeof STATUSES)[number]['v']) {
       </div>
     </div>
 
-    <!-- Kind chips + type select (below search) -->
-    <div class="chip-rows">
+    <!-- Kind chips + type select (below search) — TUI-only controls -->
+    <div v-if="!coreOnly" class="chip-rows">
       <div class="chip-row" role="group" aria-label="Kind filter">
         <button
           v-for="k in KINDS" :key="k.v"

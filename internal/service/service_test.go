@@ -333,7 +333,8 @@ func TestAllowedHost(t *testing.T) {
 		t.Error("unconfigured host must be rejected when no allowlist is set")
 	}
 
-	// With allowlist: only listed remotes allowed.
+	// With allowlist: only listed hosts are allowed — local/empty must be
+	// listed explicitly so an incompatible TUI local backend can be excluded.
 	s.SetAllowedHosts([]string{"build-server", "relay-2"})
 	if !s.allowedHost("build-server") {
 		t.Error("configured remote should be allowed")
@@ -341,8 +342,20 @@ func TestAllowedHost(t *testing.T) {
 	if s.allowedHost("evil.example.com") {
 		t.Error("non-listed remote must be rejected")
 	}
-	if s.allowedHost("local") == false {
-		t.Error("local must always be allowed")
+	if s.allowedHost("local") {
+		t.Error("unlisted local must be rejected once an allowlist is configured")
+	}
+	if s.allowedHost("") {
+		t.Error("empty host normalizes to unlisted local and must be rejected")
+	}
+
+	// An explicitly listed local is allowed again.
+	s.SetAllowedHosts([]string{"local", "build-server"})
+	if !s.allowedHost("local") {
+		t.Error("listed local should be allowed")
+	}
+	if !s.allowedHost("") {
+		t.Error("empty host should normalize to listed local")
 	}
 }
 

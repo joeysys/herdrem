@@ -251,6 +251,9 @@ func (s *AttachStream) writeLocked(op string, fn func() (int, error)) error {
 
 	timedOut := fallbackTimedOut.Load() || isTimeoutErr(err)
 	s.abort()
+	if written == 0 && s.userClosed.Load() {
+		return io.ErrClosedPipe
+	}
 	if timedOut {
 		return &UncertainOutcomeError{
 			Op:     op,
@@ -264,9 +267,6 @@ func (s *AttachStream) writeLocked(op string, fn func() (int, error)) error {
 			Detail: "attach stream write failed mid-frame; stream closed",
 			Cause:  err,
 		}
-	}
-	if s.userClosed.Load() {
-		return io.ErrClosedPipe
 	}
 	return err
 }
@@ -361,11 +361,7 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 	}
 	if err := rc.call(setupCtx, "hello", helloParams, &hello); err != nil {
 		_ = rc.Close()
-		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) && rpcErr.Kind() == "unsupported_generation" {
-			return nil, fmt.Errorf("%w: %v", ErrIncompatible, rpcErr)
-		}
-		return nil, err
+		return nil, classifyHelloError(err)
 	}
 	if _, err := ValidateHello(hello); err != nil {
 		_ = rc.Close()
@@ -410,6 +406,7 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 	var attachRes AttachResult
 	var replyErr error
 	var buffered []rawFrame
+	bufferedBytes := 0
 	if writeErr == nil {
 		for {
 			f, rerr := readFrame(rc.r)
@@ -421,15 +418,29 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 				}
 				break
 			}
+			if f.channel == 0 && f.kind == FrameClose {
+				replyErr = errors.New("core closed terminal.attach before replying")
+				break
+			}
 			if f.channel != 0 || f.kind != FrameData {
 				// Preserve any early stream frame defensively (spec guarantees
-				// reply precedes stream frames, but buffering prevents data loss).
+				// reply precedes stream frames, but buffering prevents data loss)
+				// — bounded so a hostile peer cannot stall setup with floods.
+				if len(buffered) >= 16 || len(f.payload) > MaxFramePayload-bufferedBytes {
+					replyErr = errors.New("too many early terminal.attach frames")
+					break
+				}
 				buffered = append(buffered, f)
+				bufferedBytes += len(f.payload)
 				continue
 			}
 			var resp rpcResponse
 			if uerr := json.Unmarshal(f.payload, &resp); uerr != nil {
 				replyErr = fmt.Errorf("decode terminal.attach reply: %w", uerr)
+				break
+			}
+			if resp.ID == nil && resp.Error != nil {
+				replyErr = resp.Error
 				break
 			}
 			if resp.ID == nil || *resp.ID != reqID {
@@ -448,6 +459,10 @@ func (c *Client) Attach(ctx context.Context, params AttachParams) (*AttachStream
 
 	close(stopWatch)
 	<-watchDone
+	if err := setupCtx.Err(); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
 	if dlr, ok := rc.rw.(connDeadliner); ok {
 		_ = dlr.SetDeadline(time.Time{})
 	}

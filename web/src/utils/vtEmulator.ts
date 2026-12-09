@@ -158,8 +158,8 @@ export class VtEmulator {
 
   private state: ParserState = 'ground'
   private csiBuf = ''
+  private csiInvalid = false
   private oscBuf = ''
-  private escInter = ''
   private decoder = new TextDecoder('utf-8', { fatal: false })
 
   constructor(cols = 80, rows = 24, maxScrollback = 1000) {
@@ -197,8 +197,11 @@ export class VtEmulator {
     this.grid = this.createGrid(this.cols, this.rows)
     this.state = 'ground'
     this.csiBuf = ''
+    this.csiInvalid = false
     this.oscBuf = ''
-    this.escInter = ''
+    // Drop any pending multibyte state so a reset mid-UTF-8-sequence can't
+    // emit replacement characters afterwards.
+    this.decoder = new TextDecoder('utf-8', { fatal: false })
   }
 
   resize(cols: number, rows: number) {
@@ -248,15 +251,14 @@ export class VtEmulator {
     if (code === 0x18 || code === 0x1a) {
       this.state = 'ground'
       this.csiBuf = ''
+      this.csiInvalid = false
       this.oscBuf = ''
-      this.escInter = ''
       return
     }
 
     if (this.state === 'ground') {
       if (code === 0x1b) {
         this.state = 'esc'
-        this.escInter = ''
         return
       }
       if (code < 0x20 || code === 0x7f) {
@@ -268,10 +270,15 @@ export class VtEmulator {
     }
 
     if (this.state === 'esc') {
+      if (code === 0x1b) {
+        // Repeated ESC restarts the escape sequence.
+        return
+      }
       if (code === 0x5b) {
         // '[' -> CSI
         this.state = 'csi'
         this.csiBuf = ''
+        this.csiInvalid = false
         return
       }
       if (code === 0x5d) {
@@ -286,7 +293,6 @@ export class VtEmulator {
         return
       }
       if (code >= 0x20 && code <= 0x2f) {
-        this.escInter += ch
         this.state = 'esc_inter'
         return
       }
@@ -296,8 +302,12 @@ export class VtEmulator {
     }
 
     if (this.state === 'esc_inter') {
+      if (code === 0x1b) {
+        // Repeated ESC abandons the intermediates and starts a new sequence.
+        this.state = 'esc'
+        return
+      }
       if (code >= 0x20 && code <= 0x2f) {
-        this.escInter += ch
         return
       }
       // Charset selection (ESC ( B, etc.) or DECALN -> ignore safely
@@ -309,6 +319,7 @@ export class VtEmulator {
       if (code === 0x1b) {
         this.state = 'esc'
         this.csiBuf = ''
+        this.csiInvalid = false
         return
       }
       // C0 controls can interleave inside CSI
@@ -317,13 +328,20 @@ export class VtEmulator {
         return
       }
       if (code >= 0x40 && code <= 0x7e) {
-        this.handleCsi(this.csiBuf, ch)
+        if (!this.csiInvalid && /^[0-9:;<=>?]*$/.test(this.csiBuf)) {
+          this.handleCsi(this.csiBuf, ch)
+        }
         this.csiBuf = ''
+        this.csiInvalid = false
         this.state = 'ground'
         return
       }
-      if (this.csiBuf.length < 256) {
+      if (this.csiBuf.length >= 256) {
+        this.csiInvalid = true
+      } else if (code >= 0x20 && code <= 0x3f) {
         this.csiBuf += ch
+      } else {
+        this.csiInvalid = true
       }
       return
     }
@@ -369,7 +387,9 @@ export class VtEmulator {
     if (this.state === 'dcs_esc') {
       if (ch === '\\') {
         this.state = 'ground'
-      } else {
+      } else if (code !== 0x1b) {
+        // Repeated ESC keeps waiting for ST so a following ESC \ is still
+        // recognized as the terminator.
         this.state = 'dcs'
       }
     }
@@ -446,6 +466,15 @@ export class VtEmulator {
   }
 
   private putChar(ch: string, cp: number) {
+    // Combining marks and ZWJ join onto the preceding glyph instead of
+    // occupying their own cell (not a full grapheme-cluster implementation).
+    if (/\p{Mark}/u.test(ch) || cp === 0x200d) {
+      const row = this.grid[this.cursorRow]
+      let i = this.pendingWrap ? this.cursorCol : this.cursorCol - 1
+      if (row[i]?.width === 0) i--
+      if (i >= 0) row[i] = { ...row[i], ch: row[i].ch + ch }
+      return
+    }
     const width = isWideCodePoint(cp) ? 2 : 1
     if (this.pendingWrap) {
       this.pendingWrap = false
@@ -582,6 +611,7 @@ export class VtEmulator {
       }
       this.grid = next
       this.savedMainGrid = null
+      for (const row of this.grid) this.repairWideCells(row)
     } else {
       this.grid = this.createGrid(this.cols, this.rows)
     }
@@ -627,11 +657,13 @@ export class VtEmulator {
     switch (final) {
       case 'A': // CUU
         this.pendingWrap = false
-        this.cursorRow = Math.max(this.scrollTop, this.cursorRow - p1(1))
+        // Stop at the top margin only when the cursor is inside the scroll
+        // region; above it the clamp is the screen edge.
+        this.cursorRow = Math.max(this.cursorRow >= this.scrollTop ? this.scrollTop : 0, this.cursorRow - p1(1))
         break
       case 'B': // CUD
         this.pendingWrap = false
-        this.cursorRow = Math.min(this.scrollBottom, this.cursorRow + p1(1))
+        this.cursorRow = Math.min(this.cursorRow <= this.scrollBottom ? this.scrollBottom : this.rows - 1, this.cursorRow + p1(1))
         break
       case 'C': // CUF
         this.pendingWrap = false
@@ -643,12 +675,12 @@ export class VtEmulator {
         break
       case 'E': // CNL
         this.pendingWrap = false
-        this.cursorRow = Math.min(this.scrollBottom, this.cursorRow + p1(1))
+        this.cursorRow = Math.min(this.cursorRow <= this.scrollBottom ? this.scrollBottom : this.rows - 1, this.cursorRow + p1(1))
         this.cursorCol = 0
         break
       case 'F': // CPL
         this.pendingWrap = false
-        this.cursorRow = Math.max(this.scrollTop, this.cursorRow - p1(1))
+        this.cursorRow = Math.max(this.cursorRow >= this.scrollTop ? this.scrollTop : 0, this.cursorRow - p1(1))
         this.cursorCol = 0
         break
       case 'G': // CHA
@@ -685,6 +717,7 @@ export class VtEmulator {
         for (let c = this.cursorCol; c < Math.min(this.cols, this.cursorCol + n); c++) {
           row[c] = blankCell(this.eraseBgStyle())
         }
+        this.repairWideCells(row, this.eraseBgStyle())
         break
       }
       case 'L': {
@@ -723,6 +756,7 @@ export class VtEmulator {
         for (let c = this.cursorCol; c < this.cursorCol + n; c++) {
           row[c] = blankCell(this.eraseBgStyle())
         }
+        this.repairWideCells(row, this.eraseBgStyle())
         break
       }
       case 'P': {
@@ -735,6 +769,7 @@ export class VtEmulator {
         for (let c = this.cols - n; c < this.cols; c++) {
           row[c] = blankCell(this.eraseBgStyle())
         }
+        this.repairWideCells(row, this.eraseBgStyle())
         break
       }
       case 'S': // SU
@@ -831,10 +866,20 @@ export class VtEmulator {
     const row = this.grid[this.cursorRow]
     if (mode === 0) {
       for (let c = this.cursorCol; c < this.cols; c++) row[c] = blankCell(bg)
+      this.repairWideCells(row, bg)
     } else if (mode === 1) {
       for (let c = 0; c <= this.cursorCol; c++) row[c] = blankCell(bg)
+      this.repairWideCells(row, bg)
     } else if (mode === 2) {
       this.grid[this.cursorRow] = makeRow(this.cols, bg)
+    }
+  }
+
+  /** Replace orphaned wide-cell halves (lead without tail, tail without lead). */
+  private repairWideCells(row: VtCell[], style = '') {
+    for (let i = 0; i < row.length; i++) {
+      if (row[i].width === 2 && row[i + 1]?.width !== 0) row[i] = blankCell(style)
+      else if (row[i].width === 0 && row[i - 1]?.width !== 2) row[i] = blankCell(style)
     }
   }
 
@@ -850,7 +895,8 @@ export class VtEmulator {
       const tok = tokens[i]
       if (tok.includes(':')) {
         const sub = tok.split(':').map((x) => parseInt(x, 10) || 0)
-        this.applyExtendedColor(sub[0], sub.slice(1))
+        if (sub[0] === 4) this.style.underline = sub[1] !== 0
+        else this.applyExtendedColor(sub[0], sub.slice(1))
         continue
       }
       const n = tok === '' ? 0 : parseInt(tok, 10)
@@ -900,20 +946,27 @@ export class VtEmulator {
           this.style.bg = null
           break
         case 38:
-        case 48: {
+        case 48:
+        case 58: {
+          // 58 is underline color: consume its operands like 38/48 but don't
+          // assign them — the rendition model has no underline color channel.
           const kind = parseInt(tokens[i + 1] ?? '', 10)
           if (kind === 5 && i + 2 < tokens.length) {
             const idx = Math.max(0, Math.min(255, parseInt(tokens[i + 2], 10) || 0))
             if (n === 38) this.style.fg = `38;5;${idx}`
-            else this.style.bg = `48;5;${idx}`
+            else if (n === 48) this.style.bg = `48;5;${idx}`
             i += 2
           } else if (kind === 2 && i + 4 < tokens.length) {
             const r = Math.max(0, Math.min(255, parseInt(tokens[i + 2], 10) || 0))
             const g = Math.max(0, Math.min(255, parseInt(tokens[i + 3], 10) || 0))
             const b = Math.max(0, Math.min(255, parseInt(tokens[i + 4], 10) || 0))
             if (n === 38) this.style.fg = `38;2;${r};${g};${b}`
-            else this.style.bg = `48;2;${r};${g};${b}`
+            else if (n === 48) this.style.bg = `48;2;${r};${g};${b}`
             i += 4
+          } else if (kind === 5 || kind === 2) {
+            // Incomplete color operands: consume the remainder so the partial
+            // params aren't reinterpreted as separate SGR codes.
+            i = tokens.length
           }
           break
         }
@@ -997,10 +1050,19 @@ export class VtEmulator {
 
   private rowWithCursorSgr(row: VtCell[], col: number): string {
     const copy = row.slice()
-    if (col >= 0 && col < copy.length) {
-      const cur = copy[col]
-      const inverted = cur.styleKey ? `${cur.styleKey};7` : '7'
-      copy[col] = { ...cur, styleKey: inverted }
+    let i = col
+    // A cursor parked on a wide continuation highlights the leading cell.
+    if (i >= 0 && i < copy.length && copy[i].width === 0 && i > 0) i--
+    if (i >= 0 && i < copy.length) {
+      const cur = copy[i]
+      // Canonical keys emit SGR 1-4 first, then 7, then strike/colors — a
+      // bare `includes('7')` would match a `38;5;7` palette index.
+      const inverted = cur.styleKey
+        ? /^(?:[1-4];)*7(?:;|$)/.test(cur.styleKey)
+          ? `${cur.styleKey};27` // toggle an already-inverse cell back off
+          : `${cur.styleKey};7`
+        : '7'
+      copy[i] = { ...cur, styleKey: inverted }
     }
     return rowToSgr(copy, false).replace(/ +$/, '')
   }
@@ -1141,8 +1203,10 @@ export function encodeKeyboardEventToVt(e: KeyboardEvent, appCursorKeys = false)
       break
   }
 
-  if (key.length === 1) {
-    if (e.altKey) return utf8Encoder.encode(`\x1b${key}`)
+  if ([...key].length === 1) {
+    // AltGraph produces a printable char that must not be ESC-prefixed; Ctrl+Alt
+    // on some layouts is AltGraph, so skip the alt branch whenever Ctrl is held.
+    if (e.altKey && !e.ctrlKey && !e.getModifierState?.('AltGraph')) return utf8Encoder.encode(`\x1b${key}`)
     return utf8Encoder.encode(key)
   }
   return null

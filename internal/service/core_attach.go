@@ -33,6 +33,9 @@ type coreAttachBinding struct {
 	conn             *websocket.Conn
 	stream           *coreclient.AttachStream
 	detachedByClient atomic.Bool
+	// sendMu serializes the final `detached` close behind any in-flight
+	// Data/Resize write so the client never sees frames after the close.
+	sendMu sync.Mutex
 }
 
 type coreAttachRegistry struct {
@@ -140,7 +143,7 @@ func (s *Service) attachReg() *coreAttachRegistry {
 func (s *Service) handleCoreAttachOpen(ctx context.Context, conn *websocket.Conn, data []byte) {
 	var msg protocol.CoreAttachOpen
 	if err := json.Unmarshal(data, &msg); err != nil {
-		s.sendErrorKeyReq(ctx, conn, "core_attach_open", "invalid message: "+err.Error(), "invalid", "")
+		s.sendErrorKeyReq(ctx, conn, "core_attach_open", "invalid message: "+err.Error(), "invalid", msg.ReqID)
 		return
 	}
 	if s.coreMgr == nil {
@@ -239,9 +242,12 @@ func (s *Service) handleCoreAttachOpen(ctx context.Context, conn *websocket.Conn
 
 func (s *Service) forwardCoreAttachEvents(ctx context.Context, b *coreAttachBinding) {
 	for ev := range b.stream.Events() {
+		if b.detachedByClient.Load() {
+			return
+		}
 		switch ev.Kind {
 		case coreclient.AttachEventResize:
-			if !s.writeAttachJSON(ctx, b.conn, protocol.CoreAttachResize{
+			if !s.writeBoundAttachJSON(ctx, b, protocol.CoreAttachResize{
 				Type:      "core_attach_resize",
 				AttachID:  b.id,
 				SessionID: b.sessionID,
@@ -255,7 +261,7 @@ func (s *Service) forwardCoreAttachEvents(ctx context.Context, b *coreAttachBind
 			}
 
 		case coreclient.AttachEventData:
-			if !s.writeAttachJSON(ctx, b.conn, protocol.CoreAttachData{
+			if !s.writeBoundAttachJSON(ctx, b, protocol.CoreAttachData{
 				Type:      "core_attach_data",
 				AttachID:  b.id,
 				SessionID: b.sessionID,
@@ -271,8 +277,9 @@ func (s *Service) forwardCoreAttachEvents(ctx context.Context, b *coreAttachBind
 			_ = b.stream.AckCredit(uint32(len(ev.Data)))
 
 		case coreclient.AttachEventClose:
-			s.attachReg().removeByID(b.id)
-			if b.detachedByClient.Load() {
+			// Whichever closer removes the registry entry first owns the close
+			// notification; a client-detach already delivered its own.
+			if _, owned := s.attachReg().removeByID(b.id); !owned || b.detachedByClient.Load() {
 				return
 			}
 			reason := "closed"
@@ -300,6 +307,14 @@ func (s *Service) forwardCoreAttachEvents(ctx context.Context, b *coreAttachBind
 			return
 		}
 	}
+}
+
+// writeBoundAttachJSON serializes per-binding ws writes through sendMu and
+// drops them once the client detached, so no frame can overtake the close.
+func (s *Service) writeBoundAttachJSON(ctx context.Context, b *coreAttachBinding, v any) bool {
+	b.sendMu.Lock()
+	defer b.sendMu.Unlock()
+	return !b.detachedByClient.Load() && s.writeAttachJSON(ctx, b.conn, v)
 }
 
 func (s *Service) writeAttachJSON(ctx context.Context, conn *websocket.Conn, v any) bool {
@@ -331,6 +346,10 @@ func (s *Service) handleCoreAttachClose(ctx context.Context, conn *websocket.Con
 	}
 	b.detachedByClient.Store(true)
 	_ = b.stream.Close()
+	// Serialize the detached notification behind any in-flight frame so the
+	// client always observes a strict data-then-close ordering.
+	b.sendMu.Lock()
+	defer b.sendMu.Unlock()
 	s.sendJSON(ctx, conn, protocol.CoreAttachClosed{
 		Type:      "core_attach_closed",
 		AttachID:  b.id,

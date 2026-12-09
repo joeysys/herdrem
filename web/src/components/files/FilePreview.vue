@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useFilesStore } from '../../stores/files'
 import { useConnectionStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { useTunnelsStore, fileScope } from '../../stores/tunnels'
 import { useHaptic } from '../../composables/useHaptic'
 import { usePreviewWidth } from '../../composables/usePreviewWidth'
@@ -18,6 +19,7 @@ import { addOverlaySource, isShortcutActive, register, shortcutChord, shortcutVe
 const files = useFilesStore()
 const conn = useConnectionStore()
 const term = useTerminalStore()
+const coreSessions = useCoreSessionsStore()
 const tunnels = useTunnelsStore()
 const { haptic } = useHaptic()
 const props = defineProps<{ directoryOpen: boolean }>()
@@ -271,9 +273,14 @@ function toggleDirectory() {
 
 function fillPreviewPath() {
   haptic()
-  if (previewRelPath.value) {
-    term.fillPath(previewRelPath.value)
+  if (!previewRelPath.value) return
+  const id = preview.value?.paneId || ''
+  // A `core:*` target fills the Core session draft — never the TUI pane.
+  if (id.startsWith('core:')) {
+    coreSessions.fillDraftPath(id, previewRelPath.value)
+    return
   }
+  term.fillPath(previewRelPath.value)
 }
 
 const lang = computed(() => langForPath(preview.value?.path || ''))
@@ -656,7 +663,7 @@ async function reloadIframe() {
 // <script> URLs and navigation can still leave the page, which is why only
 // the dir-scoped capability ever appears in a script-readable URL. Relays
 // without the preview-run feature keep the static sandbox everywhere.
-const canRun = computed(() => conn.hasFeature('preview-run'))
+const canRun = computed(() => conn.hasFeature('preview-run') && (hasScripts.value || Boolean(openUrl.value)))
 const runUrl = computed(() => {
   if (!canRun.value || !previewUrl.value) return previewUrl.value
   return buildPreviewUrl(runCapability.value || previewCapability.value) + '?run=1'
@@ -1247,11 +1254,17 @@ function fmtSize(bytes: number): string {
                 <template v-if="hasScripts">Preview is sandboxed — JavaScript is disabled by default (including "Open in new tab").</template>
                 <template v-else>Preview is sandboxed — remote styles and images are blocked by default (including "Open in new tab").</template>
                 <template v-if="canRun">
-                  Click "▶ {{ runLabel }}" to authorize<template v-if="openUrl"> scripts here, and scripts + remote resources in a new tab</template><template v-else> execution here or in a new tab</template> — on an isolated origin.
-                  <template v-if="previewTabUrl"> You can also enable scripts inside the new tab.</template>
+                  <template v-if="hasScripts">
+                    Click "▶ {{ runLabel }}" to authorize<template v-if="openUrl"> scripts here, and scripts + remote resources in a new tab</template><template v-else> execution here or in a new tab</template> — on an isolated origin.
+                    <template v-if="previewTabUrl"> You can also enable scripts inside the new tab.</template>
+                  </template>
+                  <template v-else>Click "▶ {{ runLabel }}" to load remote styles and images on an isolated origin.</template>
                   The top-right corner has the same actions.
                 </template>
-                <template v-else> Use the button below to open it in a new tab (still sandboxed). The top-right corner has the same action.</template>
+                <template v-else>
+                  <template v-if="hasRemoteResources && !hasScripts && !isLocalFile">Remote styles and images can only be enabled for local preview files. </template>
+                  Use the button below to open it in a new tab (still sandboxed). The top-right corner has the same action.
+                </template>
               </template>
             </span>
             <button type="button" class="fp-tip-close" aria-label="Dismiss preview notice" title="Dismiss" @click="tipDismissed = true">×</button>

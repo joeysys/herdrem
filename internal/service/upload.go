@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"herdrem/internal/scopedpath"
 )
 
 // File upload: the only path that creates files in a workspace. It is held to
@@ -136,7 +138,7 @@ func uploadLocalScoped(req UploadRequest, roots []ScopedRoot, body io.Reader) (U
 		} else if len(sr.ApprovedRoots) > 0 {
 			continue
 		}
-		if real != r && !strings.HasPrefix(real, r+string(os.PathSeparator)) {
+		if !scopedpath.Contains(r, real) {
 			continue
 		}
 		if len(sr.ApprovedRoots) > 0 {
@@ -146,7 +148,7 @@ func uploadLocalScoped(req UploadRequest, roots []ScopedRoot, body io.Reader) (U
 				if aerr != nil {
 					continue
 				}
-				if real == aa || strings.HasPrefix(real, aa+string(os.PathSeparator)) {
+				if scopedpath.Contains(aa, real) {
 					approvedOK = true
 					break
 				}
