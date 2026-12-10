@@ -34,9 +34,10 @@ type FileEntry struct {
 // FileService serves sandboxed file reads and directory listings, locally or
 // over SSH for remote hosts. Roots come from the poller's known pane cwds.
 type FileService struct {
-	roots   func(host string) []string
-	allowed map[string]bool
-	logger  *slog.Logger
+	roots      func(host string) []string
+	allowed    map[string]bool
+	onGitWrite func(host, dir string)
+	logger     *slog.Logger
 }
 
 // NewFileService creates a FileService. roots returns allowed cwd roots per host.
@@ -59,6 +60,19 @@ func (fs *FileService) SetAllowedHosts(hosts []string) {
 		}
 	}
 	fs.allowed = set
+}
+
+// SetGitWriteHook registers a callback invoked after any validated workspace
+// git mutation (stage/unstage, commit, discard, pull, or file upload) so the
+// workspace uncommitted summary invalidates and refreshes immediately.
+func (fs *FileService) SetGitWriteHook(fn func(host, dir string)) {
+	fs.onGitWrite = fn
+}
+
+func (fs *FileService) notifyGitWrite(host, dir string) {
+	if fs != nil && fs.onGitWrite != nil {
+		fs.onGitWrite(host, dir)
+	}
 }
 
 // hostOK reports whether a client-supplied host may be used for file

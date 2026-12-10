@@ -318,3 +318,55 @@ func TestRunCommitCommand(t *testing.T) {
 		t.Fatal("ran outside the roots")
 	}
 }
+
+func TestGitWriteHookFiresOnlyForValidatedWrites(t *testing.T) {
+	fs, dir := newRepo(t, true)
+	ctx := context.Background()
+
+	type call struct{ host, path string }
+	var calls []call
+	fs.SetGitWriteHook(func(host, path string) {
+		calls = append(calls, call{host: host, path: path})
+	})
+
+	// Unauthorized cwd must NOT invoke the write hook.
+	outside := t.TempDir()
+	if err := fs.GitStage(ctx, "local", outside, []string{"x"}, false, false); err == nil {
+		t.Fatal("expected error for unauthorized cwd")
+	}
+	if _, err := fs.Upload(ctx, UploadRequest{
+		Host: "local", Dir: outside, Name: "bad.txt", Size: 1,
+	}, strings.NewReader("x")); err == nil {
+		t.Fatal("expected error for unauthorized upload dir")
+	}
+	if len(calls) != 0 {
+		t.Fatalf("unauthorized ops must not trigger write hook, got %+v", calls)
+	}
+
+	// Validated GitStage, GitCommit, GitDiscard, and Upload invoke the hook.
+	write(t, filepath.Join(dir, "tracked.txt"), "v2\n")
+	if err := fs.GitStage(ctx, "local", dir, []string{"tracked.txt"}, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.GitCommit(ctx, "local", dir, "hook test"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "tracked.txt"), "v3\n")
+	if err := fs.GitDiscard(ctx, "local", dir, "tracked.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Upload(ctx, UploadRequest{
+		Host: "local", Dir: dir, Name: "uploaded.txt", Size: 2,
+	}, strings.NewReader("hi")); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 write hook calls, got %d: %+v", len(calls), calls)
+	}
+	for i, c := range calls {
+		if c.host != "local" || c.path == "" {
+			t.Fatalf("call[%d] = %+v, want host=local and non-empty path", i, c)
+		}
+	}
+}

@@ -92,9 +92,19 @@ export class WSClient {
 
   disconnect() {
     this.shouldReconnect = false
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
-    this.ws?.close()
-    this.ws = null
+    this.connId++
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.ws) {
+      this.ws.onclose = null
+      this.ws.onerror = null
+      this.ws.onmessage = null
+      this.ws.onopen = null
+      this.ws.close()
+      this.ws = null
+    }
     this.status = 'disconnected'
     this.notifyStatus()
   }

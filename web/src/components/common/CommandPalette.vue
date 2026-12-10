@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { bucket, displayAgent, paneTitle, workspaceLabel } from '../../stores/connection'
-import type { Pane } from '../../api/types'
+import { bucket, displayAgent, paneTitle, workspaceLabel, spaceKey, spaceRefOfPane, paneSpaceKey } from '../../stores/connection'
+import type { Pane, SpaceRef } from '../../api/types'
 
 const props = defineProps<{
   panes: Pane[]
@@ -12,11 +12,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   openPane: [paneId: string]
-  openSpace: [workspaceId: string]
+  openSpace: [space: SpaceRef]
   /** Built-in commands: 'new-workspace', 'new-shell' (pane-create capability) */
   command: [id: string]
   /** Open the workspace's ⋯ management menu (worktree actions live there) */
-  workspaceMenu: [workspaceId: string]
+  workspaceMenu: [space: SpaceRef]
 }>()
 
 interface PalItem {
@@ -28,6 +28,7 @@ interface PalItem {
 }
 
 interface PalGroup {
+  key: string
   title: string
   items: { item: PalItem; idx: number }[]
 }
@@ -56,6 +57,8 @@ function paneMatches(p: Pane, q: string): boolean {
 }
 
 interface WsInfo {
+  key: string
+  ref: SpaceRef
   id: string
   label: string
   host: string
@@ -64,22 +67,23 @@ interface WsInfo {
 const workspaces = computed<WsInfo[]>(() => {
   const seen = new Map<string, WsInfo>()
   for (const p of props.panes) {
-    const id = p.workspace_id || 'default'
-    if (seen.has(id)) continue
-    seen.set(id, { id, label: workspaceLabel(p) || id, host: p.host || 'local' })
+    const ref = spaceRefOfPane(p)
+    const key = spaceKey(ref)
+    if (seen.has(key)) continue
+    seen.set(key, { key, ref, id: ref.workspace_id, label: workspaceLabel(p) || ref.workspace_id, host: ref.host })
   }
   return [...seen.values()]
 })
 
-/** Sections: Commands first, then one per workspace (workspace jump row,
- *  worktree action, then that workspace's panes). */
+/** Sections: Commands first, then one per (host, workspace_id) workspace. */
 const groups = computed<PalGroup[]>(() => {
   const q = query.value.trim().toLowerCase()
   const out: PalGroup[] = []
   let idx = 0
-  const push = (title: string, items: PalItem[]) => {
+  const push = (key: string, title: string, items: PalItem[]) => {
     if (!items.length) return
     out.push({
+      key,
       title,
       items: items.map((item) => ({ item, idx: idx++ })),
     })
@@ -99,43 +103,53 @@ const groups = computed<PalGroup[]>(() => {
     }
     addCmd('new-workspace', 'New workspace', 'pane_create')
     addCmd('new-shell', 'New shell', 'pane_create')
-    push('Commands', cmds)
+    push('cmd', 'Commands', cmds)
+  }
+
+  const labelCounts = new Map<string, number>()
+  for (const ws of workspaces.value) {
+    labelCounts.set(ws.label, (labelCounts.get(ws.label) || 0) + 1)
   }
 
   for (const ws of workspaces.value) {
-    const wsMatch = !q || ws.label.toLowerCase().includes(q) || ws.id.toLowerCase().includes(q)
+    const wsMatch =
+      !q ||
+      ws.label.toLowerCase().includes(q) ||
+      ws.id.toLowerCase().includes(q) ||
+      ws.host.toLowerCase().includes(q)
     const items: PalItem[] = []
     if (wsMatch) {
       items.push({
-        key: `ws:${ws.id}`,
+        key: `ws:${ws.key}`,
         kind: 'workspace',
         label: ws.label,
         detail: `workspace · ${ws.host}`,
-        run: () => emit('openSpace', ws.id),
+        run: () => emit('openSpace', ws.ref),
       })
       if (props.canWorktree) {
         items.push({
-          key: `wt:${ws.id}`,
+          key: `wt:${ws.key}`,
           kind: 'command',
           label: 'New worktree…',
-          detail: `in ${ws.label}`,
-          run: () => emit('workspaceMenu', ws.id),
+          detail: `in ${ws.label} · ${ws.host}`,
+          run: () => emit('workspaceMenu', ws.ref),
         })
       }
     }
     for (const p of props.panes) {
-      if ((p.workspace_id || 'default') !== ws.id) continue
+      if (paneSpaceKey(p) !== ws.key) continue
       if (statusFilter.value !== 'all' && bucket(p.status) !== statusFilter.value) continue
       if (!paneMatches(p, q)) continue
       items.push({
-        key: `pane:${p.pane_id}`,
+        key: `pane:${ws.key}:${p.pane_id}`,
         kind: 'pane',
         label: paneTitle(p),
         detail: `${displayAgent(p)}${p.status ? ` · ${bucket(p.status)}` : ''}`,
         run: () => emit('openPane', p.pane_id),
       })
     }
-    push(ws.label, items)
+    const groupTitle = (labelCounts.get(ws.label) || 0) > 1 ? `${ws.label} (${ws.host})` : ws.label
+    push(`ws:${ws.key}`, groupTitle, items)
   }
   return out
 })
@@ -237,7 +251,7 @@ onMounted(() => {
         </button>
       </div>
       <div id="pal-results" ref="listEl" class="pal-list" role="listbox" aria-label="Results">
-        <div v-for="grp in groups" :key="grp.title" class="pal-section" role="group" :aria-label="grp.title">
+        <div v-for="grp in groups" :key="grp.key" class="pal-section" role="group" :aria-label="grp.title">
           <div class="pal-group" role="presentation">{{ grp.title }}</div>
           <div
             v-for="entry in grp.items"

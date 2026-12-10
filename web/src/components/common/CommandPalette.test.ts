@@ -142,14 +142,28 @@ describe('CommandPalette', () => {
     wrapper.unmount()
   })
 
-  it('workspace rows emit openSpace and worktree rows emit workspaceMenu', async () => {
+  it('workspace rows emit openSpace and worktree rows emit workspaceMenu with SpaceRef', async () => {
     const wrapper = mountPalette()
     const wsRows = wrapper.findAll('.pal-item.workspace')
     await wsRows[0].trigger('click')
-    expect(wrapper.emitted('openSpace')).toEqual([['ws1']])
+    expect(wrapper.emitted('openSpace')).toEqual([[{ host: 'local', workspace_id: 'ws1' }]])
     const wt = wrapper.findAll('.pal-item.command').filter((r) => r.text().includes('worktree'))
     await wt[0].trigger('click')
-    expect(wrapper.emitted('workspaceMenu')).toEqual([['ws1']])
+    expect(wrapper.emitted('workspaceMenu')).toEqual([[{ host: 'local', workspace_id: 'ws1' }]])
+    wrapper.unmount()
+  })
+
+  it('keeps identical workspace_id on different hosts as separate workspace sections', async () => {
+    const wrapper = mountPalette({
+      panes: [
+        pane({ pane_id: 'a', host: 'h1', workspace_id: 'ws-x', workspace_label: 'app' }),
+        pane({ pane_id: 'b', host: 'h2', workspace_id: 'ws-x', workspace_label: 'app' }),
+      ],
+    })
+    const wsRows = wrapper.findAll('.pal-item.workspace')
+    expect(wsRows).toHaveLength(2)
+    await wsRows[1].trigger('click')
+    expect(wrapper.emitted('openSpace')).toEqual([[{ host: 'h2', workspace_id: 'ws-x' }]])
     wrapper.unmount()
   })
 

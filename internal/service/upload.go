@@ -94,9 +94,23 @@ func (fs *FileService) Upload(ctx context.Context, req UploadRequest, body io.Re
 		return UploadResult{}, ErrUploadForbidden
 	}
 	if isLocal(req.Host) {
-		return uploadLocal(req, roots, body)
+		res, err := uploadLocal(req, roots, body)
+		if err == nil {
+			fs.notifyGitWrite(req.Host, filepath.Dir(res.Path))
+		}
+		return res, err
 	}
-	return fs.uploadRemote(ctx, req, roots, body)
+	res, err := fs.uploadRemote(ctx, req, roots, body)
+	if err == nil {
+		fs.notifyGitWrite(req.Host, filepath.Dir(res.Path))
+	} else if !errors.Is(err, ErrUploadForbidden) && !errors.Is(err, ErrUploadInvalid) &&
+		!errors.Is(err, ErrUploadNoDir) && !errors.Is(err, ErrUploadExists) &&
+		!errors.Is(err, ErrUploadTooLarge) && !errors.Is(err, ErrUploadIncomplete) {
+		// Remote write failed after passing authorization/validation: may have
+		// partially written, so invalidate conservatively.
+		fs.notifyGitWrite(req.Host, req.Dir)
+	}
+	return res, err
 }
 
 // uploadLocal writes through an os.Root opened at the allowed root that

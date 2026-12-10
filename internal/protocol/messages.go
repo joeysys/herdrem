@@ -23,10 +23,34 @@ type Hello struct {
 	BootID string `json:"boot_id,omitempty"`
 }
 
+// WorkspaceGitHostCoverage reports whether the relay successfully fetched the
+// current workspace membership for one configured host.
+type WorkspaceGitHostCoverage struct {
+	Host     string `json:"host"`
+	Coverage string `json:"coverage"` // "ready" | "unknown"
+}
+
+// WorkspaceGitEntry reports the aggregated uncommitted-change status for one
+// active (host, workspace_id) workspace.
+type WorkspaceGitEntry struct {
+	Host        string `json:"host"`
+	WorkspaceID string `json:"workspace_id"`
+	State       string `json:"state"` // "dirty" | "clean" | "non_git" | "unknown"
+}
+
+// WorkspaceGitSummary is the top-level workspace uncommitted summary attached
+// to each AgentsSnapshot when workspace-git-summary is advertised.
+type WorkspaceGitSummary struct {
+	Rev        int64                      `json:"rev"`
+	Hosts      []WorkspaceGitHostCoverage `json:"hosts"`
+	Workspaces []WorkspaceGitEntry        `json:"workspaces"`
+}
+
 // AgentsSnapshot is the full pane/agent list broadcast.
 type AgentsSnapshot struct {
-	Type   string        `json:"type"`
-	Agents []interface{} `json:"agents"`
+	Type         string               `json:"type"`
+	Agents       []interface{}        `json:"agents"`
+	WorkspaceGit *WorkspaceGitSummary `json:"workspace_git,omitempty"`
 }
 
 // BlockedNotify announces a new blocked pane with options.

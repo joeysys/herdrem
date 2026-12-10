@@ -9,6 +9,9 @@ import {
   canMarkRead,
   paneTitle,
   todoKey,
+  spaceKey,
+  spaceRefOfPane,
+  paneSpaceKey,
   workspaceLabel,
   displayAgent,
   shellLabel,
@@ -42,7 +45,7 @@ import { ws } from './api/ws';
 import { dispatchRespond, promptChecked } from './utils/guard';
 import { applySessionMessage, operationFields } from './utils/session';
 import { approvalNotes } from './stores/sendAck';
-import type { ServerMessage, Pane } from './api/types';
+import type { ServerMessage, Pane, SpaceRef } from './api/types';
 import { relayHostLabel, relayHttpBase, relayMatchesPageOrigin, relayNeedsToken, sessionTokenFor } from './utils/relay';
 import { createAutoHideScroll, autoHideStep, AUTO_HIDE } from './utils/autoHideHeader';
 import TermView from './components/term/TermView.vue';
@@ -115,24 +118,52 @@ const appTitle = document.title || 'Herdrem';
 const view = ref<'list' | 'term'>('list');
 const activePaneId = ref('');
 const viewMode = ref<'list' | 'spaces'>((safeStorage.getItem('herdrem_viewmode') as 'list' | 'spaces') || 'list');
-const activeSpaceId = ref<string | null>(null);
+const activeSpace = ref<SpaceRef | null>(null);
 const showSettings = ref(false);
 const showHelp = ref(false);
 const showPalette = ref(false);
+const paletteNotice = ref('');
+let paletteNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 // Set by the palette's "New worktree…" row: SpaceView opens that
 // workspace's ⋯ menu, then reports back via menu-opened.
-const spaceMenuRequest = ref<string | null>(null);
+const spaceMenuRequest = ref<SpaceRef | null>(null);
 const showTodoManager = ref(false);
 // When the todo manager is opened while inside a space, scope it to that
-// workspace by default (the workspace select doubles as the list filter).
-// Read from `filtered`, not `agents`: SpaceView derives a space's host from
-// the first pane of the same list, and a space whose panes are all filtered
-// out is not visible — a stale activeSpaceId must then scope to "all".
+// exact (host, workspace_id) card if it is still visible in `filtered`.
 const todoScope = computed(() => {
-  if (viewMode.value !== 'spaces' || !activeSpaceId.value) return undefined;
-  const pane = agents.filtered.find((a) => (a.workspace_id || 'default') === activeSpaceId.value);
+  if (viewMode.value !== 'spaces' || !activeSpace.value) return undefined;
+  const wantKey = spaceKey(activeSpace.value);
+  const pane = agents.filtered.find((a) => paneSpaceKey(a) === wantKey);
   return pane ? todoKey(pane) : undefined;
 });
+const uncommittedUnavailableActive = computed(
+  () => agents.statusFilter.has('uncommitted') && agents.uncommittedSummary.mode === 'unavailable',
+);
+const uncommittedOnlyUnavailable = computed(
+  () => uncommittedUnavailableActive.value && agents.statusFilter.size === 1,
+);
+const uncommittedListNotice = computed(() => {
+  if (uncommittedUnavailableActive.value && agents.statusFilter.size > 1) {
+    return 'Git uncommitted status is temporarily unavailable; showing results for the other active filters. Click uncommitted again to clear it.';
+  }
+  return '';
+});
+const uncommittedEmptyText = computed(() =>
+  uncommittedOnlyUnavailable.value
+    ? 'Git status temporarily unavailable. Click uncommitted again to clear this filter.'
+    : '',
+);
+function showPaletteFilterNotice(msg: string) {
+  paletteNotice.value = msg;
+  if (view.value === 'term' && !splitMode.value) {
+    notify.push({ message: msg, type: 'info' });
+  }
+  if (paletteNoticeTimer) clearTimeout(paletteNoticeTimer);
+  paletteNoticeTimer = setTimeout(() => {
+    paletteNotice.value = '';
+    paletteNoticeTimer = null;
+  }, 4000);
+}
 const settingsSection = ref<'shell_cmds' | 'skills' | 'agent_cmds' | null>(null);
 const showRelaySwitch = ref(false);
 const bootToken = ref('');
@@ -297,7 +328,7 @@ function clearExitToast() {
 }
 
 function currentStateName(): string {
-  return view.value === 'term' ? 'term' : activeSpaceId.value ? 'space' : 'root';
+  return view.value === 'term' ? 'term' : activeSpace.value ? 'space' : 'root';
 }
 
 /** closes a topmost overlay (non-view) layer; returns true if something closed */
@@ -399,8 +430,8 @@ function onPopState(ev: PopStateEvent) {
     // Push a fresh root entry: the next back then hits the "press again to
     // exit" toast instead of being the last entry and exiting the app.
     history.pushState({ view: currentStateName() }, '');
-  } else if (activeSpaceId.value) {
-    activeSpaceId.value = null;
+  } else if (activeSpace.value) {
+    activeSpace.value = null;
     clearExitToast();
     history.pushState({ view: currentStateName() }, '');
   } else {
@@ -452,6 +483,7 @@ onUnmounted(() => {
   unbindShortcuts?.();
   unbindShortcuts = null;
   if (relativeTimeTimer) clearInterval(relativeTimeTimer);
+  if (paletteNoticeTimer) clearTimeout(paletteNoticeTimer);
   window.removeEventListener('popstate', onPopState);
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.removeEventListener('message', onPushMessage);
@@ -459,12 +491,37 @@ onUnmounted(() => {
 });
 
 // Push history entry when entering a space (for back-button support)
-watch(activeSpaceId, (id, oldId) => {
-  if (id && !oldId) {
+watch(activeSpace, (sp, oldSp) => {
+  if (sp && !oldSp) {
     // Entering a space from grid
     pushHistory('space');
   }
 });
+
+// When filters or snapshots hide the currently opened space, exit back to the
+// spaces grid (without closing an open desktop split terminal) and clear its
+// pending menu so stale selection never binds Todo or hops to another host.
+watch(
+  () => agents.filtered,
+  (list) => {
+    if (activeSpace.value) {
+      const wantKey = spaceKey(activeSpace.value);
+      if (!list.some((a) => paneSpaceKey(a) === wantKey)) {
+        activeSpace.value = null;
+        spaceMenuRequest.value = null;
+        if (view.value !== 'term') {
+          history.replaceState({ view: 'root' }, '');
+        }
+      }
+    }
+    if (spaceMenuRequest.value) {
+      const reqKey = spaceKey(spaceMenuRequest.value);
+      if (!list.some((a) => paneSpaceKey(a) === reqKey)) {
+        spaceMenuRequest.value = null;
+      }
+    }
+  },
+);
 
 // Auto-hide topbar on scroll-down (mobile list view). The decision lives in
 // utils/autoHideHeader: scrollTop can move without user input (scroll anchoring
@@ -534,6 +591,11 @@ watch(isEink, () => {
 });
 
 const splitMode = computed(() => isDesktop.value && view.value === 'term' && activePaneId.value !== '');
+// On mobile, hide the app topbar for full-screen pane views and file/diff
+// overlays so previews opened from the home list cover the app header too.
+const hideTopbarOnMobile = computed(
+  () => !isDesktop.value && (view.value === 'term' || Boolean(files.preview) || diff.open || files.browserOpen),
+);
 const listPaneEl = ref<HTMLElement | null>(null);
 const swUpdateEl = ref<HTMLElement | null>(null);
 const updateBarH = ref(0);
@@ -580,7 +642,11 @@ function setViewMode(m: 'list' | 'spaces') {
   // while a term is open, so grid behavior there is unchanged.)
   if (m === 'spaces' && splitMode.value) {
     const pane = agents.agents.find((a) => a.pane_id === activePaneId.value);
-    if (pane) activeSpaceId.value = pane.workspace_id || 'default';
+    if (pane) {
+      const ref = spaceRefOfPane(pane);
+      const wantKey = spaceKey(ref);
+      activeSpace.value = agents.filtered.some((a) => paneSpaceKey(a) === wantKey) ? ref : null;
+    }
   }
 }
 
@@ -599,7 +665,7 @@ function closeTerminal() {
   // Desktop split's ‹ calls this directly instead of going through back, so
   // nothing else would close the pane's panels.
   closePaneLayers();
-  // Keep activeSpaceId so SpaceView re-enters the same space on back
+  // Keep activeSpace so SpaceView re-enters the same space on back
 }
 
 /** The file browser, file preview and diff panel all belong to the open pane. */
@@ -637,7 +703,7 @@ function onTermAreaClick(e: MouseEvent) {
 // popping) that would swallow the back without changing the UI.
 function onSpaceBack() {
   if (view.value === 'term') closeTerminal();
-  activeSpaceId.value = null;
+  activeSpace.value = null;
   history.replaceState({ view: 'root' }, '');
 }
 
@@ -722,7 +788,7 @@ function onShortcutEsc() {
     closeTerminal();
     return;
   }
-  if (activeSpaceId.value) activeSpaceId.value = null;
+  if (activeSpace.value) activeSpace.value = null;
 }
 
 function bindShortcuts() {
@@ -896,20 +962,32 @@ function createPane(
 }
 
 // --- command palette ---
-function onPaletteOpenSpace(id: string) {
+function onPaletteOpenSpace(ref: SpaceRef) {
+  const wantKey = spaceKey(ref);
+  if (!agents.filtered.some((a) => paneSpaceKey(a) === wantKey)) {
+    showPaletteFilterNotice(`Workspace "${ref.workspace_id}" (${ref.host}) is hidden by the current home filters. Clear or adjust filters to open it.`);
+    return;
+  }
+  paletteNotice.value = '';
   if (view.value === 'term' && !splitMode.value) closeTerminal();
   setViewMode('spaces');
-  activeSpaceId.value = id;
+  activeSpace.value = ref;
 }
 function onPaletteCommand(id: string) {
   if (id === 'new-workspace') createPane('workspace');
   else if (id === 'new-shell') splitNewShell();
 }
-function onPaletteWorkspaceMenu(id: string) {
+function onPaletteWorkspaceMenu(ref: SpaceRef) {
+  const wantKey = spaceKey(ref);
+  if (!agents.filtered.some((a) => paneSpaceKey(a) === wantKey)) {
+    showPaletteFilterNotice(`Workspace "${ref.workspace_id}" (${ref.host}) is hidden by the current home filters. Clear or adjust filters to open its menu.`);
+    return;
+  }
+  paletteNotice.value = '';
   if (view.value === 'term' && !splitMode.value) closeTerminal();
   setViewMode('spaces');
-  activeSpaceId.value = null;
-  spaceMenuRequest.value = id;
+  activeSpace.value = null;
+  spaceMenuRequest.value = ref;
 }
 
 /** Open the tunnel manager panel from the + dropdown */
@@ -929,6 +1007,9 @@ function splitNewShell() {
 function onSwitchRelay(id: string) {
   showRelaySwitch.value = false;
   view.value = 'list';
+  activeSpace.value = null;
+  spaceMenuRequest.value = null;
+  paletteNotice.value = '';
   bootToken.value = '';
   revealBootToken.value = false;
   switchTo(id);
@@ -948,6 +1029,9 @@ function onEditCommands(section: 'shell_cmds' | 'skills' | 'agent_cmds') {
 }
 function onSettingsSwitched() {
   view.value = 'list';
+  activeSpace.value = null;
+  spaceMenuRequest.value = null;
+  paletteNotice.value = '';
   bootToken.value = '';
   revealBootToken.value = false;
 }
@@ -1157,7 +1241,7 @@ function backDepth(): number {
   if (files.browserOpen) n += files.breadcrumbs.length; // one back per directory level
   if (diff.canBack) n++; // file diff opened from status returns there first
   if (view.value === 'term') n++;
-  if (activeSpaceId.value) n++;
+  if (activeSpace.value) n++;
   return n;
 }
 
@@ -1175,8 +1259,8 @@ function backHandler(): boolean {
     history.replaceState({ view: currentStateName() }, '');
     return true;
   }
-  if (activeSpaceId.value) {
-    activeSpaceId.value = null;
+  if (activeSpace.value) {
+    activeSpace.value = null;
     clearExitToast();
     history.replaceState({ view: currentStateName() }, '');
     return true;
@@ -1273,7 +1357,7 @@ onUnmounted(() => {
       ref="topbarEl"
       class="topbar"
       :class="{
-        'hide-mobile': view === 'term' && !splitMode,
+        'hide-mobile': hideTopbarOnMobile,
         'auto-hidden': hideHeader,
         'dropdown-open': showRelaySwitch || showNewPane,
       }"
@@ -1405,16 +1489,19 @@ onUnmounted(() => {
           <AgentFilters ref="filtersRef" :class="{ 'auto-hidden': hideHeader }" />
 
           <div ref="listScrollEl" class="list-scroll" @scroll.passive="onListScroll">
+            <p v-if="paletteNotice" class="filter-notice" role="status">{{ paletteNotice }}</p>
             <SpaceView
               v-if="viewMode === 'spaces'"
-              v-model="activeSpaceId"
+              v-model="activeSpace"
               :agents="agents.filtered"
               :now="now"
               :active-pane-id="splitMode ? activePaneId : ''"
               :can-create-pane="conn.hasFeature('pane-create')"
               :can-manage="conn.hasFeature('session-manage')"
               :can-worktree="conn.hasFeature('worktree')"
-              :menu-space-id="spaceMenuRequest"
+              :menu-space="spaceMenuRequest"
+              :uncommitted-notice="uncommittedListNotice"
+              :uncommitted-empty-message="uncommittedEmptyText"
               @open-terminal="openTerminal"
               @back="onSpaceBack"
               @new-tab="onSpaceNewTab"
@@ -1422,10 +1509,13 @@ onUnmounted(() => {
             />
 
             <div v-else class="agent-list">
-              <div v-if="agents.filtered.length === 0" class="empty">
+              <div v-if="uncommittedListNotice && agents.filtered.length > 0" class="filter-notice" role="status">
+                {{ uncommittedListNotice }}
+              </div>
+              <div v-if="agents.filtered.length === 0" class="empty" role="status">
                 <div class="glyph" aria-hidden="true">⌀</div>
-                <div class="title">No agents match</div>
-                <div class="hint">Adjust filters, start herdr, or install a notification plugin.</div>
+                <div class="title">{{ uncommittedOnlyUnavailable ? 'Git status temporarily unavailable' : 'No agents match' }}</div>
+                <div class="hint">{{ uncommittedOnlyUnavailable ? 'Click uncommitted again to clear this filter.' : 'Adjust filters, start herdr, or install a notification plugin.' }}</div>
               </div>
 
               <article
@@ -1648,6 +1738,15 @@ onUnmounted(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+.filter-notice {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
 }
 .file-preview-panel {
   position: absolute;

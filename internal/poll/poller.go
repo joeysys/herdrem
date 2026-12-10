@@ -137,6 +137,9 @@ type Poller struct {
 	statePath   string
 	stateFileMu sync.Mutex
 
+	// workspace uncommitted-change summary manager (feature workspace-git-summary)
+	wsGit *wsGitManager
+
 	metrics pollMetrics
 }
 
@@ -248,6 +251,11 @@ func New(client herdr.Client, hosts []string, kinds map[string]bool, h *hub.Hub,
 	p.pollMs.Store(interval.Milliseconds())
 	p.enrichMs.Store(int64(defaultEnrichGrace / time.Millisecond))
 	p.hostRetryMs.Store(int64(defaultHostRetry / time.Millisecond))
+	p.wsGit = newWSGitManager(hosts, func(snap protocol.AgentsSnapshot) {
+		if p.hub != nil {
+			p.hub.BroadcastJSON(snap)
+		}
+	})
 	p.termPollMs.Store(defaultTermPollMs)
 	return p
 }
@@ -492,8 +500,40 @@ func (p *Poller) CwdRoots(host string) []string {
 	return roots
 }
 
+// CurrentAgentsSnapshot returns the latest immutable full agents frame
+// (panes + workspace_git summary + rev) for initial WS handshake and catch-up.
+func (p *Poller) CurrentAgentsSnapshot() protocol.AgentsSnapshot {
+	if p.wsGit != nil {
+		return p.wsGit.currentSnapshot()
+	}
+	return protocol.AgentsSnapshot{
+		Type:   "agents",
+		Agents: toAny(p.Snapshot()),
+	}
+}
+
+// OnClientConnect unpauses background workspace-git probing after a client
+// registers with the hub, pruning expired/revoked cache entries first.
+func (p *Poller) OnClientConnect() {
+	if p.wsGit != nil {
+		p.wsGit.onClientConnect()
+	}
+}
+
+// InvalidateGitPath invalidates cached workspace-git results matching (host, path)
+// and immediately queues single-flight re-probes when clients are connected.
+func (p *Poller) InvalidateGitPath(host, path string) {
+	if p.wsGit != nil {
+		p.wsGit.invalidatePath(host, path)
+	}
+}
+
 // Run starts the poll loop. Blocks until ctx is cancelled.
 func (p *Poller) Run(ctx context.Context) {
+	if p.wsGit != nil {
+		p.wsGit.setContext(ctx)
+		defer p.wsGit.stop()
+	}
 	ticker := time.NewTicker(p.pollInterval())
 	defer ticker.Stop()
 	defer p.stopAllObservers()
@@ -543,6 +583,8 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	beforeStatus := p.statusByID()
 	wsMetaByHost := make(map[string]map[string]wsMeta) // host → workspace_id → order and link
 	tabLabels := make(map[string]map[string]string)    // host → tab_id → label
+	hostCoverage := make(map[string]bool, len(p.hosts))
+	hostBindings := make(map[string]map[string]wsGitBinding, len(p.hosts))
 
 	now := time.Now()
 	if p.hub != nil && p.hub.Count() > 0 {
@@ -560,6 +602,7 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	for _, host := range p.hosts {
 		if t, ok := p.hostNextTry[host]; ok && now.Before(t) {
 			polled[host] = true
+			hostCoverage[hostLabel(host)] = false
 			merged = append(merged, p.stalePanes(host, seen)...)
 			continue
 		}
@@ -581,10 +624,13 @@ func (p *Poller) pollOnce(ctx context.Context) {
 			p.metrics.mu.Unlock()
 			p.logger.Warn("snapshot failed", "host", hostLabel(host), "err", err)
 			p.hostNextTry[host] = now.Add(p.hostRetryDur())
+			hostCoverage[hostLabel(host)] = false
 			merged = append(merged, p.stalePanes(host, seen)...)
 			continue
 		}
 		delete(p.hostNextTry, host)
+		hostCoverage[hostLabel(host)] = true
+		hostBindings[hostLabel(host)] = extractWorkspaceBindings(snap.Workspaces)
 		wsMetaByHost[hostLabel(host)] = workspaceMeta(snap.Workspaces)
 		tabLabels[hostLabel(host)] = tabLabelIndex(snap.Tabs)
 
@@ -699,13 +745,15 @@ func (p *Poller) pollOnce(ctx context.Context) {
 		p.pathsSkipped = true
 	}
 
-	// Only broadcast if the snapshot actually changed — avoids waking up
-	// all WS clients when nothing happened.
+	// Only broadcast if the snapshot or workspace git summary actually changed —
+	// avoids waking up all WS clients when nothing happened.
 	p.mu.Lock()
 	changed := panesChanged(prevSnapshot, merged)
 	p.mu.Unlock()
 
-	if changed {
+	if p.wsGit != nil {
+		p.wsGit.updateFromPoll(merged, hostCoverage, hostBindings, enrichOn, changed)
+	} else if changed && p.hub != nil {
 		p.hub.BroadcastJSON(protocol.AgentsSnapshot{
 			Type:   "agents",
 			Agents: toAny(merged),

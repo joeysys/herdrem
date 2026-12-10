@@ -1,30 +1,34 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { bucket, paneKind, canMarkRead, paneTitle, spaceTitle, displayAgent, shellLabel, relTime } from '../../stores/connection'
+import { bucket, paneKind, canMarkRead, paneTitle, spaceTitle, displayAgent, shellLabel, relTime, spaceKey, spaceRefOfPane, paneSpaceKey } from '../../stores/connection'
 import { ws } from '../../api/ws'
 import { dispatchRespond, promptChecked } from '../../utils/guard'
 import { approvalNotes } from '../../stores/sendAck'
 import { useHaptic } from '../../composables/useHaptic'
 import { safeStorage } from '../../utils/storage'
 import { insertIndex } from '../../utils/session'
-import type { Pane } from '../../api/types'
+import type { Pane, SpaceRef } from '../../api/types'
 import AgentIcon from '../agent/AgentIcon.vue'
 import SessionMenu from './SessionMenu.vue'
 
 const props = defineProps<{
   agents: Pane[]
   now: number
-  modelValue?: string | null
+  modelValue?: SpaceRef | null
   activePaneId?: string
   canCreatePane?: boolean
   canManage?: boolean
   canWorktree?: boolean
   /** When set, open that workspace's ⋯ menu once mounted/updated (palette). */
-  menuSpaceId?: string | null
+  menuSpace?: SpaceRef | null
+  uncommittedNotice?: string
+  uncommittedEmptyMessage?: string
 }>()
-const emit = defineEmits<{ openTerminal: [paneId: string]; 'update:modelValue': [value: string | null]; back: []; newTab: [workspaceId: string, host?: string]; 'menu-opened': [] }>()
+const emit = defineEmits<{ openTerminal: [paneId: string]; 'update:modelValue': [value: SpaceRef | null]; back: []; newTab: [workspaceId: string, host?: string]; 'menu-opened': [] }>()
 
 interface Space {
+  key: string
+  ref: SpaceRef
   id: string
   label: string
   host: string
@@ -36,25 +40,28 @@ interface Space {
   linked: boolean
 }
 
-const activeSpaceId = computed({
+const activeSpaceRef = computed({
   get: () => props.modelValue ?? null,
   set: (v) => emit('update:modelValue', v),
 })
+const activeSpaceKey = computed(() => (activeSpaceRef.value ? spaceKey(activeSpaceRef.value) : null))
 
 const spaces = computed<Space[]>(() => {
-  const map = new Map<string, Pane[]>()
+  const map = new Map<string, { ref: SpaceRef; panes: Pane[] }>()
   for (const a of props.agents) {
-    const id = a.workspace_id || 'default'
-    if (!map.has(id)) map.set(id, [])
-    map.get(id)!.push(a)
+    const ref = spaceRefOfPane(a)
+    const key = spaceKey(ref)
+    if (!map.has(key)) map.set(key, { ref, panes: [] })
+    map.get(key)!.panes.push(a)
   }
-  const rows = [...map.entries()].map(([id, panes]) => {
+  const rows = [...map.entries()].map(([key, { ref, panes }]) => {
     const label = spaceTitle(panes)
-    const host = panes[0].host || 'local'
+    const host = ref.host
+    const id = ref.workspace_id
     const agentCount = panes.filter((p) => paneKind(p) === 'agent').length
     const shellCount = panes.filter((p) => paneKind(p) === 'shell').length
     return {
-      id, label, host, panes,
+      key, ref, id, label, host, panes,
       status: aggregateStatus(panes),
       agentCount, shellCount,
       order: spaceOrder(panes),
@@ -101,7 +108,7 @@ function aggregateStatus(panes: Pane[]): string {
   return 'idle'
 }
 
-const activeSpace = computed(() => spaces.value.find((s) => s.id === activeSpaceId.value) || null)
+const activeSpace = computed(() => spaces.value.find((s) => s.key === activeSpaceKey.value) || null)
 
 // Group panes by branch within a space
 const groupByBranch = ref(safeStorage.getItem('herdrem_group_by_branch') === 'true')
@@ -169,13 +176,13 @@ function minCwdSuffix(cwd: string, others: string[]): string {
   return cwd
 }
 
-function enter(id: string) { activeSpaceId.value = id }
+function enter(ref: SpaceRef) { activeSpaceRef.value = ref }
 
 const insideEl = ref<HTMLElement | null>(null)
 
 // Bring the open terminal's card into view when landing inside its space.
 // Covers both transitions while mounted and mounting directly into a space
-// (the desktop list→spaces auto-locate mounts with activeSpaceId preset).
+// (the desktop list→spaces auto-locate mounts with activeSpace preset).
 async function scrollActiveIntoView() {
   if (!props.activePaneId) return
   await nextTick()
@@ -235,7 +242,7 @@ function openWorkspaceMenu(space: Space) {
     mode: 'workspace',
     space,
     pane: null,
-    index: Math.max(0, rows.findIndex((s) => s.id === space.id)),
+    index: Math.max(0, rows.findIndex((s) => s.key === space.key)),
     count: rows.length,
   }
 }
@@ -252,7 +259,7 @@ function openPaneMenu(pane: Pane) {
     mode: 'pane',
     space,
     pane,
-    index: Math.max(0, rows.findIndex((s) => s.id === space.id)),
+    index: Math.max(0, rows.findIndex((s) => s.key === space.key)),
     count: rows.length,
   }
 }
@@ -262,7 +269,7 @@ function openPaneMenu(pane: Pane) {
 function sendMove(space: Space, dir: -1 | 1) {
   if (!props.canManage) return
   const rows = hostRows(space.host)
-  const from = rows.findIndex((s) => s.id === space.id)
+  const from = rows.findIndex((s) => s.key === space.key)
   const to = from + dir
   if (from < 0 || to < 0 || to >= rows.length) return
   ws.send({
@@ -279,13 +286,13 @@ function onMenuMove(dir: -1 | 1) {
   menu.value = null
 }
 
-// Command palette asks for a workspace's ⋯ menu (e.g. New worktree). The
-// space grid is flat across hosts, so look it up by id on every request.
+// Command palette asks for a workspace's ⋯ menu (e.g. New worktree) by composite {host, workspace_id}.
 watch(
-  () => props.menuSpaceId,
-  (id) => {
-    if (!id) return
-    const s = spaces.value.find((x) => x.id === id)
+  () => props.menuSpace,
+  (req) => {
+    if (!req) return
+    const wantKey = spaceKey(req)
+    const s = spaces.value.find((x) => x.key === wantKey)
     if (s) openWorkspaceMenu(s)
     emit('menu-opened')
   },
@@ -308,10 +315,10 @@ function onDrop(index: number) {
   dragFrom = -1
   const source = spaces.value[from]
   const target = spaces.value[index]
-  if (!source || !target || source.host !== target.host || source.id === target.id) return
+  if (!source || !target || source.host !== target.host || source.key === target.key) return
   const rows = hostRows(source.host)
-  const fromHost = rows.findIndex((s) => s.id === source.id)
-  const toHost = rows.findIndex((s) => s.id === target.id)
+  const fromHost = rows.findIndex((s) => s.key === source.key)
+  const toHost = rows.findIndex((s) => s.key === target.key)
   if (fromHost < 0 || toHost < 0 || fromHost === toHost || !props.canManage) return
   ws.send({
     type: 'workspace_move',
@@ -391,13 +398,22 @@ function onWindowPointerUp(e: PointerEvent) {
   onDrop(to)
 }
 
-function onCardClick(id: string) {
+function onCardClick(ref: SpaceRef) {
   if (suppressClick) {
     suppressClick = false
     return
   }
-  enter(id)
+  enter(ref)
 }
+
+watch(
+  () => props.agents,
+  (list) => {
+    if (!menu.value) return
+    const stillVisible = list.some((p) => paneSpaceKey(p) === menu.value!.space.key)
+    if (!stillVisible) menu.value = null
+  },
+)
 
 onMounted(() => {
   finePointer.value = detectFinePointer()
@@ -540,10 +556,13 @@ function detectFinePointer(): boolean {
         @click="manualOrder = true"
       >Manual</button>
     </div>
+    <div v-if="props.uncommittedNotice && spaces.length > 0" class="space-notice" role="status">
+      {{ props.uncommittedNotice }}
+    </div>
     <div class="space-grid">
     <article
       v-for="(s, index) in spaces"
-      :key="s.id"
+      :key="s.key"
       class="space-card"
       :class="s.status"
       :draggable="manualOrder && finePointer && !!canManage"
@@ -552,7 +571,7 @@ function detectFinePointer(): boolean {
       @drop.prevent="onDrop(index)"
       @pointerdown="onPointerDown(index, $event)"
     >
-      <button type="button" class="sc-open" draggable="false" @click="onCardClick(s.id)">
+      <button type="button" class="sc-open" draggable="false" @click="onCardClick(s.ref)">
         <div class="sc-bar" aria-hidden="true"></div>
         <div class="sc-top">
           <span class="sc-label">{{ s.label }}</span>
@@ -581,7 +600,9 @@ function detectFinePointer(): boolean {
         @dragstart.stop.prevent
       >⋯</button>
     </article>
-    <div v-if="spaces.length === 0" class="space-empty">No workspaces yet.</div>
+    <div v-if="spaces.length === 0" class="space-empty" role="status">
+      {{ props.uncommittedEmptyMessage || 'No workspaces yet.' }}
+    </div>
     </div>
   </div>
 
@@ -609,6 +630,15 @@ function detectFinePointer(): boolean {
 .space-topbar {
   display: flex; align-items: center; justify-content: space-between;
   gap: 10px; margin-bottom: 12px;
+}
+.space-notice {
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
 }
 .space-back {
   font-family: var(--font-mono); font-size: var(--text-xs); color: var(--blue);

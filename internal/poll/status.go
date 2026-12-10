@@ -289,7 +289,15 @@ func (p *Poller) refreshLocal(ctx context.Context) {
 	p.mu.Lock()
 	p.latest = merged
 	p.mu.Unlock()
-	if agentsNeedBroadcast(before, merged) && p.hub != nil {
+	if p.wsGit != nil {
+		p.wsGit.updateFromPoll(
+			merged,
+			map[string]bool{hostLabel(host): true},
+			map[string]map[string]wsGitBinding{hostLabel(host): extractWorkspaceBindings(snap.Workspaces)},
+			enrichOn,
+			agentsNeedBroadcast(before, merged),
+		)
+	} else if agentsNeedBroadcast(before, merged) && p.hub != nil {
 		p.hub.BroadcastJSON(protocol.AgentsSnapshot{
 			Type:   "agents",
 			Agents: toAny(merged),

@@ -3,7 +3,7 @@ import { ref, computed, watch } from 'vue';
 import { ws } from '../api/ws';
 import { useTodoStore } from './todo';
 import { useRelaysStore } from './relays';
-import type { ServerMessage, Pane, TodoBinding } from '../api/types';
+import type { ServerMessage, Pane, TodoBinding, WorkspaceGitSummary, SpaceRef } from '../api/types';
 import { safeStorage } from '../utils/storage';
 import { applyServerMessage, noteDisconnect, syncApprovalNotes } from './sendAck';
 import { notePendingDisconnect } from './pendingOps';
@@ -155,6 +155,13 @@ export const useConnectionStore = defineStore('connection', () => {
       });
   }
 
+  function logout(): Promise<void> {
+    useRelaysStore().forgetToken(url.value);
+    token.value = '';
+    disconnect();
+    return revokeSessionCookie();
+  }
+
   function persistRelayUrl(raw: string): string {
     const creds = extractRelayCredentials(raw);
     const clean = creds.url || raw;
@@ -176,10 +183,12 @@ export const useConnectionStore = defineStore('connection', () => {
 
   function connect(targetUrl?: string, targetToken?: string) {
     const mySeq = ++connectSeq;
+    let fromQuery = '';
     if (targetUrl) {
-      const fromQuery = persistRelayUrl(targetUrl);
-      if (targetToken === undefined && fromQuery) token.value = fromQuery;
+      fromQuery = persistRelayUrl(targetUrl);
     }
+
+    if (targetToken === undefined && fromQuery) token.value = fromQuery;
     if (targetToken !== undefined) {
       token.value = targetToken;
       safeStorage.removeItem('herdrem_token');
@@ -202,11 +211,10 @@ export const useConnectionStore = defineStore('connection', () => {
       if (!token.value) probeSessionAuth(mySeq);
     }
     if (token.value) saveSessionToken(url.value, token.value);
-    // Clear agent state to prevent stale data from old relay bleeding through
+    // Clear agent and core session state to prevent stale data from old relay bleeding through
     const agents = useAgentsStore();
-    agents.setAgents([]);
+    agents.resetConnectionState();
     syncApprovalNotes([]);
-    agents.resetSnapshotKey();
     features.value = [];
     bootId.value = '';
     if (unsubStatus) unsubStatus();
@@ -223,11 +231,14 @@ export const useConnectionStore = defineStore('connection', () => {
     }, 5000);
     ws.connect(url.value, token.value);
     unsubStatus = ws.onStatus((s) => {
+      if (mySeq !== connectSeq) return;
       status.value = s as typeof status.value;
       if (s === 'connected') startSessionSlide();
       else stopSessionSlide();
       if (s === 'disconnected') {
         bootId.value = '';
+        features.value = [];
+        useAgentsStore().resetConnectionState();
         noteDisconnect();
         notePendingDisconnect();
       }
@@ -237,6 +248,9 @@ export const useConnectionStore = defineStore('connection', () => {
   function disconnect() {
     connectSeq++; // invalidate in-flight auth probes from prior connects
     stopSessionSlide();
+    features.value = [];
+    bootId.value = '';
+    useAgentsStore().resetConnectionState();
     ws.disconnect();
   }
 
@@ -262,6 +276,7 @@ export const useConnectionStore = defineStore('connection', () => {
     token,
     connect,
     disconnect,
+    logout,
     prepareAuth,
     hasFeature,
     setHello,
@@ -269,8 +284,50 @@ export const useConnectionStore = defineStore('connection', () => {
   };
 });
 
+function parseWorkspaceGitSummary(raw: unknown): WorkspaceGitSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.rev !== 'number' || !Number.isInteger(obj.rev) || obj.rev <= 0) return null;
+  if (!Array.isArray(obj.hosts) || !Array.isArray(obj.workspaces)) return null;
+  const hosts: WorkspaceGitSummary['hosts'] = [];
+  for (const h of obj.hosts) {
+    if (!h || typeof h !== 'object') return null;
+    const hr = h as Record<string, unknown>;
+    if (typeof hr.host !== 'string' || !hr.host) return null;
+    if (hr.coverage !== 'ready' && hr.coverage !== 'unknown') return null;
+    hosts.push({ host: hr.host, coverage: hr.coverage });
+  }
+  const workspaces: WorkspaceGitSummary['workspaces'] = [];
+  for (const w of obj.workspaces) {
+    if (!w || typeof w !== 'object') return null;
+    const wr = w as Record<string, unknown>;
+    if (typeof wr.host !== 'string' || typeof wr.workspace_id !== 'string' || typeof wr.state !== 'string') return null;
+    workspaces.push({
+      host: wr.host || 'local',
+      workspace_id: wr.workspace_id || 'default',
+      state:
+        wr.state === 'dirty' || wr.state === 'clean' || wr.state === 'non_git' || wr.state === 'unknown'
+          ? wr.state
+          : 'unknown',
+    });
+  }
+  return { rev: obj.rev, hosts, workspaces };
+}
+
+export interface UncommittedSummary {
+  dirtyKeys: Set<string>;
+  count: number;
+  complete: boolean;
+  canEnable: boolean;
+  mode: 'exact' | 'partial' | 'unavailable';
+  display: string;
+}
+
 export const useAgentsStore = defineStore('agents', () => {
   const agents = ref<Pane[]>([]);
+  const hasSnapshot = ref(false);
+  const workspaceGit = ref<WorkspaceGitSummary | null>(null);
+  const workspaceGitRev = ref(0);
   const kindFilter = ref<'all' | 'agent' | 'shell'>(
     (safeStorage.getItem('herdrem_kind_filter') as 'all' | 'agent' | 'shell') || 'all',
   );
@@ -287,6 +344,7 @@ export const useAgentsStore = defineStore('agents', () => {
   // The backend polls every 3s and broadcasts even when nothing changed;
   // without this, every snapshot triggers computed re-evaluation + Vue re-render.
   let lastSnapshotKey = '';
+  let lastWorkspaceGitKey = '';
 
   function setAgents(list: Pane[]) {
     // Serialize the whole pane object: a hand-picked field list silently drops
@@ -299,10 +357,128 @@ export const useAgentsStore = defineStore('agents', () => {
     agents.value = list;
   }
 
+  /** Atomically apply one authentic WS agents frame (panes + workspace_git). */
+  function applyAgentsSnapshot(list: Pane[], rawSummary?: WorkspaceGitSummary) {
+    const parsed = rawSummary === undefined ? null : parseWorkspaceGitSummary(rawSummary);
+    if (parsed !== null && hasSnapshot.value && workspaceGitRev.value > 0 && parsed.rev <= workspaceGitRev.value) {
+      return;
+    }
+    const panesKey = list.map((a) => JSON.stringify(a)).join('|');
+    const gitKey = parsed ? JSON.stringify(parsed) : '';
+    if (hasSnapshot.value && panesKey === lastSnapshotKey && gitKey === lastWorkspaceGitKey) {
+      return;
+    }
+    lastSnapshotKey = panesKey;
+    lastWorkspaceGitKey = gitKey;
+    agents.value = list;
+    workspaceGit.value = parsed;
+    if (parsed !== null) {
+      workspaceGitRev.value = parsed.rev;
+    }
+    hasSnapshot.value = true;
+  }
+
+  /** Clear connection-scoped snapshot and uncommitted state on disconnect/switch.
+   *  Drops only 'uncommitted' from statusFilter; other filters remain intact. */
+  function resetConnectionState() {
+    agents.value = [];
+    lastSnapshotKey = '';
+    lastWorkspaceGitKey = '';
+    hasSnapshot.value = false;
+    workspaceGit.value = null;
+    workspaceGitRev.value = 0;
+    if (statusFilter.value.has('uncommitted')) {
+      const next = new Set(statusFilter.value);
+      next.delete('uncommitted');
+      statusFilter.value = next;
+    }
+  }
+
   /** Reset the snapshot dedup key (call on WS reconnect to force next update through). */
   function resetSnapshotKey() {
     lastSnapshotKey = '';
+    lastWorkspaceGitKey = '';
   }
+
+  const uncommittedSummary = computed<UncommittedSummary>(() => {
+    const conn = useConnectionStore();
+    const summary = workspaceGit.value;
+    if (!conn.hasFeature('workspace-git-summary') || !hasSnapshot.value || !summary) {
+      return {
+        dirtyKeys: new Set<string>(),
+        count: 0,
+        complete: false,
+        canEnable: false,
+        mode: 'unavailable',
+        display: '—',
+      };
+    }
+    const hostCov = new Map<string, 'ready' | 'unknown'>();
+    for (const h of summary.hosts) {
+      hostCov.set(h.host || 'local', h.coverage);
+    }
+    let complete = summary.hosts.length > 0 && summary.hosts.every((h) => h.coverage === 'ready');
+
+    const wsStateByKey = new Map<string, WorkspaceGitSummary['workspaces'][number]['state']>();
+    for (const w of summary.workspaces) {
+      wsStateByKey.set(spaceKey({ host: w.host || 'local', workspace_id: w.workspace_id || 'default' }), w.state);
+    }
+
+    const activeWorkspaces = new Map<string, string>(); // spaceKey -> host
+    for (const a of agents.value) {
+      if (a.stale) {
+        complete = false;
+        continue;
+      }
+      const ref = spaceRefOfPane(a);
+      const k = spaceKey(ref);
+      if (!activeWorkspaces.has(k)) activeWorkspaces.set(k, ref.host);
+    }
+
+    const dirtyKeys = new Set<string>();
+    for (const [k, host] of activeWorkspaces) {
+      if (hostCov.get(host) !== 'ready') {
+        complete = false;
+        continue;
+      }
+      const st = wsStateByKey.get(k);
+      if (st === 'dirty') {
+        dirtyKeys.add(k);
+      } else if (st !== 'clean' && st !== 'non_git') {
+        complete = false;
+      }
+    }
+
+    const count = dirtyKeys.size;
+    if (complete) {
+      return {
+        dirtyKeys,
+        count,
+        complete: true,
+        canEnable: true,
+        mode: 'exact',
+        display: String(count),
+      };
+    }
+    if (count > 0) {
+      return {
+        dirtyKeys,
+        count,
+        complete: false,
+        canEnable: true,
+        mode: 'partial',
+        display: `${count}+`,
+      };
+    }
+    return {
+      dirtyKeys,
+      count: 0,
+      complete: false,
+      canEnable: false,
+      mode: 'unavailable',
+      display: '—',
+    };
+  });
 
   /** distinct agent type names for the type filter dropdown */
   const agentTypes = computed(() => {
@@ -317,15 +493,15 @@ export const useAgentsStore = defineStore('agents', () => {
   /** reactive filtered list: kind AND status AND type AND search, sorted by last_active desc */
   const filtered = computed<Pane[]>(() => {
     const q = search.value.trim().toLowerCase();
-    const todo = useTodoStore();
     const sf = statusFilter.value;
+    const dirtyKeys = uncommittedSummary.value.dirtyKeys;
     const list = agents.value.filter((a) => {
       if (kindFilter.value !== 'all' && paneKind(a) !== kindFilter.value) return false;
       if (sf.size > 0) {
         const b = bucket(a.status);
         const matchStatus = sf.has(b);
-        const matchTodo = sf.has('todo') && todo.hasItems(todoKey(a));
-        if (!matchStatus && !matchTodo) return false;
+        const matchUncommitted = sf.has('uncommitted') && !a.stale && dirtyKeys.has(paneSpaceKey(a));
+        if (!matchStatus && !matchUncommitted) return false;
       }
       if (typeFilter.value !== 'all' && agentTypeName(a) !== typeFilter.value) return false;
       if (q) {
@@ -348,7 +524,16 @@ export const useAgentsStore = defineStore('agents', () => {
 
   const counts = computed(() => {
     const todo = useTodoStore();
-    const c = { all: agents.value.length, agents: 0, shells: 0, blocked: 0, working: 0, done: 0, todo: 0 };
+    const c = {
+      all: agents.value.length,
+      agents: 0,
+      shells: 0,
+      blocked: 0,
+      working: 0,
+      done: 0,
+      todo: 0,
+      uncommitted: uncommittedSummary.value.count,
+    };
     const todoWorkspaces = new Set<string>();
     for (const a of agents.value) {
       if (paneKind(a) === 'shell') c.shells++;
@@ -358,7 +543,7 @@ export const useAgentsStore = defineStore('agents', () => {
       else if (b === 'working') c.working++;
       else if (b === 'done') c.done++;
       const binding = todoKey(a);
-      if (todo.hasItems(binding)) todoWorkspaces.add(`${binding.host}:${binding.workspace_id}`);
+      if (todo.hasItems(binding)) todoWorkspaces.add(spaceKey({ host: binding.host, workspace_id: binding.workspace_id }));
     }
     c.todo = todoWorkspaces.size;
     return c;
@@ -367,18 +552,31 @@ export const useAgentsStore = defineStore('agents', () => {
   /** Toggle a status filter on/off (multi-select). Creates a new Set for reactivity. */
   function toggleStatusFilter(v: string) {
     const next = new Set(statusFilter.value);
-    if (next.has(v)) next.delete(v);
-    else next.add(v);
+    if (next.has(v)) {
+      next.delete(v);
+      statusFilter.value = next;
+      return;
+    }
+    if (v === 'uncommitted' && !uncommittedSummary.value.canEnable) {
+      return;
+    }
+    next.add(v);
     statusFilter.value = next;
   }
 
   return {
     agents,
+    hasSnapshot,
+    workspaceGit,
+    workspaceGitRev,
+    uncommittedSummary,
     kindFilter,
     statusFilter,
     typeFilter,
     search,
     setAgents,
+    applyAgentsSnapshot,
+    resetConnectionState,
     agentTypes,
     filtered,
     counts,
@@ -489,6 +687,29 @@ export function relTime(epoch?: number, now = Math.floor(Date.now() / 1000)): st
   return `${Math.floor(diff / 604800)}w`;
 }
 
+/** normalizeSpaceRef normalizes a (host, workspace_id) pair. */
+export function normalizeSpaceRef(host?: string, workspaceId?: string): SpaceRef {
+  return {
+    host: host || 'local',
+    workspace_id: workspaceId || 'default',
+  };
+}
+
+/** spaceRefOfPane returns the composite workspace reference for a pane. */
+export function spaceRefOfPane(a: Pane): SpaceRef {
+  return normalizeSpaceRef(a.host, a.workspace_id);
+}
+
+/** spaceKey returns a collision-free serialized key for a (host, workspace_id) pair. */
+export function spaceKey(ref: SpaceRef): string {
+  return JSON.stringify([ref.host || 'local', ref.workspace_id || 'default']);
+}
+
+/** paneSpaceKey returns the composite workspace key for a pane. */
+export function paneSpaceKey(a: Pane): string {
+  return spaceKey(spaceRefOfPane(a));
+}
+
 /** todoKey returns the workspace binding for a pane. */
 export function todoKey(a: Pane): TodoBinding {
   return {
@@ -504,7 +725,7 @@ export function handleMessage(msg: ServerMessage) {
   const conn = useConnectionStore();
   switch (msg.type) {
     case 'agents':
-      agents.setAgents(msg.agents || []);
+      agents.applyAgentsSnapshot(msg.agents || [], msg.workspace_git);
       syncApprovalNotes(msg.agents || []);
       break;
     case 'hello':

@@ -114,6 +114,7 @@ func (fs *FileService) gitPull(ctx context.Context, host, cwd string) (string, e
 	}
 	// --ff-only and --no-rebase pin the result: user config cannot turn this
 	// into a merge commit or a rebase.
+	defer fs.notifyGitWrite(host, cwd)
 	return fs.runGitCaptured(ctx, syncTimeout, host, cwd,
 		"-c", "pull.rebase=false",
 		"-c", "fetch.recurseSubmodules=no",
@@ -177,6 +178,7 @@ func (fs *FileService) GitDiscard(ctx context.Context, host, cwd, path string) e
 	if len(st.Conflicted) > 0 || len(st.Untracked) > 0 || len(st.Unstaged) != 1 || st.Unstaged[0].Path != path {
 		return fmt.Errorf("%w: no unstaged change to discard", ErrGitInvalid)
 	}
+	defer fs.notifyGitWrite(host, cwd)
 	_, err = fs.runGitT(ctx, stageTimeout, host, cwd, "restore", "--worktree", "--", ":(literal)"+path)
 	return err
 }

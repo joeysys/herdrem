@@ -126,7 +126,7 @@ useful before first install or when setting up on a new machine.
 | `HERDREM_BIND` | `127.0.0.1` | Listen address; non-loopback binds require a token |
 | `HERDREM_TOKEN` | _(empty = localhost same-origin only)_ | Shared secret. Empty is allowed only for loopback same-origin with no token configured; if this is set, localhost needs it too |
 | `HERDR_BIN` | `herdr` | Path to herdr binary |
-| `HERDR_REMOTES` | — | Comma-separated SSH remotes (optional) |
+| `HERDR_REMOTES` | — | Comma-separated SSH remotes (optional). Background workspace Git dirty-indicator probing uses Linux `/proc` FD-pinning and requires `python3` + `git` (`>= 2.41`, for `--attr-source`) on SSH remotes (degrading safely to `unknown` when unavailable) |
 | `HERDREM_KINDS` | — | Comma-separated agent kind filter (optional) |
 | `HERDREM_DATA_DIR` | `~/.config/herdrem` | Data directory |
 | `HERDREM_STATIC` | — | Override embedded static dir (debug) |

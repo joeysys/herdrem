@@ -63,7 +63,7 @@ beforeEach(() => {
 describe('SpaceView inside-space cards', () => {
   function mountInside() {
     return mount(SpaceView, {
-      props: { agents: panes, now: Date.now(), modelValue: 'ws-a' },
+      props: { agents: panes, now: Date.now(), modelValue: { host: 'local', workspace_id: 'ws-a' } },
     })
   }
 
@@ -119,7 +119,7 @@ describe('SpaceView inside-space cards', () => {
     const wrapper = mount(SpaceView, {
       props: {
         now: Date.now(),
-        modelValue: 'ws-a',
+        modelValue: { host: 'local', workspace_id: 'ws-a' },
         agents: [
           { ...panes[1], pane_id: 'a1', cwd: '/repo/a', branch: 'main' },
           { ...panes[1], pane_id: 'a2', cwd: '/repo/b', branch: 'main' },
@@ -143,7 +143,7 @@ describe('SpaceView inside-space cards', () => {
     const wrapper = mount(SpaceView, {
       props: {
         now: Date.now(),
-        modelValue: 'ws-a',
+        modelValue: { host: 'local', workspace_id: 'ws-a' },
         agents: [
           { ...panes[1], pane_id: 'a1', cwd: '/x/api', branch: 'main' },
           { ...panes[1], pane_id: 'a2', cwd: '/y/api', branch: 'main' },
@@ -168,7 +168,7 @@ describe('SpaceView inside-space cards', () => {
     const wrapper = mount(SpaceView, {
       props: {
         now: Date.now(),
-        modelValue: 'ws-a',
+        modelValue: { host: 'local', workspace_id: 'ws-a' },
         agents: [
           { ...panes[1], pane_id: 'a1', cwd: '/repo/a', branch: 'main' },
           { ...panes[1], pane_id: 'a2', cwd: '/repo/b', branch: 'dev' },
@@ -186,7 +186,7 @@ describe('SpaceView inside-space cards', () => {
     const wrapper = mount(SpaceView, {
       props: {
         now: Date.now(),
-        modelValue: 'ws-a',
+        modelValue: { host: 'local', workspace_id: 'ws-a' },
         agents: [
           { ...panes[1], pane_id: 'a1', cwd: '/repo/a', branch: 'main' },
           { ...panes[1], pane_id: 'a2', cwd: '/repo/a', branch: 'dev' },
@@ -302,7 +302,7 @@ describe('SpaceView inside-space cards', () => {
     })
   })
 
-  it('opens workspace menu when menuSpaceId prop is set and emits menu-opened', async () => {
+  it('opens workspace menu when menuSpace prop is set and emits menu-opened', async () => {
     const wrapper = mount(SpaceView, {
       props: {
         now: Date.now(),
@@ -310,11 +310,31 @@ describe('SpaceView inside-space cards', () => {
         agents: [
           { ...panes[0], pane_id: 'a', workspace_id: 'ws-0', last_active: 1 },
         ],
-        menuSpaceId: 'ws-0',
+        menuSpace: { host: 'local', workspace_id: 'ws-0' },
       },
     })
 
     expect(wrapper.emitted('menu-opened')).toHaveLength(1)
     expect(wrapper.findComponent({ name: 'SessionMenu' }).exists()).toBe(true)
+  })
+
+  it('keeps identical workspace_id across different hosts as separate space cards', async () => {
+    const wrapper = mount(SpaceView, {
+      props: {
+        now: Date.now(),
+        canManage: true,
+        agents: [
+          { ...panes[0], pane_id: 'p-h1', host: 'h1', workspace_id: 'ws-shared', last_active: 10 },
+          { ...panes[1], pane_id: 'p-h2', host: 'h2', workspace_id: 'ws-shared', last_active: 5 },
+        ],
+      },
+    })
+
+    const cards = wrapper.findAll('.space-card')
+    expect(cards).toHaveLength(2)
+    expect(cards.map((c) => c.find('.sc-host').text())).toEqual(['h1', 'h2'])
+
+    await cards[1].find('.sc-open').trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[{ host: 'h2', workspace_id: 'ws-shared' }]])
   })
 })

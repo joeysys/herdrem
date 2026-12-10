@@ -161,6 +161,10 @@ type paneSnapshotter interface {
 	Snapshot() []herdr.Pane
 }
 
+type agentsFrameSnapshotter interface {
+	CurrentAgentsSnapshot() protocol.AgentsSnapshot
+}
+
 // New creates an HTTP server.
 func New(cfg config.Config, h *hub.Hub, client herdr.Client, todo *store.Store, svc *service.Service, files *service.FileService, poller paneSnapshotter, staticFS fs.FS, logger *slog.Logger) *Server {
 	if logger == nil {
@@ -1125,6 +1129,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if s.svc != nil {
 		hello.BootID = s.svc.BootID()
 	}
+	if _, ok := s.poller.(agentsFrameSnapshotter); ok {
+		hello.Features = append(hello.Features, "workspace-git-summary")
+	}
 	if s.tunnels != nil && s.tunnels.DirectAllowed() {
 		hello.Features = append(hello.Features, "tunnel-direct")
 	}
@@ -1144,14 +1151,28 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.svc.SendPrefsSnapshot(ctx, conn)
 		s.svc.SendHistorySnapshot(ctx, conn)
 	}
-	s.sendAgentsSnapshot(ctx, conn)
+	sentRev := s.sendAgentsSnapshot(ctx, conn)
 
 	// Handle connection lifecycle with command dispatch
 	var onMsg hub.MessageHandler
 	if s.svc != nil {
 		onMsg = s.svc.HandleMessage
 	}
-	s.hub.HandleConn(ctx, conn, s.cfg.Token, onMsg)
+	var catchup func() []byte
+	if fs, ok := s.poller.(agentsFrameSnapshotter); ok {
+		catchup = func() []byte {
+			snap := fs.CurrentAgentsSnapshot()
+			if snap.WorkspaceGit == nil || snap.WorkspaceGit.Rev <= sentRev {
+				return nil
+			}
+			data, err := json.Marshal(snap)
+			if err != nil {
+				return nil
+			}
+			return data
+		}
+	}
+	s.hub.HandleConnWithCatchup(ctx, conn, s.cfg.Token, onMsg, catchup)
 }
 
 func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
@@ -1195,18 +1216,26 @@ func (s *Server) sendTodoSnapshot(ctx context.Context, conn *websocket.Conn) {
 	}
 }
 
-func (s *Server) sendAgentsSnapshot(ctx context.Context, conn *websocket.Conn) {
+func (s *Server) sendAgentsSnapshot(ctx context.Context, conn *websocket.Conn) int64 {
 	if s.poller == nil {
-		return
+		return 0
 	}
-	panes := s.poller.Snapshot()
-	snap := protocol.AgentsSnapshot{
-		Type:   "agents",
-		Agents: toAny(panes),
+	var snap protocol.AgentsSnapshot
+	if fs, ok := s.poller.(agentsFrameSnapshotter); ok {
+		snap = fs.CurrentAgentsSnapshot()
+	} else {
+		snap = protocol.AgentsSnapshot{
+			Type:   "agents",
+			Agents: toAny(s.poller.Snapshot()),
+		}
 	}
 	if data, err := json.Marshal(snap); err == nil {
 		_ = conn.Write(ctx, websocket.MessageText, data)
 	}
+	if snap.WorkspaceGit != nil {
+		return snap.WorkspaceGit.Rev
+	}
+	return 0
 }
 
 // toAny converts a pane slice to []interface{} for JSON marshaling.

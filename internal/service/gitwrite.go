@@ -226,6 +226,7 @@ func (fs *FileService) GitStage(ctx context.Context, host, cwd string, paths []s
 	if !all {
 		specs = literalPathspecs(paths)
 	}
+	defer fs.notifyGitWrite(host, cwd)
 	if !unstage {
 		args := []string{"add"}
 		if all {
@@ -251,6 +252,7 @@ func (fs *FileService) GitCommit(ctx context.Context, host, cwd, message string)
 	if strings.TrimSpace(message) == "" || len(message) > maxCommitMessage {
 		return GitCommitResult{}, ErrGitInvalid
 	}
+	defer fs.notifyGitWrite(host, cwd)
 	ctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	cmd := remoteGitCommand(ctx, host, cwd, "commit", "-F", "-")
@@ -289,6 +291,7 @@ func (fs *FileService) RunCommitCommand(ctx context.Context, host, cwd, command 
 	if command == "" || len(command) > MaxCommitCmdLength || strings.ContainsRune(command, 0) {
 		return GitCommitResult{}, ErrGitInvalid
 	}
+	defer fs.notifyGitWrite(host, cwd)
 	before := fs.headSummary(ctx, host, cwd).Hash
 	ctx, cancel := context.WithTimeout(ctx, commitCmdTimeout)
 	defer cancel()

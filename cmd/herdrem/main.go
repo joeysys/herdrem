@@ -190,11 +190,15 @@ func main() {
 	// Trigger an immediate poll only after the hub has registered the client —
 	// triggering earlier races registration and observes zero connected
 	// clients, so catch-up enrichment would still be skipped for a cycle.
-	h.SetOnConnect(poller.TriggerPoll)
+	h.SetOnConnect(func() {
+		poller.OnClientConnect()
+		poller.TriggerPoll()
+	})
 
 	// File service (sandboxed reads/listings; roots from the poller's panes)
 	fileSvc := service.NewFileService(poller.CwdRoots, logger)
 	fileSvc.SetAllowedHosts(cfg.Hosts())
+	fileSvc.SetGitWriteHook(poller.InvalidateGitPath)
 	poller.SetFileService(fileSvc)
 
 	// Static FS

@@ -27,7 +27,32 @@ export interface Pane {
   /** true when the workspace is a linked worktree. Absent on a primary checkout. */
   workspace_linked?: boolean
   last_active?: number // epoch seconds of last content change
+  stale?: boolean // retained from last successful snapshot of a currently unreachable host
   valid_paths?: string[] // file paths in last content that exist on disk
+}
+
+export type WorkspaceGitState = 'dirty' | 'clean' | 'non_git' | 'unknown'
+
+export interface WorkspaceGitHostCoverage {
+  host: string
+  coverage: 'ready' | 'unknown'
+}
+
+export interface WorkspaceGitEntry {
+  host: string
+  workspace_id: string
+  state: WorkspaceGitState
+}
+
+export interface WorkspaceGitSummary {
+  rev: number
+  hosts: WorkspaceGitHostCoverage[]
+  workspaces: WorkspaceGitEntry[]
+}
+
+export interface SpaceRef {
+  host: string
+  workspace_id: string
 }
 
 export interface Hello {
@@ -42,6 +67,7 @@ export interface Hello {
 export interface AgentsSnapshot {
   type: 'agents'
   agents: Pane[]
+  workspace_git?: WorkspaceGitSummary
 }
 
 export interface BlockedNotify {

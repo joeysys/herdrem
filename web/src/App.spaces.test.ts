@@ -43,9 +43,13 @@ async function openTerm(wrapper: ReturnType<typeof mount>, paneId: string) {
   expect(wrapper.find('.split-term').exists()).toBe(true);
 }
 
+let fetchSpy: ReturnType<typeof vi.spyOn> | null = null;
+
 beforeEach(() => {
   setActivePinia(createPinia());
   localStorage.clear();
+  // Prevent boot()'s session probe from opening live network sockets in jsdom.
+  fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, status: 204 } as Response);
   // safeStorage's in-memory fallback survives localStorage.clear(), so a
   // previous test can leak viewmode='spaces' — seed it deterministically
   // (localStorage wins over the fallback map on read).
@@ -55,6 +59,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  fetchSpy?.mockRestore();
+  fetchSpy = null;
   useLayoutMode().setPreference('auto');
 });
 
@@ -140,14 +146,14 @@ describe('spaces view auto-locate (desktop split)', () => {
     expect((select.element as HTMLSelectElement).value).toBe('local\u0000ws-b');
   });
 
-  it('scopes todos to the host the space card shows (filtered-first pane)', async () => {
+  it('keeps same workspace_id on different hosts as separate cards and scopes todos to the opened host', async () => {
     const wrapper = mount(App);
     await flush();
-    // One workspace_id shared by two hosts; filtered sorts by last_active so
-    // h1-pane leads the ws-x group and SpaceView shows the space on h1.
+    // Same workspace_id on two hosts: h1-pane has newer last_active, but
+    // h1/ws-x and h2/ws-x are distinct (host, workspace_id) spaces.
     useAgentsStore().setAgents([
-      { pane_id: 'h2-pane', project: 'x', cwd: '/x', host: 'h2', status: 'idle', kind: 'agent', workspace_id: 'ws-x', last_active: 1 },
-      { pane_id: 'h1-pane', project: 'x', cwd: '/y', host: 'h1', status: 'idle', kind: 'agent', workspace_id: 'ws-x', last_active: 9 },
+      { pane_id: 'h2-pane', project: 'x-h2', cwd: '/x', host: 'h2', status: 'idle', kind: 'agent', workspace_id: 'ws-x', last_active: 1 },
+      { pane_id: 'h1-pane', project: 'x-h1', cwd: '/y', host: 'h1', status: 'idle', kind: 'agent', workspace_id: 'ws-x', last_active: 9 },
     ]);
     await flush();
 
@@ -155,11 +161,104 @@ describe('spaces view auto-locate (desktop split)', () => {
     await wrapper.get('[aria-label="Spaces view"]').trigger('click');
     await flush();
     expect(wrapper.find('.space-inside .space-id').text()).toBe('ws-x');
+    expect(wrapper.find('.space-inside .space-host').text()).toBe('h2');
+    expect(wrapper.find('.space-inside').text()).toContain('x-h2');
+    expect(wrapper.find('.space-inside').text()).not.toContain('x-h1');
 
     await wrapper.get('[aria-label="Manage todos"]').trigger('click');
     await flush();
 
     const select = wrapper.find('.todo-manager select[aria-label="Workspace scope: filters list, binds new todos"]');
-    expect((select.element as HTMLSelectElement).value).toBe('h1\u0000ws-x');
+    expect((select.element as HTMLSelectElement).value).toBe('h2\u0000ws-x');
+
+    // Close todo manager, return to grid, verify two distinct cards exist, and open h1/ws-x.
+    await wrapper.get('.todo-manager .tm-close').trigger('click');
+    await wrapper.get('.space-back').trigger('click');
+    await flush();
+
+    const cards = wrapper.findAll('.space-card');
+    expect(cards).toHaveLength(2);
+    const h1Card = cards.find((c) => c.find('.sc-host').text() === 'h1');
+    expect(h1Card).toBeTruthy();
+    await h1Card!.find('.sc-open').trigger('click');
+    await flush();
+    expect(wrapper.find('.space-inside .space-host').text()).toBe('h1');
+
+    await wrapper.get('[aria-label="Manage todos"]').trigger('click');
+    await flush();
+    const selectAfter = wrapper.find('.todo-manager select[aria-label="Workspace scope: filters list, binds new todos"]');
+    expect((selectAfter.element as HTMLSelectElement).value).toBe('h1\u0000ws-x');
+  });
+
+  it('exits to spaces grid without closing split terminal when uncommitted filter hides the active space', async () => {
+    const wrapper = mount(App);
+    await flush();
+    const conn = useConnectionStore();
+    const agents = useAgentsStore();
+    conn.setHello('v1', ['workspace-git-summary']);
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p1', project: 'proj-a', cwd: '/a', host: 'local', status: 'idle', kind: 'agent', workspace_id: 'ws-a', last_active: 1 },
+        { pane_id: 'p2', project: 'proj-b', cwd: '/b', host: 'local', status: 'idle', kind: 'agent', workspace_id: 'ws-b', last_active: 2 },
+      ],
+      {
+        rev: 1,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws-a', state: 'dirty' },
+          { host: 'local', workspace_id: 'ws-b', state: 'clean' },
+        ],
+      },
+    );
+    await flush();
+
+    await openTerm(wrapper, 'p2');
+    await wrapper.get('[aria-label="Spaces view"]').trigger('click');
+    await flush();
+    expect(wrapper.find('.space-inside .space-id').text()).toBe('ws-b');
+
+    agents.toggleStatusFilter('uncommitted');
+    await flush();
+
+    expect(wrapper.find('.space-inside').exists()).toBe(false);
+    expect(wrapper.find('.space-grid').exists()).toBe(true);
+    expect(wrapper.findAll('.space-card .sc-id').map((n) => n.text())).toEqual(['ws-a']);
+    // Desktop split terminal stays open when the filter hides its space.
+    expect(wrapper.find('.split-term').exists()).toBe(true);
+  });
+
+  it('shows a clear notice when CommandPalette selects a workspace hidden by active filters', async () => {
+    const wrapper = mount(App);
+    await flush();
+    const conn = useConnectionStore();
+    const agents = useAgentsStore();
+    conn.setHello('v1', ['workspace-git-summary']);
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p1', project: 'proj-a', cwd: '/a', host: 'local', status: 'idle', kind: 'agent', workspace_id: 'ws-a', workspace_label: 'alpha', last_active: 1 },
+        { pane_id: 'p2', project: 'proj-b', cwd: '/b', host: 'local', status: 'idle', kind: 'agent', workspace_id: 'ws-b', workspace_label: 'beta', last_active: 2 },
+      ],
+      {
+        rev: 1,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws-a', state: 'dirty' },
+          { host: 'local', workspace_id: 'ws-b', state: 'clean' },
+        ],
+      },
+    );
+    agents.toggleStatusFilter('uncommitted');
+    await flush();
+
+    // Open command palette via Ctrl+K and click the hidden workspace 'beta' (ws-b).
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    await flush();
+    const betaRow = wrapper.findAll('.pal-item.workspace').find((r) => r.text().includes('beta'));
+    expect(betaRow).toBeTruthy();
+    await betaRow!.trigger('click');
+    await flush();
+
+    expect(wrapper.find('.space-inside').exists()).toBe(false);
+    expect(wrapper.find('.filter-notice').text()).toContain('ws-b');
   });
 });

@@ -123,21 +123,237 @@ describe('useAgentsStore', () => {
     expect(agents.filtered.map((p) => p.pane_id)).toEqual(['%4'])
   })
 
-  it('binds todos to a workspace instead of individual panes', () => {
+  it('binds todos to a workspace independently of the uncommitted home filter', () => {
+    const conn = useConnectionStore()
     const agents = useAgentsStore()
     const todo = useTodoStore()
-    agents.setAgents([
-      { pane_id: '%1', host: 'local', workspace_id: 'ws1' },
-      { pane_id: '%2', host: 'local', workspace_id: 'ws1' },
-    ])
+    conn.setHello('v1', ['workspace-git-summary'])
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: '%1', host: 'local', workspace_id: 'ws1' },
+        { pane_id: '%2', host: 'local', workspace_id: 'ws1' },
+      ],
+      {
+        rev: 1,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [{ host: 'local', workspace_id: 'ws1', state: 'clean' }],
+      },
+    )
     todo.setAll([{
       id: '1', body: 'shared', binding: { host: 'local', workspace_id: 'ws1' },
       created_at: '2026-08-10T00:00:00Z', updated_at: '2026-08-10T00:00:00Z',
     }])
 
-    agents.toggleStatusFilter('todo')
-    expect(agents.filtered.map((pane) => pane.pane_id)).toEqual(['%1', '%2'])
     expect(agents.counts.todo).toBe(1)
+    expect(agents.uncommittedSummary.display).toBe('0')
+    expect(agents.uncommittedSummary.count).toBe(0)
+  })
+})
+
+describe('useAgentsStore uncommitted workspace summary', () => {
+  it('shows — on old relay without capability, before first snapshot, and 0 on complete empty snapshot', () => {
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+
+    // Old relay sends empty list without workspace-git-summary capability
+    conn.setHello('v1', ['agents'])
+    agents.applyAgentsSnapshot([])
+    expect(agents.uncommittedSummary.display).toBe('—')
+    expect(agents.uncommittedSummary.canEnable).toBe(false)
+    agents.toggleStatusFilter('uncommitted')
+    expect(agents.statusFilter.has('uncommitted')).toBe(false)
+
+    // New relay after hello before first agents frame
+    agents.resetConnectionState()
+    conn.setHello('v1', ['agents', 'workspace-git-summary'])
+    expect(agents.hasSnapshot).toBe(false)
+    expect(agents.uncommittedSummary.display).toBe('—')
+
+    // New relay sends complete empty snapshot
+    agents.applyAgentsSnapshot([], {
+      rev: 1,
+      hosts: [{ host: 'local', coverage: 'ready' }],
+      workspaces: [],
+    })
+    expect(agents.hasSnapshot).toBe(true)
+    expect(agents.uncommittedSummary.display).toBe('0')
+    expect(agents.uncommittedSummary.mode).toBe('exact')
+    expect(agents.uncommittedSummary.canEnable).toBe(true)
+  })
+
+  it('counts dirty workspaces across hosts, deduplicates panes per workspace, and ignores clean worktrees', () => {
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    conn.setHello('v1', ['workspace-git-summary'])
+
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p1', host: 'local', workspace_id: 'ws-shared', status: 'working' },
+        { pane_id: 'p2', host: 'local', workspace_id: 'ws-shared', status: 'idle' },
+        { pane_id: 'p3', host: 'local', workspace_id: 'ws-shared', status: 'done' },
+        { pane_id: 'p4', host: 'build', workspace_id: 'ws-shared', status: 'idle' },
+        { pane_id: 'p5', host: 'local', workspace_id: 'ws-clean-wt', status: 'idle' },
+      ],
+      {
+        rev: 1,
+        hosts: [
+          { host: 'local', coverage: 'ready' },
+          { host: 'build', coverage: 'ready' },
+        ],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws-shared', state: 'dirty' },
+          { host: 'build', workspace_id: 'ws-shared', state: 'dirty' },
+          { host: 'local', workspace_id: 'ws-clean-wt', state: 'clean' },
+        ],
+      },
+    )
+
+    expect(agents.uncommittedSummary.display).toBe('2')
+    expect(agents.uncommittedSummary.mode).toBe('exact')
+
+    agents.toggleStatusFilter('uncommitted')
+    expect(agents.filtered.map((p) => p.pane_id).sort()).toEqual(['p1', 'p2', 'p3', 'p4'])
+  })
+
+  it('shows N+ on partial coverage with dirty hits and — when partial has zero hits or stale panes', () => {
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    conn.setHello('v1', ['workspace-git-summary'])
+
+    // Confirmed dirty local + unknown remote with no panes => 1+
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p1', host: 'local', workspace_id: 'ws1', status: 'idle' },
+        { pane_id: 'p-stale', host: 'build', workspace_id: 'ws-stale', status: 'idle', stale: true },
+      ],
+      {
+        rev: 1,
+        hosts: [
+          { host: 'local', coverage: 'ready' },
+          { host: 'build', coverage: 'unknown' },
+        ],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws1', state: 'dirty' },
+          { host: 'build', workspace_id: 'ws-stale', state: 'dirty' },
+        ],
+      },
+    )
+
+    expect(agents.uncommittedSummary.display).toBe('1+')
+    expect(agents.uncommittedSummary.mode).toBe('partial')
+    expect(agents.uncommittedSummary.canEnable).toBe(true)
+
+    agents.toggleStatusFilter('uncommitted')
+    // Stale pane never matches uncommitted
+    expect(agents.filtered.map((p) => p.pane_id)).toEqual(['p1'])
+
+    // Local becomes clean while build stays unknown => —
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p1', host: 'local', workspace_id: 'ws1', status: 'idle' },
+      ],
+      {
+        rev: 2,
+        hosts: [
+          { host: 'local', coverage: 'ready' },
+          { host: 'build', coverage: 'unknown' },
+        ],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws1', state: 'clean' },
+        ],
+      },
+    )
+
+    expect(agents.uncommittedSummary.display).toBe('—')
+    expect(agents.uncommittedSummary.mode).toBe('unavailable')
+    // Previously enabled filter remains clearable
+    expect(agents.statusFilter.has('uncommitted')).toBe(true)
+    agents.toggleStatusFilter('uncommitted')
+    expect(agents.statusFilter.has('uncommitted')).toBe(false)
+  })
+
+  it('consumes workspace_git updates even when panes are unchanged, rejects stale rev, and degrades on missing summary', () => {
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    conn.setHello('v1', ['workspace-git-summary'])
+
+    const paneList = [{ pane_id: 'p1', host: 'local', workspace_id: 'ws1', status: 'idle' }]
+    agents.applyAgentsSnapshot(paneList, {
+      rev: 2,
+      hosts: [{ host: 'local', coverage: 'ready' }],
+      workspaces: [{ host: 'local', workspace_id: 'ws1', state: 'dirty' }],
+    })
+    expect(agents.uncommittedSummary.display).toBe('1')
+
+    // Stale/duplicate rev is ignored
+    agents.applyAgentsSnapshot(paneList, {
+      rev: 1,
+      hosts: [{ host: 'local', coverage: 'ready' }],
+      workspaces: [{ host: 'local', workspace_id: 'ws1', state: 'clean' }],
+    })
+    expect(agents.uncommittedSummary.display).toBe('1')
+
+    // Newer rev with identical panes updates summary (1 -> 0)
+    agents.applyAgentsSnapshot(paneList, {
+      rev: 3,
+      hosts: [{ host: 'local', coverage: 'ready' }],
+      workspaces: [{ host: 'local', workspace_id: 'ws1', state: 'clean' }],
+    })
+    expect(agents.uncommittedSummary.display).toBe('0')
+
+    // Missing summary degrades atomically to — instead of reusing old state
+    agents.applyAgentsSnapshot(paneList, undefined)
+    expect(agents.uncommittedSummary.display).toBe('—')
+  })
+
+  it('supports union with done and clears only uncommitted on disconnect', () => {
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    conn.setHello('v1', ['workspace-git-summary'])
+
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p-dirty', host: 'local', workspace_id: 'ws1', status: 'working' },
+        { pane_id: 'p-done', host: 'local', workspace_id: 'ws2', status: 'done' },
+      ],
+      {
+        rev: 1,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws1', state: 'dirty' },
+          { host: 'local', workspace_id: 'ws2', state: 'clean' },
+        ],
+      },
+    )
+
+    agents.toggleStatusFilter('uncommitted')
+    agents.toggleStatusFilter('done')
+    expect(agents.filtered.map((p) => p.pane_id).sort()).toEqual(['p-dirty', 'p-done'])
+
+    // Last dirty becomes unknown => done row still remains visible
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: 'p-dirty', host: 'local', workspace_id: 'ws1', status: 'working' },
+        { pane_id: 'p-done', host: 'local', workspace_id: 'ws2', status: 'done' },
+      ],
+      {
+        rev: 2,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [
+          { host: 'local', workspace_id: 'ws1', state: 'unknown' },
+          { host: 'local', workspace_id: 'ws2', state: 'clean' },
+        ],
+      },
+    )
+    expect(agents.uncommittedSummary.display).toBe('—')
+    expect(agents.filtered.map((p) => p.pane_id)).toEqual(['p-done'])
+
+    // Disconnect drops only 'uncommitted' while preserving 'done'
+    conn.disconnect()
+    expect(agents.statusFilter.has('uncommitted')).toBe(false)
+    expect(agents.statusFilter.has('done')).toBe(true)
+    expect(agents.hasSnapshot).toBe(false)
+    expect(conn.hasFeature('workspace-git-summary')).toBe(false)
   })
 })
 

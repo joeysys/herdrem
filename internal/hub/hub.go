@@ -19,6 +19,9 @@ type Client struct {
 	// terminal deltas (append/rev/base_rev). Deltas are only delivered to
 	// such clients; older clients receive full snapshots only.
 	incremental bool
+	// onRegister optionally produces a catch-up frame right after the client
+	// enters h.clients (covering updates emitted during the handshake gap).
+	onRegister func() []byte
 }
 
 // broadcastExceptMsg carries a broadcast with an excluded connection.
@@ -74,6 +77,14 @@ func (h *Hub) Run(ctx context.Context) {
 			h.clients[c] = struct{}{}
 			onConnect := h.onConnect
 			h.mu.Unlock()
+			if c.onRegister != nil {
+				if msg := c.onRegister(); len(msg) > 0 {
+					select {
+					case c.send <- msg:
+					default:
+					}
+				}
+			}
 			h.logger.Info("client connected", "count", h.Count())
 			if onConnect != nil {
 				onConnect()
@@ -152,21 +163,34 @@ func (h *Hub) Run(ctx context.Context) {
 
 // Broadcast sends a message to all connected clients.
 func (h *Hub) Broadcast(msg []byte) {
+	_ = h.TryBroadcast(msg)
+}
+
+// TryBroadcast attempts to enqueue msg to all connected clients and reports
+// whether it succeeded without dropping due to a full broadcast buffer (F9).
+func (h *Hub) TryBroadcast(msg []byte) bool {
 	select {
 	case h.broadcast <- msg:
+		return true
 	default:
 		h.logger.Warn("broadcast channel full, dropping message")
+		return false
 	}
 }
 
 // BroadcastJSON marshals and broadcasts a message.
 func (h *Hub) BroadcastJSON(v interface{}) {
+	_ = h.TryBroadcastJSON(v)
+}
+
+// TryBroadcastJSON marshals and attempts to broadcast v, returning false if dropped (F9).
+func (h *Hub) TryBroadcastJSON(v interface{}) bool {
 	data, err := json.Marshal(v)
 	if err != nil {
 		h.logger.Error("broadcast marshal error", "err", err)
-		return
+		return true
 	}
-	h.Broadcast(data)
+	return h.TryBroadcast(data)
 }
 
 // BroadcastJSONIncremental broadcasts a message only to clients that declared
@@ -223,10 +247,18 @@ type MessageHandler func(ctx context.Context, conn *websocket.Conn, data []byte)
 // HandleConn takes an already-upgraded websocket.Conn and manages its lifecycle.
 // onMessage is called for each incoming message; if nil, messages are discarded.
 func (h *Hub) HandleConn(ctx context.Context, conn *websocket.Conn, token string, onMessage MessageHandler) {
+	h.HandleConnWithCatchup(ctx, conn, token, onMessage, nil)
+}
+
+// HandleConnWithCatchup behaves like HandleConn and invokes onRegister on the
+// hub loop immediately after the client is added to h.clients so any snapshot
+// published during the handshake-to-register gap is delivered atomically.
+func (h *Hub) HandleConnWithCatchup(ctx context.Context, conn *websocket.Conn, token string, onMessage MessageHandler, onRegister func() []byte) {
 	c := &Client{
-		conn:  conn,
-		send:  make(chan []byte, 32),
-		token: token,
+		conn:       conn,
+		send:       make(chan []byte, 32),
+		token:      token,
+		onRegister: onRegister,
 	}
 
 	h.register <- c
