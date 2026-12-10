@@ -1665,6 +1665,8 @@ a.fp-btn { text-decoration: none; }
 .fp-markdown :deep(th) { background: var(--surface-2); }
 .fp-markdown :deep(.md-frontmatter .fm-k) { font-family: var(--font-mono); color: var(--muted); width: 30%; }
 .fp-markdown :deep(.md-hr) { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
+.fp-markdown :deep(.md-quote) { border-inline-start: 3px solid var(--border-strong, var(--border)); padding-inline-start: 12px; margin: 0.6em 0; color: var(--muted); }
+.fp-markdown :deep(.md-mark) { background: var(--amber-soft, rgba(251, 191, 36, 0.22)); color: var(--text); padding: 0 3px; border-radius: 3px; }
 .fp-markdown :deep(.md-task) { list-style: none; padding-left: 4px; }
 .fp-markdown :deep(.md-task-item.done) { color: var(--muted); text-decoration: line-through; }
 .fp-markdown :deep(.md-img) { max-width: 100%; border-radius: var(--radius); }

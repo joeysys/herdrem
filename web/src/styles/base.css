@@ -176,10 +176,10 @@ code, pre { font-family: var(--font-mono); }
      has to sit just above it. Stay under modal overlays (80+). */
   z-index: 76;
 }
-.topbar.hide-mobile { display: flex; }
-@media (max-width: 899px) {
-  .topbar.hide-mobile { display: none; }
-}
+/* JS-controlled via useLayoutMode (!isDesktop): hides the topbar in mobile
+   layout (including Android landscape / forced mobile mode) while a terminal,
+   file preview, diff preview, or file browser overlay is active. */
+.topbar.hide-mobile { display: none; }
 .brand {
   display: flex;
   align-items: center;
@@ -288,6 +288,17 @@ code, pre { font-family: var(--font-mono); }
   max-height: 0;
   padding-top: 0;
   opacity: 0;
+}
+@media (max-width: 899px) {
+  /* Keep the view-toggle buttons stationary across list/spaces with a 44px
+     minimum row height and flex centering. Must come after the base .list-head
+     shorthand or the cascade silently drops it. */
+  .list-head {
+    padding: 4px 12px;
+    min-height: 44px;
+    align-items: center;
+    box-sizing: border-box;
+  }
 }
 
 /* Auto-hide for AgentFilters root (.filters) */
