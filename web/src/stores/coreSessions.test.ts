@@ -711,4 +711,42 @@ describe('useCoreSessionsStore', () => {
     expect(store.requestRead('core:local:local:t1')).toBe(false)
     expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_session_read' }))
   })
+
+  it('settles Core Space CRUD & move promises on matching snapshot req_id, errors, or disconnect', async () => {
+    const store = useCoreSessionsStore()
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 5,
+      sessions: [sampleSession({ session_id: 'core:local:local:t1' })],
+      sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true, can_label: true }],
+    })
+
+    // 1. Snapshot with matching req_id resolves ok:true even when a concurrent broadcast already advanced rev.
+    vi.mocked(ws.send).mockClear()
+    const createP = store.createSpace({ instance_id: 'local', machine_id: 'local', label: 'Alpha', cwd: '/srv/alpha' })
+    const sent = vi.mocked(ws.send).mock.calls[0][0] as { type: string; req_id: string }
+    expect(sent.type).toBe('core_space_create')
+    // Concurrent broadcast with rev 7 arrives first without req_id.
+    store.applySnapshot({ type: 'core_sessions', rev: 7, sessions: store.sessions, sources: store.sources })
+    // Direct reply carrying rev 6 (older rev) + req_id still resolves the waiter.
+    store.applySnapshot({ type: 'core_sessions', rev: 6, req_id: sent.req_id, sessions: store.sessions, sources: store.sources })
+    expect(await createP).toEqual({ ok: true })
+
+    // 2. Error with matching req_id resolves ok:false with server message.
+    vi.mocked(ws.send).mockClear()
+    const delP = store.deleteSpace({ instance_id: 'local', machine_id: 'local', space_id: 'sp-1' })
+    const delSent = vi.mocked(ws.send).mock.calls[0][0] as { type: string; req_id: string }
+    expect(delSent.type).toBe('core_space_delete')
+    store.applyError({ type: 'error', op: 'core_space_delete', req_id: delSent.req_id, message: 'space is not empty' })
+    expect(await delP).toEqual({ ok: false, error: 'space is not empty' })
+
+    // 3. Disconnect fails any pending space op cleanly instead of hanging.
+    vi.mocked(ws.send).mockClear()
+    const moveP = store.moveSessionToSpace('core:local:local:t1', 'sp-2')
+    const moveSent = vi.mocked(ws.send).mock.calls[0][0] as { type: string; req_id: string; space_id: string }
+    expect(moveSent.type).toBe('core_session_move_space')
+    expect(moveSent.space_id).toBe('sp-2')
+    store.noteDisconnect()
+    expect(await moveP).toEqual({ ok: false, error: 'Connection dropped.' })
+  })
 })

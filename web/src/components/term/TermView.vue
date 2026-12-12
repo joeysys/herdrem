@@ -9,6 +9,7 @@ import { useTodoStore } from '../../stores/todo'
 import { usePrefsStore } from '../../stores/prefs'
 import { useCmdHistoryStore } from '../../stores/cmdHistory'
 import { useTermZoom } from '../../composables/useTermZoom'
+import { useLayoutMode } from '../../composables/useLayoutMode'
 import { EINK_INPUT_ECHO_MS, EINK_TERM_PAINT_MS, termPollMsForTheme, useTheme } from '../../composables/useTheme'
 import { useWakeLockSession } from '../../composables/useWakeLock'
 import { useDoneAutoMark } from '../../composables/useDoneAutoMark'
@@ -29,6 +30,7 @@ import { uid } from '../../utils/id'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
 import { waitAck } from '../../stores/sendAck'
 import { caretOnEdgeLine } from '../../composables/useWrappingInput'
+import { createTuiTerminalTransport } from '../../composables/tuiTerminalTransport'
 import { ensureShellShortcuts, isShortcutActive, isTextInput, register, shellActions, shortcutChord, shortcutVersion } from '../../composables/useShortcuts'
 import TodoPanel from '../todo/TodoPanel.vue'
 import TermIcon from './TermIcon.vue'
@@ -53,6 +55,7 @@ const emit = defineEmits<{
 
 const term = useTerminalStore()
 const { resolvedTheme, isEink } = useTheme()
+const { isDesktop } = useLayoutMode()
 const agents = useAgentsStore()
 const conn = useConnectionStore()
 const files = useFilesStore()
@@ -67,6 +70,7 @@ const showTodo = ref(false)
 const showMenu = ref(false)
 
 const pane = computed(() => agents.agents.find((a) => a.pane_id === props.paneId) || null)
+const tuiTransport = createTuiTerminalTransport(() => pane.value)
 const todoBinding = computed<TodoBinding>(() => ({
   host: pane.value?.host || 'local',
   workspace_id: pane.value?.workspace_id || 'default',
@@ -1028,6 +1032,7 @@ onUnmounted(() => {
           @click="onToggleFullscreen"
         ><TermIcon name="fullscreen" /></button>
         <button class="icon-btn" aria-label="Refresh output" title="Refresh" @click="term.clearPaneCache(props.paneId)"><TermIcon name="refresh" /></button>
+        <button v-if="!isDesktop" class="icon-btn" aria-label="Open settings" title="Settings" @click="emit('openSettings')"><TermIcon name="settings" /></button>
       </div>
 
       <!-- Mobile: collapse into dropdown menu -->
@@ -1042,7 +1047,7 @@ onUnmounted(() => {
           <button type="button" role="menuitem" :aria-label="`Toggle zoom (now ${zoom.percent.value}%)`" :class="{ active: zoomed }" @click="toggleZoom(); showMenu = false"><TermIcon name="zoom" />Zoom<span class="menu-val">{{ zoom.percent.value }}%</span></button>
           <button type="button" role="menuitemcheckbox" aria-label="Toggle fullscreen" :class="{ active: term.fullscreen }" :aria-checked="term.fullscreen" @click="onToggleFullscreen(); showMenu = false"><TermIcon name="fullscreen" />Fullscreen</button>
           <button type="button" role="menuitem" aria-label="Refresh output" @click="term.clearPaneCache(props.paneId); showMenu = false"><TermIcon name="refresh" />Refresh</button>
-          <button type="button" role="menuitem" aria-label="Open settings" @click="emit('openSettings'); showMenu = false"><TermIcon name="settings" />Settings</button>
+          <button v-if="!isDesktop" type="button" role="menuitem" aria-label="Open settings" @click="emit('openSettings'); showMenu = false"><TermIcon name="settings" />Settings</button>
         </div>
       </div>
     </header>
@@ -1135,12 +1140,13 @@ onUnmounted(() => {
 
     <!-- Shell: special keys + quick chips; the ❯ toggle reveals an optional
          input box that shares the inline prompt's draft (v-model). -->
-    <TermInput v-if="!isShell" ref="termInputEl" :pane="pane" @edit="emit('editCommands', 'skills')" @history="openHistory" />
+    <TermInput v-if="!isShell" ref="termInputEl" :pane="pane" :transport="tuiTransport" @edit="emit('editCommands', 'skills')" @history="openHistory" />
     <ShellKeys
       v-else
       ref="shellKeysEl"
       v-model="shellText"
       :pane="pane"
+      :transport="tuiTransport"
       :secret="secretMode"
       :busy="shellPhase === 'sending'"
       @fill="onShellFill"

@@ -199,6 +199,9 @@ func mergeSnapshotAgents(snap *Snapshot) {
 			continue
 		}
 		snap.Panes[i].StateChangeSeq = a.StateChangeSeq
+		if snap.Panes[i].Name == "" && a.Name != "" {
+			snap.Panes[i].Name = a.Name
+		}
 		if snap.Panes[i].Agent == "" {
 			snap.Panes[i].Agent = a.Agent
 		}

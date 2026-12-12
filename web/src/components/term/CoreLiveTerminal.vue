@@ -17,10 +17,16 @@ const props = withDefaults(
     mode: CoreAttachMode
     initialCols?: number
     initialRows?: number
+    highlight?: string
+    zoom?: number
+    fullscreen?: boolean
   }>(),
   {
     initialCols: 80,
     initialRows: 24,
+    highlight: '',
+    zoom: 1,
+    fullscreen: false,
   },
 )
 
@@ -33,6 +39,7 @@ const emit = defineEmits<{
     appCursorKeys: boolean
   }]
   closed: [payload: { reason: string; exitCode?: number | null }]
+  hits: [count: number]
 }>()
 
 const coreStore = useCoreSessionsStore()
@@ -40,6 +47,7 @@ const { isEink } = useTheme()
 
 const viewportEl = ref<HTMLElement | null>(null)
 const wrapEl = ref<HTMLElement | null>(null)
+const ansiRef = ref<InstanceType<typeof AnsiStream> | null>(null)
 const focused = ref(false)
 const renderedSgr = ref('')
 const gridCols = ref(props.initialCols || 80)
@@ -298,7 +306,15 @@ function focusTerminal() {
   viewportEl.value?.focus()
 }
 
-defineExpose({ sendKeyName, focusTerminal, reconnect })
+function setActiveHit(index: number, scroll = false) {
+  ansiRef.value?.setActiveHit(index, scroll)
+}
+
+function getViewportEl(): HTMLElement | null {
+  return viewportEl.value
+}
+
+defineExpose({ sendKeyName, focusTerminal, reconnect, setActiveHit, getViewportEl })
 
 watch(
   () => [props.sessionId, props.mode] as const,
@@ -376,7 +392,16 @@ onUnmounted(() => {
       <div v-if="attachState?.status === 'opening' && !renderedSgr" class="live-empty">
         Opening framed VT stream…
       </div>
-      <AnsiStream v-else :raw="renderedSgr || '(Waiting for terminal paint…)'" :valid-paths="[]" />
+      <AnsiStream
+        v-else
+        ref="ansiRef"
+        :raw="renderedSgr || '(Waiting for terminal paint…)'"
+        :valid-paths="[]"
+        :highlight="highlight"
+        :zoom="zoom"
+        :fullscreen="fullscreen"
+        @hits="emit('hits', $event)"
+      />
     </div>
   </div>
 </template>
@@ -442,7 +467,7 @@ onUnmounted(() => {
   overflow: auto;
   padding: 10px 14px;
   background: var(--term-bg, var(--bg));
-  font-size: var(--text-sm);
+  font-size: calc(var(--text-sm) * var(--term-zoom, 1));
   outline: none;
 }
 .core-live-viewport.interactive {

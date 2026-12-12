@@ -30,4 +30,11 @@ describe('AgentIcon', () => {
     expect(w.find('.fallback').exists()).toBe(true)
     expect(w.find('.fallback').text()).toBe('MY')
   })
+  it('supports backend-agnostic kind and agent props including antigravity and shell', () => {
+    const agy = mount(AgentIcon, { props: { kind: 'agent', agent: 'antigravity' } })
+    expect(agy.find('img').attributes('src')).toContain('agy.svg')
+
+    const sh = mount(AgentIcon, { props: { kind: 'shell', agent: '' } })
+    expect(sh.find('img').attributes('src')).toContain('shell.svg')
+  })
 })

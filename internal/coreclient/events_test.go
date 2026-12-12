@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -950,5 +951,109 @@ func TestLabelsEvent_ExplicitNullClearsLabels(t *testing.T) {
 	defer inst.mu.RUnlock()
 	if inst.terminals["t1"].Labels != nil {
 		t.Fatalf("labels = %v, want nil after explicit null", inst.terminals["t1"].Labels)
+	}
+}
+
+func TestCoreSessionBranch_EnrichesAuthorizedLocalGitRepoAndSkipsUnauthorized(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	srv := newFakeCoreServer(t)
+	allowedRepo := filepath.Join(t.TempDir(), "allowed-repo")
+	outsideRepo := filepath.Join(t.TempDir(), "outside-repo")
+	for _, tc := range []struct {
+		dir    string
+		branch string
+	}{
+		{allowedRepo, "feat/core-branch"},
+		{outsideRepo, "secret-branch"},
+	} {
+		if err := os.MkdirAll(tc.dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("git", "init", "-q", "-b", tc.branch, tc.dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init %s: %v (%s)", tc.dir, err, out)
+		}
+	}
+
+	srv.terminals["t1"] = Terminal{Address: "t1", Cwd: allowedRepo, State: "live", CreatedMS: 10}
+	srv.terminals["t2"] = Terminal{Address: "t2", Cwd: outsideRepo, State: "live", CreatedMS: 20}
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{
+		ID:           "local",
+		Client:       cli,
+		AllowedRoots: []string{allowedRepo},
+	})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	waitUntil(t, 3*time.Second, func() bool {
+		sessions, _, _ := mgr.Snapshot()
+		for _, s := range sessions {
+			if s.NativeAddress == "t1" && s.Branch == "feat/core-branch" {
+				return true
+			}
+		}
+		return false
+	})
+
+	sessions, _, _ := mgr.Snapshot()
+	byAddr := make(map[string]SessionView, len(sessions))
+	for _, s := range sessions {
+		byAddr[s.NativeAddress] = s
+	}
+	if byAddr["t1"].Branch != "feat/core-branch" {
+		t.Fatalf("t1 branch = %q, want feat/core-branch", byAddr["t1"].Branch)
+	}
+	if byAddr["t2"].Branch != "" {
+		t.Fatalf("unauthorized t2 branch = %q, want empty", byAddr["t2"].Branch)
+	}
+}
+
+func TestCoreSessionBranch_RefreshesExpiredEntryWithoutFlicker(t *testing.T) {
+	release := make(chan struct{})
+	var current atomic.Value
+	current.Store("feat/next")
+
+	inst := NewInstance(InstanceOptions{
+		ID: "local",
+		BranchResolver: func(ctx context.Context, host, cwd string) string {
+			if host != "local" || cwd != "/srv/repo" {
+				return ""
+			}
+			select {
+			case <-release:
+				return current.Load().(string)
+			case <-ctx.Done():
+				return ""
+			}
+		},
+	})
+	notified := make(chan struct{}, 4)
+	inst.SetOnChange(func() { notified <- struct{}{} })
+
+	key := "local\x00/srv/repo"
+	inst.branchMu.Lock()
+	inst.branchCache[key] = branchCacheEntry{branch: "main", expiresAt: time.Now().Add(-time.Second)}
+	inst.branchMu.Unlock()
+
+	// While refresh is in flight, the last known branch stays visible (no flicker).
+	if got := inst.lookupBranchNonBlocking("local", "/srv/repo"); got != "main" {
+		t.Fatalf("stale branch during refresh = %q, want main", got)
+	}
+	close(release)
+
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
+		t.Fatal("branch change did not trigger notification")
+	}
+	if got := inst.lookupBranchNonBlocking("local", "/srv/repo"); got != "feat/next" {
+		t.Fatalf("refreshed branch = %q, want feat/next", got)
 	}
 }

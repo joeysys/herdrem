@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { ws } from '../api/ws'
 import { safeStorage } from '../utils/storage'
 import { uid } from '../utils/id'
 import { operationFields } from '../utils/session'
 import { bytesToBase64 } from '../utils/vtEmulator'
+import { normalizeAgentName } from '../utils/agentName'
 import type {
   CoreApprovalPrompt,
   CoreAttachClosed,
@@ -23,8 +24,9 @@ import type {
   CoreSpaceInfo,
   ErrorMsg,
 } from '../api/types'
+import type { TerminalFillKind, TerminalSendResult } from '../types/terminalTransport'
 
-export type SourceFilter = 'all' | 'tui' | 'core'
+export type CoreViewMode = 'observe' | 'interactive' | 'text'
 
 type PendingCoreRequest = { sessionId: string; scope: string; epoch: number }
 
@@ -57,9 +59,66 @@ export interface CoreContentCacheEntry {
 }
 
 const CORE_CACHE_KEY = 'herdrem_core_term_cache'
-const CORE_SOURCE_FILTER_KEY = 'herdrem_core_source_filter'
+const CORE_VIEW_MODE_KEY = 'herdrem_core_view_mode'
 const MAX_CACHE_ENTRIES = 20
 const MAX_CACHE_TEXT = 200_000
+
+const KNOWN_CORE_AGENTS = new Set([
+  'agy', 'antigravity', 'antigravity-cli', 'claude', 'claude-code', 'codex', 'openai-codex',
+  'cursor', 'cursor-agent', 'devin', 'gemini', 'gemini-cli', 'pi', 'opencode', 'cline', 'omp',
+  'copilot', 'github-copilot', 'kimi', 'kiro', 'kiro-cli', 'droid', 'amp', 'grok', 'hermes',
+  'kilo', 'qodercli', 'qwen', 'letta', 'maki', 'muse',
+])
+
+function normalizedExeBase(raw: string | undefined): string {
+  if (!raw) return ''
+  const base = raw.trim().replace(/\\/g, '/').split('/').pop() || ''
+  return base.toLowerCase().replace(/\.exe$/, '')
+}
+
+function detectCoreAgentExe(s: CoreSession): string {
+  const fg = normalizedExeBase(s.foreground_name)
+  if (fg && KNOWN_CORE_AGENTS.has(fg)) return fg
+  const argv0 = normalizedExeBase(s.argv?.[0])
+  if (argv0 && KNOWN_CORE_AGENTS.has(argv0)) return argv0
+  return ''
+}
+
+/** Loads the user's preferred live Core terminal view mode (defaults to colored Observe). */
+export function loadCoreViewMode(): CoreViewMode {
+  const saved = safeStorage.getItem(CORE_VIEW_MODE_KEY)
+  if (saved === 'observe' || saved === 'interactive' || saved === 'text') return saved
+  return 'observe'
+}
+
+export function saveCoreViewMode(mode: CoreViewMode): void {
+  safeStorage.setItem(CORE_VIEW_MODE_KEY, mode)
+}
+
+/** Returns the canonical agent identifier for a Core session, or '' for plain shells. */
+export function coreSessionAgentName(s: CoreSession | null | undefined): string {
+  if (!s) return ''
+  const app = normalizeAgentName(s.raw_status?.app)
+  if (app) return app
+  if (s.agent_state === 'recovered_shell') return ''
+  return normalizeAgentName(detectCoreAgentExe(s))
+}
+
+/**
+ * Classifies whether a Core session is currently running an agent or a plain shell.
+ * Tracks live transitions as a user enters or exits an agent inside a shell terminal.
+ */
+export function coreSessionKind(s: CoreSession | null | undefined): 'agent' | 'shell' {
+  if (!s) return 'shell'
+  if (s.terminal_state === 'finished' || s.agent_state === 'finished') {
+    return s.raw_status?.app || s.reported || detectCoreAgentExe(s) ? 'agent' : 'shell'
+  }
+  if (s.agent_state === 'recovered_shell') return 'shell'
+  if (s.agent_state === 'no_agent') {
+    return s.raw_status?.app || detectCoreAgentExe(s) ? 'agent' : 'shell'
+  }
+  return 'agent'
+}
 
 export function coreSessionTitle(s: CoreSession): string {
   if (s.title && s.title.trim()) return s.title.trim()
@@ -136,6 +195,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   // Keyed by `${relayScope}::${sessionId}` so switching relays never leaks
   // cached terminal text or unsent drafts across relays sharing `core:local:local:t1`.
   const drafts = ref<Record<string, string>>({})
+  const fillSignal = ref<{ sessionId: string; text: string; ts: number; kind: TerminalFillKind } | null>(null)
   const contentCache = ref<Record<string, CoreContentCacheEntry>>(loadCache())
 
   // Request-bound send state: maps sessionId -> in-flight core_session_send request_id.
@@ -157,15 +217,25 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   const pendingAttachOpenByReqId = new Map<string, { sessionId: string; mode: CoreAttachMode; cols: number; rows: number; scope: string; epoch: number }>()
   const activeAttachOpenReqBySession = new Map<string, string>()
   const pendingAttachInputByReqId = new Map<string, { sessionId: string; kind: 'prefill' | 'secret' | 'raw'; text?: string; scope: string; epoch: number }>()
+  const sendWaiters = new Map<string, (res: TerminalSendResult) => void>()
+  const spaceOpWaiters = new Map<string, (res: { ok: boolean; error?: string; spaceId?: string }) => void>()
   const attachListeners = new Map<string, Set<(ev: CoreAttachStreamEvent) => void>>()
 
-  const storedFilter = safeStorage.getItem(CORE_SOURCE_FILTER_KEY)
-  const sourceFilter = ref<SourceFilter>(
-    storedFilter === 'tui' || storedFilter === 'core' ? storedFilter : 'all',
-  )
-  watch(sourceFilter, (v) => {
-    safeStorage.setItem(CORE_SOURCE_FILTER_KEY, v)
-  })
+  function resolveSpaceOp(reqId: string | undefined, result: { ok: boolean; error?: string; spaceId?: string }) {
+    if (!reqId) return
+    const fn = spaceOpWaiters.get(reqId)
+    if (!fn) return
+    spaceOpWaiters.delete(reqId)
+    fn(result)
+  }
+
+  function resolveSendWaiter(reqId: string | undefined, result: TerminalSendResult) {
+    if (!reqId) return
+    const fn = sendWaiters.get(reqId)
+    if (!fn) return
+    sendWaiters.delete(reqId)
+    fn(result)
+  }
 
   function scopedKey(sessionId: string, scope = relayScope.value): string {
     return `${scope}::${sessionId}`
@@ -280,12 +350,22 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     return true
   }
 
+  function requestFill(sessionId: string, text: string, kind: TerminalFillKind = 'append') {
+    if (!sessionId) return
+    fillSignal.value = { sessionId, text, ts: Date.now(), kind }
+  }
+
   function sendNote(sessionId: string): string {
     return sendNoteBySession.value[sessionId] || ''
   }
 
   function setSendNote(sessionId: string, note: string) {
     sendNoteBySession.value = { ...sendNoteBySession.value, [sessionId]: note }
+  }
+
+  function clearSendNote(sessionId: string) {
+    if (!sessionId || !sendNoteBySession.value[sessionId]) return
+    setSendNote(sessionId, '')
   }
 
   function getApproval(sessionId: string): CoreApprovalPrompt | null {
@@ -349,6 +429,9 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   }
 
   function applySnapshot(msg: CoreSessionsSnapshot) {
+    if (msg.req_id) {
+      resolveSpaceOp(msg.req_id, { ok: true, spaceId: msg.created_space_id })
+    }
     if (msg.rev !== undefined) {
       if (msg.rev < lastSnapshotRev) return
       lastSnapshotRev = msg.rev
@@ -466,6 +549,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       if (getDraft(pending.sessionId) === pending.text) {
         setDraft(pending.sessionId, '')
       }
+      resolveSendWaiter(msg.request_id, { ok: true })
       scheduleRead(pending.sessionId)
       return
     }
@@ -497,9 +581,11 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
         if (pending.text !== undefined && getDraft(pending.sessionId) === pending.text) {
           setDraft(pending.sessionId, '')
         }
-        setSendNote(pending.sessionId, 'Pre-filled into live terminal (not submitted).')
+        setSendNote(pending.sessionId, '')
+        resolveSendWaiter(msg.request_id, { ok: true })
       } else if (pending.kind === 'secret') {
         setSendNote(pending.sessionId, '')
+        resolveSendWaiter(msg.request_id, { ok: true })
       }
       return
     }
@@ -592,6 +678,13 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   }
 
   function applyError(msg: ErrorMsg) {
+    if (
+      msg.req_id &&
+      (msg.op.startsWith('core_space_') || msg.op === 'core_session_move_space')
+    ) {
+      resolveSpaceOp(msg.req_id, { ok: false, error: msg.message || 'Space operation failed.' })
+      return
+    }
     if (msg.op === 'core_session_send') {
       const reqId = errorRequestID(msg.request_id, pendingSendByReqId)
       if (!reqId) return
@@ -606,11 +699,17 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
         activeSendReqBySession.value = nextActive
       }
       if (msg.key === 'uncertain') {
-        setSendNote(pending.sessionId, 'Send unconfirmed: the request timed out. No automatic retry. Refresh the terminal output to check before resending.')
+        const message = 'Send unconfirmed: the request timed out. No automatic retry. Refresh the terminal output to check before resending.'
+        setSendNote(pending.sessionId, message)
+        resolveSendWaiter(reqId, { ok: false, reason: 'unconfirmed', message })
       } else if (msg.key === 'unsupported') {
-        setSendNote(pending.sessionId, 'This Core session does not support remote prefilling. Edit your local draft, then click Send.')
+        const message = 'This Core session does not support remote prefilling. Edit your local draft, then click Send.'
+        setSendNote(pending.sessionId, message)
+        resolveSendWaiter(reqId, { ok: false, reason: 'error', message })
       } else {
-        setSendNote(pending.sessionId, msg.message || 'Could not send input.')
+        const message = msg.message || 'Could not send input.'
+        setSendNote(pending.sessionId, message)
+        resolveSendWaiter(reqId, { ok: false, reason: 'error', message })
       }
       return
     }
@@ -702,9 +801,13 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
           keepAttachPrefillDraft(pending.sessionId, pending.text)
         }
         if (msg.key === 'stale') {
-          setSendNote(pending.sessionId, 'Prompt changed, not sent.')
+          const message = 'Prompt changed, not sent.'
+          setSendNote(pending.sessionId, message)
+          resolveSendWaiter(msg.request_id, { ok: false, reason: 'stale', message })
         } else {
-          setSendNote(pending.sessionId, msg.message || 'Could not send live input.')
+          const message = msg.message || 'Could not send live input.'
+          setSendNote(pending.sessionId, message)
+          resolveSendWaiter(msg.request_id, { ok: false, reason: 'error', message })
         }
       }
       return
@@ -750,7 +853,13 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     pendingReadByReqId.clear()
     pendingAttachOpenByReqId.clear()
     activeAttachOpenReqBySession.clear()
+    for (const [reqId] of pendingAttachInputByReqId.entries()) {
+      resolveSendWaiter(reqId, { ok: false, reason: 'unconfirmed', message: 'Send unconfirmed: the connection dropped.' })
+    }
     pendingAttachInputByReqId.clear()
+    for (const [reqId] of spaceOpWaiters.entries()) {
+      resolveSpaceOp(reqId, { ok: false, error: 'Connection dropped.' })
+    }
     // Mark any open attach streams as closed on disconnect (client can re-attach with resumed=true).
     if (Object.keys(attachBySession.value).length > 0) {
       const nextAttach: Record<string, CoreAttachSessionState> = {}
@@ -781,6 +890,11 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       if (pending.scope === relayScope.value) {
         setSendNote(pending.sessionId, 'Send unconfirmed: the connection dropped. No automatic retry. Your draft was kept.')
       }
+      resolveSendWaiter(reqId, {
+        ok: false,
+        reason: 'unconfirmed',
+        message: 'Send unconfirmed: the connection dropped. No automatic retry. Your draft was kept.',
+      })
     }
     pendingSendByReqId.clear()
     activeSendReqBySession.value = nextActive
@@ -821,12 +935,8 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     return ok
   }
 
-  /**
-   * Submits text once via `core_session_send` (submit=true).
-   * Editing drafts stays strictly local; never sends while in-flight.
-   */
-  function sendDraft(sessionId: string, text: string, force = false): boolean {
-    if (!sessionId || !text || activeSendReqBySession.value[sessionId]) return false
+  function startSendDraft(sessionId: string, text: string, force = false): string | null {
+    if (!sessionId || !text || activeSendReqBySession.value[sessionId]) return null
     const requestId = uid()
     const scope = relayScope.value
     const epoch = connEpoch
@@ -847,9 +957,31 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
       delete nextActive[sessionId]
       activeSendReqBySession.value = nextActive
       setSendNote(sessionId, 'Not connected. Input was not sent.')
-      return false
+      return null
     }
-    return true
+    return requestId
+  }
+
+  /**
+   * Submits text once via `core_session_send` (submit=true).
+   * Editing drafts stays strictly local; never sends while in-flight.
+   */
+  function sendDraft(sessionId: string, text: string, force = false): boolean {
+    return startSendDraft(sessionId, text, force) !== null
+  }
+
+  /** Submits text via `core_session_send` and resolves when acknowledged or failed. */
+  function sendDraftAsync(sessionId: string, text: string, force = false): Promise<TerminalSendResult> {
+    if (!sessionId || !text || activeSendReqBySession.value[sessionId]) {
+      return Promise.resolve({ ok: false, reason: 'error', message: 'Send already in progress.' })
+    }
+    const requestId = startSendDraft(sessionId, text, force)
+    if (!requestId) {
+      return Promise.resolve({ ok: false, reason: 'unconfirmed', message: 'Not connected. Input was not sent.' })
+    }
+    return new Promise<TerminalSendResult>((resolve) => {
+      sendWaiters.set(requestId, resolve)
+    })
   }
 
   /** Sends named keys (e.g. ['enter'], ['up'], ['ctrl+c']) via `core_session_keys`. */
@@ -1005,19 +1137,19 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     setDraft(sessionId, existing ? `${existing}\n${text}` : text)
   }
 
-  function sendAttachPrefill(
+  function startAttachPrefill(
     sessionId: string,
     text: string,
     opts: { paste?: boolean; submit?: boolean } = {},
-  ): boolean {
+  ): string | null {
     const cur = attachBySession.value[sessionId]
     if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId || !text) {
-      return false
+      return null
     }
     if (!opts.submit && /[\r\n]/.test(text)) {
       keepAttachPrefillDraft(sessionId, text)
       setSendNote(sessionId, 'Multi-line pre-fill stays in your local draft. Use Send to submit it.')
-      return false
+      return null
     }
     const requestId = uid()
     pendingAttachInputByReqId.set(requestId, { sessionId, kind: 'prefill', text, scope: relayScope.value, epoch: connEpoch })
@@ -1032,14 +1164,37 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     if (!ok) {
       pendingAttachInputByReqId.delete(requestId)
       setSendNote(sessionId, 'Not connected. Pre-fill was not sent.')
+      return null
     }
-    return ok
+    return requestId
   }
 
-  function sendAttachSecret(sessionId: string, secretText: string, expectTail: string): boolean {
+  function sendAttachPrefill(
+    sessionId: string,
+    text: string,
+    opts: { paste?: boolean; submit?: boolean } = {},
+  ): boolean {
+    return startAttachPrefill(sessionId, text, opts) !== null
+  }
+
+  function sendAttachPrefillAsync(
+    sessionId: string,
+    text: string,
+    opts: { paste?: boolean; submit?: boolean } = {},
+  ): Promise<TerminalSendResult> {
+    const requestId = startAttachPrefill(sessionId, text, opts)
+    if (!requestId) {
+      return Promise.resolve({ ok: false, reason: 'error', message: sendNote(sessionId) || 'Pre-fill was not sent.' })
+    }
+    return new Promise<TerminalSendResult>((resolve) => {
+      sendWaiters.set(requestId, resolve)
+    })
+  }
+
+  function startAttachSecret(sessionId: string, secretText: string, expectTail: string): string | null {
     const cur = attachBySession.value[sessionId]
     if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId || !secretText || !expectTail) {
-      return false
+      return null
     }
     const requestId = uid()
     pendingAttachInputByReqId.set(requestId, { sessionId, kind: 'secret', scope: relayScope.value, epoch: connEpoch })
@@ -1055,8 +1210,23 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     if (!ok) {
       pendingAttachInputByReqId.delete(requestId)
       setSendNote(sessionId, 'Not connected. Password was not sent.')
+      return null
     }
-    return ok
+    return requestId
+  }
+
+  function sendAttachSecret(sessionId: string, secretText: string, expectTail: string): boolean {
+    return startAttachSecret(sessionId, secretText, expectTail) !== null
+  }
+
+  function sendAttachSecretAsync(sessionId: string, secretText: string, expectTail: string): Promise<TerminalSendResult> {
+    const requestId = startAttachSecret(sessionId, secretText, expectTail)
+    if (!requestId) {
+      return Promise.resolve({ ok: false, reason: 'unconfirmed', message: sendNote(sessionId) || 'Password was not sent.' })
+    }
+    return new Promise<TerminalSendResult>((resolve) => {
+      sendWaiters.set(requestId, resolve)
+    })
   }
 
   function resizeAttach(sessionId: string, cols: number, rows: number): boolean {
@@ -1070,6 +1240,37 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     const cur = attachBySession.value[sessionId]
     if (!cur || cur.status !== 'open' || cur.mode !== 'interactive' || !cur.attachId) return false
     return ws.send({ type: 'core_attach_focus', attach_id: cur.attachId, focused })
+  }
+
+  function sendSpaceOp(msg: Record<string, unknown>): Promise<{ ok: boolean; error?: string; spaceId?: string }> {
+    const reqId = uid()
+    return new Promise((resolve) => {
+      spaceOpWaiters.set(reqId, resolve)
+      if (!ws.send({ ...msg, req_id: reqId } as Parameters<typeof ws.send>[0])) {
+        spaceOpWaiters.delete(reqId)
+        resolve({ ok: false, error: 'Not connected.' })
+      }
+    })
+  }
+
+  function createSpace(params: { instance_id?: string; machine_id?: string; label: string; cwd?: string }) {
+    return sendSpaceOp({ type: 'core_space_create', ...params })
+  }
+
+  function renameSpace(params: { instance_id?: string; machine_id?: string; space_id: string; label: string }) {
+    return sendSpaceOp({ type: 'core_space_rename', ...params })
+  }
+
+  function reorderSpace(params: { instance_id?: string; machine_id?: string; space_id: string; insert_index: number }) {
+    return sendSpaceOp({ type: 'core_space_reorder', ...params })
+  }
+
+  function deleteSpace(params: { instance_id?: string; machine_id?: string; space_id: string }) {
+    return sendSpaceOp({ type: 'core_space_delete', ...params })
+  }
+
+  function moveSessionToSpace(sessionId: string, spaceId: string) {
+    return sendSpaceOp({ type: 'core_session_move_space', session_id: sessionId, space_id: spaceId })
   }
 
   /** Clears all cached Core outputs and unsent drafts (relay switch / clear cache & reload). */
@@ -1102,6 +1303,17 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     pendingAttachOpenByReqId.clear()
     activeAttachOpenReqBySession.clear()
     pendingAttachInputByReqId.clear()
+    for (const [reqId] of spaceOpWaiters.entries()) {
+      resolveSpaceOp(reqId, { ok: false, error: 'Connection dropped.' })
+    }
+    for (const fn of sendWaiters.values()) {
+      fn({ ok: false, reason: 'unconfirmed', message: 'Session reset.' })
+    }
+    sendWaiters.clear()
+    for (const fn of spaceOpWaiters.values()) {
+      fn({ ok: false, error: 'Session reset.' })
+    }
+    spaceOpWaiters.clear()
     cancelDelayedRead()
   }
 
@@ -1111,7 +1323,6 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     hasSnapshot,
     sources,
     spaces,
-    sourceFilter,
     activeSessionId,
     activeSession,
     activeContent,
@@ -1120,6 +1331,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     blockedCount,
     loading,
     drafts,
+    fillSignal,
     runNote,
     contentCache,
     approvals,
@@ -1129,8 +1341,10 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     setDraft,
     isSending,
     fillDraftPath,
+    requestFill,
     sendNote,
     setSendNote,
+    clearSendNote,
     getApproval,
     isApproving,
     approvalNote,
@@ -1156,6 +1370,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     closeSession,
     requestRead,
     sendDraft,
+    sendDraftAsync,
     sendKeys,
     runSession,
     approveSession,
@@ -1163,9 +1378,16 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     closeAttach,
     sendAttachBytes,
     sendAttachPrefill,
+    sendAttachPrefillAsync,
     sendAttachSecret,
+    sendAttachSecretAsync,
     resizeAttach,
     focusAttach,
+    createSpace,
+    renameSpace,
+    reorderSpace,
+    deleteSpace,
+    moveSessionToSpace,
     clearAllCache,
     reset,
   }

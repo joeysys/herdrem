@@ -1,35 +1,43 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useTerminalStore } from '../../stores/terminal'
 import { useCmdHistoryStore } from '../../stores/cmdHistory'
-import { agentTypeName, paneTitle, useConnectionStore } from '../../stores/connection'
+import { useConnectionStore } from '../../stores/connection'
 import { useHistorySuggest } from '../../composables/useHistorySuggest'
 import { useWrappingInput } from '../../composables/useWrappingInput'
-import { whereOf } from '../../utils/cmdHistory'
 import { useTunnelsStore } from '../../stores/tunnels'
 import { useHaptic } from '../../composables/useHaptic'
 import { useKeyRepeat } from '../../composables/useKeyRepeat'
 import { useQuickPopover } from '../../composables/useQuickPopover'
-import {
-  detectMenu, isCursorAgent, cursorKeySequence, isStickyChoice, menuLabel,
-} from '../../utils/menu'
+import { createTuiTerminalTransport } from '../../composables/tuiTerminalTransport'
 import { insertSnippet, prependSnippet } from '../../utils/inputFill'
 import { autoFocus } from '../../utils/softKeyboard'
 import type { Pane } from '../../api/types'
-import { uid } from '../../utils/id'
-import { promptChecked } from '../../utils/guard'
+import type {
+  TerminalApprovalOption,
+  TerminalSendOutcome,
+  TerminalSendResult,
+  TerminalSessionTransport,
+} from '../../types/terminalTransport'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
-import { approvalNotes, waitAck, type AckResult } from '../../stores/sendAck'
 import { useKeyRowConfig } from '../../composables/useKeyRowConfig'
 import ArrowPad from './ArrowPad.vue'
 import HistorySuggest from './HistorySuggest.vue'
 import KeyRowConfigModal from './KeyRowConfigModal.vue'
 
-const props = defineProps<{ pane: Pane | null }>()
+const props = defineProps<{
+  pane?: Pane | null
+  transport?: TerminalSessionTransport | null
+}>()
 const emit = defineEmits<{ edit: []; history: [] }>()
-const term = useTerminalStore()
+
+const fallbackTransport = createTuiTerminalTransport(() => props.pane ?? null)
+const activeTransport = computed<TerminalSessionTransport>(() => props.transport ?? fallbackTransport)
+const meta = computed(() => activeTransport.value.meta.value)
+const caps = computed(() => activeTransport.value.capabilities.value)
+
 const history = useCmdHistoryStore()
 const tunnelsStore = useTunnelsStore()
+const conn = useConnectionStore()
 const { haptic } = useHaptic()
 const { start, stop } = useKeyRepeat()
 
@@ -39,7 +47,6 @@ const phase = ref<'idle' | 'sending'>('idle')
 const sendNote = ref('')
 const cmdInputEl = ref<HTMLTextAreaElement | null>(null)
 const secretInputEl = ref<HTMLInputElement | null>(null)
-const conn = useConnectionStore()
 let alive = true
 let sendGen = 0
 const showArrows = ref(false)
@@ -48,7 +55,16 @@ const rootEl = ref<HTMLElement | null>(null)
 const arrowPos = ref({ left: -1, right: -1, bottom: 0 })
 const isDesktop = ref(typeof window !== 'undefined' && window.matchMedia('(hover: hover) and (pointer: fine)').matches)
 
+const isReadonly = computed(() => meta.value.readonly)
+const isBusy = computed(() => phase.value === 'sending' || Boolean(activeTransport.value.busy?.value))
+const effectiveNote = computed(() => activeTransport.value.statusNote?.value || sendNote.value)
+
+function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
+  return typeof value === 'object' && value !== null && 'then' in value && typeof (value as Promise<T>).then === 'function'
+}
+
 function toggleArrows() {
+  if (isReadonly.value) return
   showArrows.value = !showArrows.value
   if (showArrows.value && arrowBtnEl.value) {
     const r = arrowBtnEl.value.getBoundingClientRect()
@@ -66,18 +82,16 @@ function toggleArrows() {
 }
 
 const secretLine = computed(() => {
-  if (!conn.hasFeature('secret-input')) return ''
-  const line = lastNonEmptyLine(term.content)
+  if (!caps.value.secretInput) return ''
+  const line = lastNonEmptyLine(meta.value.screenText)
   return isSecretPrompt(line) ? line : ''
 })
 const secretMode = computed(() => secretLine.value !== '')
 const capturedTail = ref('')
-const checked = computed(() => promptChecked(props.pane))
-const paneNote = computed(() => (props.pane ? approvalNotes.value[props.pane.pane_id] || '' : ''))
 
-// Restore draft when pane changes. A password field never shows the draft.
+// Restore draft when target session changes. A password field never shows the draft.
 watch(
-  () => props.pane?.pane_id,
+  () => meta.value.id,
   (id) => {
     capturedTail.value = ''
     filledText.value = ''
@@ -88,16 +102,27 @@ watch(
       text.value = ''
       return
     }
-    text.value = secretMode.value ? '' : term.getInputDraft(id)
+    text.value = secretMode.value ? '' : activeTransport.value.getDraft()
     if (secretMode.value) capturedTail.value = secretLine.value
   },
   { immediate: true },
 )
+
 // Persist draft on change. Secret text stays out of drafts and history.
 watch(text, (t) => {
   if (secretMode.value) return
-  if (props.pane?.pane_id) term.setInputDraft(props.pane.pane_id, t)
+  if (meta.value.id) activeTransport.value.setDraft(t)
 })
+
+// Keep local text synced when an external source updates the store draft
+// (e.g. file browser/preview "fill path" or relay switch clearing drafts).
+watch(
+  () => activeTransport.value.getDraft(),
+  (stored) => {
+    if (secretMode.value) return
+    if (stored !== text.value) text.value = stored
+  },
+)
 
 // Remember the prompt line when it is recognized. A later prompt clears what
 // was typed for the previous one and keeps the new line for expect_tail.
@@ -107,13 +132,14 @@ watch(secretLine, (line, prev) => {
   capturedTail.value = line
   if (line) filledText.value = ''
 }, { immediate: true })
+
 watch(secretMode, (on, was) => {
   if (on) {
     text.value = ''
     filledText.value = ''
     return
   }
-  if (was && props.pane?.pane_id) text.value = term.getInputDraft(props.pane.pane_id)
+  if (was && meta.value.id) text.value = activeTransport.value.getDraft()
 })
 
 function blankSecret() {
@@ -132,12 +158,16 @@ watch(() => conn.status, (s) => {
   if (s === 'disconnected') blankSecret()
 })
 
-const isBlocked = computed(() => (props.pane?.status || '').toLowerCase().includes('block'))
-const agentName = computed(() => String(props.pane?.display_agent || props.pane?.agent || ''))
-const isCursor = computed(() => isCursorAgent(agentName.value))
+const isBlocked = computed(() => meta.value.blocked)
+const agentName = computed(() => meta.value.agentName)
+const historyAgentName = computed(() => {
+  const name = agentName.value.trim()
+  if (!name) return undefined
+  return name.startsWith('cmd•') ? 'cmd' : name
+})
 
-// Approval can happen while the pane is already blocked, so clear the armed
-// state both at the button and when the pane changes status.
+// Approval can happen while the session is already blocked, so clear the armed
+// state both at the button and when the session changes status.
 watch(isBlocked, () => {
   filledText.value = ''
 })
@@ -162,9 +192,9 @@ function hoverCmds() {
   qp.btnEl.value = qpBtnCmdsEl.value
   qp.hoverOpen('agentCmds')
 }
-function qpFill(text: string) {
+function qpFill(snippet: string) {
   haptic()
-  onFill(text)
+  onFill(snippet)
   qp.close()
 }
 function qpEdit() {
@@ -178,6 +208,7 @@ let ctrlTimer: ReturnType<typeof setTimeout> | null = null
 const CTRL_SKIP = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Up', 'Down', 'Left', 'Right'])
 
 function toggleCtrl() {
+  if (isReadonly.value) return
   ctrlActive.value = !ctrlActive.value
   if (ctrlTimer) clearTimeout(ctrlTimer)
   if (ctrlActive.value) ctrlTimer = setTimeout(() => (ctrlActive.value = false), 5000)
@@ -195,88 +226,15 @@ function resetCtrl() {
   if (ctrlTimer) { clearTimeout(ctrlTimer); ctrlTimer = null }
 }
 
-// --- approval options: relay → client-parse fallback → generic ---
-interface ApproveOption { payload: string; label: string; full: string; index: number; tone: 'yes' | 'no' | 'neutral'; sticky: boolean }
+// --- approval options provided by the active transport ---
+const approvalState = computed(() => activeTransport.value.approval.value)
+const showApprovalBar = computed(() => Boolean(approvalState.value && approvalState.value.options.length > 0))
 
-const approveOptions = computed<ApproveOption[]>(() => {
-  const p = props.pane
-  if (!p) return []
-  let options = p.options || []
-  let labels = p.option_labels || []
-
-  if (!options.length && term.content) {
-    const parsed = detectMenu(term.content)
-    options = parsed.options
-    labels = parsed.labels
-  }
-  if (!options.length) {
-    return [
-      { payload: 'y', label: 'y · approve', full: 'approve', index: 0, tone: 'yes', sticky: false },
-      { payload: 'n', label: 'n · deny', full: 'deny', index: 1, tone: 'no', sticky: false },
-    ]
-  }
-  return options.slice(0, 4).map((payload, i) => {
-    const full = labels[i] || cursorLabel(payload)
-    return {
-      payload,
-      label: menuLabel(full) || payload,
-      full,
-      index: i,
-      tone: toneFor(payload, full),
-      sticky: isStickyChoice(full),
-    }
-  })
-})
-
-function cursorLabel(payload: string): string {
-  if (isCursor.value) {
-    const map: Record<string, string> = { y: 'allow once', a: 'allow always', n: 'reject' }
-    return map[payload] || payload
-  }
-  return payload
-}
-
-function toneFor(payload: string, label?: string): 'yes' | 'no' | 'neutral' {
-  const s = `${payload} ${label || ''}`.toLowerCase()
-  if (/\byes\b|approve|allow|accept|continue|^y\b/.test(s)) return 'yes'
-  if (/\bno\b|deny|reject|abort|skip|^n\b/.test(s)) return 'no'
-  return 'neutral'
-}
-
-function approve(opt: ApproveOption) {
+function approve(opt: TerminalApprovalOption) {
+  if (isReadonly.value || approvalState.value?.busy) return
   haptic(18)
   filledText.value = ''
-  if (isCursor.value) {
-    approveCursor(opt.index)
-    return
-  }
-  term.respond(opt.payload, opt.index)
-}
-
-// Cursor menus move by arrow keys. One relay call checks prompt_id, then
-// sends the whole sequence and stops if a key fails. Old relays have neither
-// prompt-guard nor send-ack: keep the per-key path, and the card is not
-// shown as checked.
-function approveCursor(index: number) {
-  const keys = cursorKeySequence(index)
-  const guard = conn.hasFeature('prompt-guard')
-  const ack = conn.hasFeature('send-ack')
-  if (!guard && !ack) {
-    term.sendKeySequence(keys)
-    return
-  }
-  const paneId = props.pane?.pane_id || ''
-  const requestId = ack ? uid() : undefined
-  const ok = term.sendKeySequence(keys, {
-    promptId: guard ? props.pane?.prompt_id : undefined,
-    requestId,
-  })
-  if (!requestId) return
-  if (!ok) {
-    approvalNotes.value = { ...approvalNotes.value, [paneId]: 'Unconfirmed' }
-    return
-  }
-  void waitAck(requestId, paneId, 'respond')
+  void activeTransport.value.approve(opt)
 }
 
 // --- keys & input ---
@@ -289,63 +247,34 @@ function openConfig() {
   showConfig.value = true
 }
 
-// Two-phase send: first click fills text into term (no Enter),
-// second click sends Enter to execute.
-const isArmed = computed(() => filledText.value !== '' && !secretMode.value)
+// Two-phase send applies when the backend declares remotePrefill (e.g. TUI,
+// or Core in Live interactive attach). Backends with multilinePrefill === false
+// seamlessly fall back to atomic send for multi-line drafts.
+const isArmed = computed(() => caps.value.remotePrefill && filledText.value !== '' && !secretMode.value)
+const canPrefillCurrent = computed(() => {
+  if (!caps.value.remotePrefill || secretMode.value) return false
+  if (caps.value.multilinePrefill === false && /[\r\n]/.test(text.value)) return false
+  return true
+})
 
-// Remember a prompt once it is actually submitted (Enter), not when it is
-// merely filled into the agent's input.
+watch(() => caps.value.remotePrefill, (on) => {
+  if (!on) filledText.value = ''
+})
+
+// Remember a prompt once it is actually submitted, not when merely pre-filled.
 function recordPrompt(sent: string) {
-  const p = props.pane
   history.record(sent, {
     kind: 'ag',
-    ...whereOf(p),
-    agent: p ? agentTypeName(p) : undefined,
-    label: p ? paneTitle(p) : undefined,
+    ...meta.value.where,
+    agent: historyAgentName.value,
+    label: meta.value.title || undefined,
   })
 }
 
-function sendKey(key: string) {
-  haptic(8)
-  const k = consumeCtrl(key)
-  // The Enter key button also submits whatever was filled in.
-  // Other keys stay fire-and-forget so the row does not wait on a receipt.
-  if (k === 'Enter' && filledText.value) {
-    if (conn.hasFeature('send-ack')) {
-      confirmArmed()
-      return
-    }
-    recordPrompt(filledText.value)
-  }
-  term.sendKey(k)
-  filledText.value = '' // any key press disarms
-}
-
-function pressSpecial(k: { key: string; repeat?: boolean }) {
-  if (k.repeat) start(() => sendKey(k.key))
-  else sendKey(k.key)
-}
-
-function onArrowKey(key: string) {
-  term.sendKey(consumeCtrl(key))
-  filledText.value = ''
-}
-
-function failNote(result: AckResult) {
-  sendNote.value = result.ok ? '' : result.reason === 'unconfirmed' ? 'Unconfirmed' : result.message
-}
-
-// Follow one composer send. The callback runs only if this pane is still current.
-function trackInput(requestId: string, onDone: (result: AckResult) => void) {
-  const paneId = props.pane?.pane_id
-  const gen = ++sendGen
-  phase.value = 'sending'
-  sendNote.value = 'Sending'
-  void waitAck(requestId, paneId || '', 'input').then((result) => {
-    if (!alive || gen !== sendGen || props.pane?.pane_id !== paneId) return
-    releaseSendFocus()
-    onDone(result)
-  })
+function failNote(result: TerminalSendResult) {
+  sendNote.value = result.ok
+    ? ''
+    : result.message || (result.reason === 'unconfirmed' ? 'Unconfirmed' : 'Send failed')
 }
 
 // readonly keeps the field focused while a receipt is in flight. If focus
@@ -355,27 +284,59 @@ function releaseSendFocus() {
   if (document.activeElement === document.body) focusInput()
 }
 
-function markUnconfirmed() {
-  releaseSendFocus()
-  sendNote.value = 'Unconfirmed'
+// Execute a send outcome synchronously when the transport completes immediately,
+// or lock the composer until the acknowledgement promise settles.
+function runSend(outcome: TerminalSendOutcome, onDone: (result: TerminalSendResult) => void) {
+  if (!isPromise(outcome)) {
+    onDone(outcome)
+    return
+  }
+  const targetId = meta.value.id
+  const gen = ++sendGen
+  phase.value = 'sending'
+  sendNote.value = 'Sending'
+  void outcome.then((result) => {
+    if (!alive || gen !== sendGen || meta.value.id !== targetId) return
+    releaseSendFocus()
+    onDone(result)
+  })
+}
+
+function sendKey(key: string) {
+  if (isReadonly.value) return
+  haptic(8)
+  const k = consumeCtrl(key)
+  // The Enter key button also submits whatever was remotely filled in two-phase mode.
+  // Other keys stay fire-and-forget so the row does not wait on a receipt.
+  if (k === 'Enter' && isArmed.value) {
+    if (caps.value.sendAck) {
+      confirmArmed()
+      return
+    }
+    recordPrompt(filledText.value)
+  }
+  void activeTransport.value.sendKey(k)
+  filledText.value = '' // any key press disarms
+}
+
+function pressSpecial(k: { key: string; repeat?: boolean }) {
+  if (isReadonly.value) return
+  if (k.repeat) start(() => sendKey(k.key))
+  else sendKey(k.key)
+}
+
+function onArrowKey(key: string) {
+  if (isReadonly.value) return
+  void activeTransport.value.sendKey(consumeCtrl(key))
+  filledText.value = ''
 }
 
 function submitSecret(body: string) {
-  const ack = conn.hasFeature('send-ack')
-  const requestId = ack ? uid() : undefined
-  const extra = requestId || capturedTail.value ? { requestId, expectTail: capturedTail.value || undefined } : undefined
-  const ok = extra ? term.sendText(body, true, extra) : term.sendText(body, true)
+  const tail = capturedTail.value || secretLine.value
+  const outcome = activeTransport.value.sendSecret(body, tail)
   text.value = ''
   filledText.value = ''
-  if (!ack || !requestId) {
-    sendNote.value = ''
-    return
-  }
-  if (!ok) {
-    markUnconfirmed()
-    return
-  }
-  trackInput(requestId, (result) => {
+  runSend(outcome, (result) => {
     if (result.ok) sendNote.value = ''
     else failNote(result)
   })
@@ -385,27 +346,16 @@ function cancelSecret() {
   sendGen++
   phase.value = 'idle'
   sendNote.value = ''
+  activeTransport.value.clearStatusNote?.()
   text.value = ''
   filledText.value = ''
-  term.sendKey('Ctrl+c')
+  void activeTransport.value.sendKey('Ctrl+c')
 }
 
 function confirmArmed() {
   const remembered = filledText.value
-  if (!conn.hasFeature('send-ack')) {
-    recordPrompt(remembered)
-    term.sendKey('Enter')
-    text.value = ''
-    filledText.value = ''
-    return
-  }
-  const id = uid()
-  const ok = term.sendKey('Enter', id)
-  if (!ok) {
-    markUnconfirmed()
-    return
-  }
-  trackInput(id, (result) => {
+  const outcome = activeTransport.value.sendKey('Enter', { trackAck: true })
+  runSend(outcome, (result) => {
     if (!result.ok) {
       failNote(result)
       return
@@ -418,19 +368,8 @@ function confirmArmed() {
 }
 
 function deliverFill(body: string) {
-  if (!conn.hasFeature('send-ack')) {
-    term.sendText(body, false)
-    filledText.value = body
-    text.value = ''
-    return
-  }
-  const id = uid()
-  const ok = term.sendText(body, false, { requestId: id })
-  if (!ok) {
-    markUnconfirmed()
-    return
-  }
-  trackInput(id, (result) => {
+  const outcome = activeTransport.value.sendText(body, { submit: false })
+  runSend(outcome, (result) => {
     if (!result.ok) {
       failNote(result)
       return
@@ -441,8 +380,22 @@ function deliverFill(body: string) {
   })
 }
 
+function deliverDirectSubmit(body: string, force = false) {
+  const outcome = activeTransport.value.sendText(body, { submit: true, force })
+  runSend(outcome, (result) => {
+    if (!result.ok) {
+      failNote(result)
+      return
+    }
+    sendNote.value = ''
+    recordPrompt(body)
+    if (text.value === body) text.value = ''
+    filledText.value = ''
+  })
+}
+
 function submit(): boolean {
-  if (phase.value === 'sending') return false
+  if (isReadonly.value || isBusy.value) return false
   if (secretMode.value) {
     if (!text.value) return false
     haptic()
@@ -471,16 +424,37 @@ function submit(): boolean {
     confirmArmed()
     return true
   }
-  // First click: fill text into term without submitting
+
   const t = text.value
   if (!t) return false
+
+  if (canPrefillCurrent.value) {
+    // First click: fill text into term without submitting
+    haptic()
+    deliverFill(t)
+    return true
+  }
+
+  // Atomic single-shot submit (Core Observe/Text, Core Live multi-line, or atomic-submit backends)
   haptic()
-  deliverFill(t)
+  deliverDirectSubmit(t, false)
   return true
 }
 
+function forceSubmit() {
+  if (isReadonly.value || isBusy.value || secretMode.value || !text.value) return
+  haptic()
+  deliverDirectSubmit(text.value, true)
+}
+
+function onOptionalPrefill() {
+  if (isReadonly.value || isBusy.value || secretMode.value || !text.value) return
+  haptic()
+  activeTransport.value.prefillText?.(text.value)
+}
+
 function submitOrEnter() {
-  if (phase.value === 'sending') return
+  if (isReadonly.value || isBusy.value) return
   if (submit()) return
   sendKey('Enter')
 }
@@ -493,8 +467,8 @@ function onSecretEnter(e: KeyboardEvent) {
 }
 
 // Enter submits (or sends Enter when the button has no action); long text
-// wraps; Shift+Enter adds a line where the relay can paste multi-line text.
-const canMultiline = () => conn.hasFeature('send-text-paste')
+// wraps; Shift+Enter adds a line where the backend supports multi-line submit.
+const canMultiline = () => caps.value.multilineSubmit
 const wrap = useWrappingInput(cmdInputEl, text, submitOrEnter, canMultiline)
 
 function onCmdKeydown(e: KeyboardEvent) {
@@ -506,11 +480,17 @@ function onInput() {
   wrap.onInput()
   // New text typed — disarm so next send re-fills
   filledText.value = ''
-  if (phase.value !== 'sending') sendNote.value = ''
+  if (!isBusy.value) {
+    sendNote.value = ''
+    activeTransport.value.clearStatusNote?.()
+  }
 }
 
 function onSecretInput() {
-  if (phase.value !== 'sending') sendNote.value = ''
+  if (!isBusy.value) {
+    sendNote.value = ''
+    activeTransport.value.clearStatusNote?.()
+  }
 }
 
 // Ctrl+Enter: quick send — fill text + Enter in one shot (skips two-phase)
@@ -520,14 +500,15 @@ function focusInput() {
 }
 
 function insertText(ch: string) {
+  if (isReadonly.value) return
   const el = cmdInputEl.value
   const value = text.value
-  const start = el?.selectionStart ?? value.length
-  const end = el?.selectionEnd ?? start
-  text.value = value.slice(0, start) + ch + value.slice(end)
+  const startPos = el?.selectionStart ?? value.length
+  const endPos = el?.selectionEnd ?? startPos
+  text.value = value.slice(0, startPos) + ch + value.slice(endPos)
   nextTick(() => {
     el?.focus()
-    const at = start + ch.length
+    const at = startPos + ch.length
     el?.setSelectionRange(at, at)
   })
 }
@@ -535,7 +516,7 @@ function insertText(ch: string) {
 defineExpose({ focusInput, insertText })
 
 function quickSend(e?: KeyboardEvent) {
-  if (e?.repeat || phase.value === 'sending') return
+  if (e?.repeat || isReadonly.value || isBusy.value) return
   haptic()
   const t = text.value
   if (!t) return
@@ -543,29 +524,7 @@ function quickSend(e?: KeyboardEvent) {
     submitSecret(t)
     return
   }
-  if (!conn.hasFeature('send-ack')) {
-    term.sendText(t, true)
-    recordPrompt(t)
-    text.value = ''
-    filledText.value = ''
-    return
-  }
-  const id = uid()
-  const ok = term.sendText(t, true, { requestId: id })
-  if (!ok) {
-    markUnconfirmed()
-    return
-  }
-  trackInput(id, (result) => {
-    if (!result.ok) {
-      failNote(result)
-      return
-    }
-    sendNote.value = ''
-    recordPrompt(t)
-    text.value = ''
-    filledText.value = ''
-  })
+  deliverDirectSubmit(t, false)
 }
 
 function onFill(t: string) {
@@ -596,12 +555,11 @@ function insertIntoInput(snippet: string, kind: 'append' | 'prepend' | 'replace'
   })
 }
 
-// react to fill requests from the todo panel / file browser (append into the
-// current input instead of replacing it)
+// react to fill requests from the todo panel / file browser / history panel
 watch(
-  () => term.fillSignal,
+  () => activeTransport.value.fillSignal.value,
   (sig) => {
-    if (secretMode.value) return
+    if (secretMode.value || isReadonly.value) return
     if (sig) insertIntoInput(sig.text, sig.kind)
   },
 )
@@ -615,26 +573,46 @@ function acceptSuggestion(t: string) {
 const suggest = useHistorySuggest({
   text,
   kind: 'ag',
-  where: () => whereOf(props.pane),
-  enabled: () => inputFocused.value && !secretMode.value,
+  where: () => meta.value.where,
+  enabled: () => inputFocused.value && !secretMode.value && !isReadonly.value,
   accept: acceptSuggestion,
   openHistory: () => emit('history'),
 })
+
+const submitAriaLabel = computed(() => {
+  if (secretMode.value) return 'Send password'
+  if (isArmed.value) return 'Send command to pane'
+  if (canPrefillCurrent.value) return 'Fill command into terminal'
+  return 'Send command to pane'
+})
+
+const submitLabel = computed(() => {
+  if (secretMode.value || isArmed.value || !canPrefillCurrent.value) return 'send'
+  return 'fill'
+})
+
+const showOptionalPrefill = computed(() =>
+  Boolean(!caps.value.remotePrefill && caps.value.optionalPrefill && activeTransport.value.prefillText && !secretMode.value && !isReadonly.value && text.value.length > 0),
+)
+const showForceSend = computed(() =>
+  Boolean(caps.value.forceSend && isBlocked.value && !secretMode.value && !isReadonly.value && text.value.length > 0),
+)
 </script>
 
 <template>
   <div ref="rootEl" class="term-input">
-    <div v-if="isBlocked" class="approve-bar" role="group" aria-label="Approve agent">
+    <div v-if="showApprovalBar && approvalState" class="approve-bar" role="group" aria-label="Approve agent">
       <span class="approve-label">waiting</span>
-      <span v-if="checked" class="qa-checked">Verified</span>
-      <p v-if="paneNote" class="qa-note" role="status">{{ paneNote }}</p>
+      <span v-if="approvalState.verified" class="qa-checked">Verified</span>
+      <p v-if="approvalState.note" class="qa-note" role="status">{{ approvalState.note }}</p>
       <button
-        v-for="opt in approveOptions"
-        :key="opt.payload + opt.index"
+        v-for="opt in approvalState.options"
+        :key="opt.key"
         type="button"
         class="appr-btn"
         :class="[opt.tone, { sticky: opt.sticky }]"
         :title="opt.full"
+        :disabled="approvalState.busy || isReadonly"
         @click="approve(opt)"
       >{{ opt.label }}</button>
     </div>
@@ -647,7 +625,7 @@ const suggest = useHistorySuggest({
             type="button"
             class="key qp-btn skills"
             :class="{ on: qp.open.value === 'skills' }"
-            :disabled="!qp.skillItems.value.length"
+            :disabled="isReadonly || !qp.skillItems.value.length"
             aria-label="Skills"
             title="Skills"
             @click.stop="openSkills"
@@ -661,7 +639,7 @@ const suggest = useHistorySuggest({
             type="button"
             class="key qp-btn cmds"
             :class="{ on: qp.open.value === 'agentCmds' }"
-            :disabled="!qp.agentCmdItems.value.length"
+            :disabled="isReadonly || !qp.agentCmdItems.value.length"
             aria-label="Agent commands"
             title="Agent commands"
             @click.stop="openCmds"
@@ -675,6 +653,7 @@ const suggest = useHistorySuggest({
           type="button"
           class="key arrows"
           :class="{ active: showArrows }"
+          :disabled="isReadonly"
           aria-label="Arrow pad"
           title="Arrow keys pad"
           @click="toggleArrows"
@@ -685,6 +664,7 @@ const suggest = useHistorySuggest({
           type="button"
           class="key ctrl"
           :class="{ active: ctrlActive }"
+          :disabled="isReadonly"
           aria-label="Ctrl modifier"
           :aria-pressed="ctrlActive"
           title="Ctrl modifier (next key sent as Ctrl+key)"
@@ -695,6 +675,7 @@ const suggest = useHistorySuggest({
           type="button"
           class="key"
           :class="{ danger: item.danger }"
+          :disabled="isReadonly"
           :aria-label="item.key"
           :title="item.key"
           @pointerdown="pressSpecial(item as { key: string; repeat?: boolean })"
@@ -747,7 +728,7 @@ const suggest = useHistorySuggest({
 
     <!-- Floats above the input (absolute): showing it never shifts the layout. -->
     <HistorySuggest
-      v-if="!secretMode"
+      v-if="!secretMode && !isReadonly"
       class="suggest-float"
       :items="suggest.suggestions.value"
       :typed="text"
@@ -755,7 +736,7 @@ const suggest = useHistorySuggest({
       @pick="acceptSuggestion"
     />
 
-    <p v-if="sendNote" class="send-note" role="status" :title="sendNote">{{ sendNote }}</p>
+    <p v-if="effectiveNote" class="send-note" role="status" :title="effectiveNote">{{ effectiveNote }}</p>
     <form class="input-row" @submit.prevent="submit">
       <span class="prompt" aria-hidden="true">❯</span>
       <input
@@ -771,7 +752,8 @@ const suggest = useHistorySuggest({
         enterkeyhint="send"
         aria-label="Password"
         placeholder="password"
-        :readonly="phase === 'sending'"
+        :disabled="isReadonly"
+        :readonly="isBusy"
         @input="onSecretInput"
         @focus="inputFocused = true"
         @blur="inputFocused = false"
@@ -785,14 +767,15 @@ const suggest = useHistorySuggest({
         v-model="text"
         class="cmd"
         rows="1"
-        :placeholder="isArmed ? 'press send to execute…' : 'send to pane…'"
+        :placeholder="isReadonly ? 'session finished' : (isArmed ? 'press send to execute…' : 'send to pane…')"
         autocomplete="off"
         autocapitalize="off"
         autocorrect="off"
         spellcheck="false"
         :enterkeyhint="wrap.enterKeyHint.value"
         aria-label="Command to send to pane"
-        :readonly="phase === 'sending'"
+        :disabled="isReadonly"
+        :readonly="isBusy"
         @beforeinput="wrap.onBeforeInput"
         @input="onInput"
         @focus="inputFocused = true"
@@ -802,8 +785,30 @@ const suggest = useHistorySuggest({
         @keydown="onCmdKeydown"
       ></textarea>
       <button v-if="secretMode" type="button" class="send-btn" aria-label="Cancel" @click="cancelSecret">Cancel</button>
-      <button type="submit" class="send-btn" :class="{ armed: isArmed }" :disabled="phase === 'sending' || (!text.length && !isArmed)" :aria-label="secretMode ? 'Send password' : (isArmed ? 'Send command to pane' : 'Fill command into terminal')">
-        {{ secretMode || isArmed ? 'send' : 'fill' }}
+      <button
+        v-if="showOptionalPrefill"
+        type="button"
+        class="aux-btn prefill-btn"
+        :disabled="isBusy"
+        :title="activeTransport.prefillHint?.(text)"
+        @click="onOptionalPrefill"
+      >pre-fill</button>
+      <button
+        v-if="showForceSend"
+        type="button"
+        class="aux-btn force-btn"
+        :disabled="isBusy"
+        title="Force send to the blocked terminal"
+        @click="forceSubmit"
+      >force</button>
+      <button
+        type="submit"
+        class="send-btn"
+        :class="{ armed: isArmed }"
+        :disabled="isReadonly || isBusy || (!text.length && !isArmed)"
+        :aria-label="submitAriaLabel"
+      >
+        {{ submitLabel }}
       </button>
     </form>
 
@@ -899,6 +904,7 @@ const suggest = useHistorySuggest({
   transition: transform 0.1s, filter 0.15s;
 }
 .appr-btn:active { transform: scale(0.94); }
+.appr-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .appr-btn.yes { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); }
 .appr-btn.yes:hover { filter: brightness(1.12); }
 .appr-btn.no { color: var(--red); background: transparent; border-color: var(--red-border, rgba(248, 113, 113, 0.5)); }
@@ -923,10 +929,11 @@ const suggest = useHistorySuggest({
   user-select: none;
   transition: transform 0.08s, background 0.15s, color 0.15s;
 }
-.key:hover { background: var(--surface-3); color: var(--text); }
-.key:active { transform: translateY(1px); border-bottom-width: var(--ui-bw, 1px); }
+.key:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.key:active:not(:disabled) { transform: translateY(1px); border-bottom-width: var(--ui-bw, 1px); }
+.key:disabled { opacity: 0.45; cursor: not-allowed; }
 .key.danger { color: var(--red); }
-.key.danger:hover { background: var(--red-soft); }
+.key.danger:hover:not(:disabled) { background: var(--red-soft); }
 .key.ctrl.active, .key.arrows.active {
   color: var(--blue);
   background: var(--blue-soft);
@@ -998,6 +1005,28 @@ const suggest = useHistorySuggest({
 .send-btn:active:not(:disabled) { transform: scale(0.94); }
 .send-btn:disabled { opacity: var(--disabled-opacity, 0.35); border-style: var(--disabled-bs, solid); cursor: default; }
 .send-btn.armed { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); }
+
+.aux-btn {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  background: transparent;
+  border-radius: var(--radius);
+  padding: 6px 9px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aux-btn.prefill-btn {
+  color: var(--blue);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, 0.4));
+}
+.aux-btn.force-btn {
+  color: var(--orange);
+  border: var(--ui-bw, 1px) solid var(--orange);
+}
+.aux-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* Quick popover buttons inline in key-row */
 .qp-wrap { position: relative; flex-shrink: 0; }

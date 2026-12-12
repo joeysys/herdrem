@@ -392,6 +392,37 @@ func (c *Client) GetDoc(ctx context.Context, name, on string) (DocGetResult, err
 	return res, err
 }
 
+// SetDoc writes a Core JSON document (`doc.set`) using optimistic concurrency
+// (`version` from the preceding `doc.get`, or 0 when never written).
+func (c *Client) SetDoc(ctx context.Context, name, on string, value any, version uint64) (DocSetResult, error) {
+	tctx, cancel := c.withWriteTimeout(ctx)
+	defer cancel()
+	params := map[string]any{
+		"name":    name,
+		"value":   value,
+		"version": version,
+	}
+	if on != "" {
+		params["on"] = on
+	}
+	var res DocSetResult
+	err := c.callOnce(tctx, "doc.set", params, &res)
+	return res, err
+}
+
+// SetTerminalLabels sets or clears labels on a Core terminal (`terminal.label`).
+// Passing an empty value for a key removes that label.
+func (c *Client) SetTerminalLabels(ctx context.Context, terminal string, labels map[string]string) (Terminal, error) {
+	tctx, cancel := c.withWriteTimeout(ctx)
+	defer cancel()
+	var res Terminal
+	err := c.callOnce(tctx, "terminal.label", map[string]any{
+		"terminal": terminal,
+		"labels":   labels,
+	}, &res)
+	return res, err
+}
+
 // RunTerminal starts a new Core terminal (`terminal.run`).
 // On timeout it does NOT retry and NEVER treats a matching historical or
 // other-machine terminal name as confirmation of this call; instead it gathers

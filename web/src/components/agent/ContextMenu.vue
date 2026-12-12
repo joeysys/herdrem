@@ -1,27 +1,23 @@
 <script setup lang="ts">
-import type { Pane } from '../../api/types'
-import { paneKind } from '../../stores/connection'
+export interface ContextMenuItem {
+  id: string
+  label: string
+  icon: string
+}
 
-const props = defineProps<{ pane: Pane; open: boolean; pos?: { x: number; y: number } }>()
-const emit = defineEmits<{
-  close: []
-  action: [action: string, pane: Pane]
+const props = defineProps<{
+  items: ContextMenuItem[]
+  open: boolean
+  pos?: { x: number; y: number }
 }>()
 
-const isShell = () => paneKind(props.pane) === 'shell'
-
-const ACTIONS = [
-  { id: 'open', label: 'open terminal', icon: '❯' },
-  { id: 'refresh', label: 'read output', icon: '⟳' },
-  { id: 'diff', label: 'git diff', icon: '⎇' },
-  { id: 'status', label: 'git status', icon: '±' },
-  { id: 'interrupt', label: 'interrupt (^C)', icon: '⊘' },
-  { id: 'mark-read', label: 'mark as read', icon: '✓' },
-  { id: 'mark-agent', label: 'mark as agent', icon: '★', shellOnly: true },
-]
+const emit = defineEmits<{
+  close: []
+  action: [action: string]
+}>()
 
 function pick(id: string) {
-  emit('action', id, props.pane)
+  emit('action', id)
   emit('close')
 }
 
@@ -30,19 +26,20 @@ function menuStyle() {
   const x = props.pos?.x ?? window.innerWidth - 210
   const y = props.pos?.y ?? 60
   const menuW = 200
-  const menuH = 240 // approx
-  const left = Math.min(x, window.innerWidth - menuW - 8)
-  const top = Math.min(y, window.innerHeight - menuH - 8)
+  const menuH = Math.max(80, props.items.length * 38 + 16)
+  const left = Math.max(8, Math.min(x, window.innerWidth - menuW - 8))
+  const top = Math.max(8, Math.min(y, window.innerHeight - menuH - 8))
   return { left: `${left}px`, top: `${top}px` }
 }
 </script>
 
 <template>
-  <div v-if="open" class="ctx-backdrop" @click="emit('close')">
+  <div v-if="open && items.length > 0" class="ctx-backdrop" @click="emit('close')">
     <div class="ctx-menu" :style="menuStyle()" role="menu" @click.stop>
       <button
-        v-for="a in ACTIONS.filter((x) => !x.shellOnly || isShell())"
+        v-for="a in items"
         :key="a.id"
+        type="button"
         class="ctx-item"
         role="menuitem"
         @click="pick(a.id)"

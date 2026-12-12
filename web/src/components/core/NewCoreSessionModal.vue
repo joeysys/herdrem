@@ -2,10 +2,16 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useCoreSessionsStore } from '../../stores/coreSessions'
 
+const props = defineProps<{
+  initialInstanceId?: string
+  initialMachineId?: string
+  initialSpaceId?: string
+  initialCwd?: string
+}>()
 const emit = defineEmits<{ close: [] }>()
 const coreStore = useCoreSessionsStore()
 
-const instanceId = ref('')
+const instanceId = ref(props.initialInstanceId || '')
 const formError = ref('')
 // Keep the chosen instance while it stays ready; when the source list changes
 // prefer a ready one, then the current pick, then the first entry.
@@ -15,6 +21,7 @@ watch(
     if (sources.some((s) => s.instance_id === instanceId.value && s.health === 'ready')) return
     instanceId.value =
       (
+        sources.find((s) => s.instance_id === props.initialInstanceId && s.health === 'ready') ??
         sources.find((s) => s.health === 'ready') ??
         sources.find((s) => s.instance_id === instanceId.value) ??
         sources[0]
@@ -22,13 +29,13 @@ watch(
   },
   { immediate: true },
 )
-const machineId = ref('local')
+const machineId = ref(props.initialMachineId || 'local')
 const mode = ref<'shell' | 'agent' | 'line'>('shell')
 const agent = ref('claude')
 const commandLine = ref('')
-const cwd = ref('')
+const cwd = ref(props.initialCwd || '')
 const name = ref('')
-const spaceId = ref('')
+const spaceId = ref(props.initialSpaceId || '')
 const tabId = ref('')
 
 const availableMachines = computed(() => {
@@ -78,8 +85,13 @@ watch(machineId, () => {
   tabId.value = ''
 })
 
-watch(spaceId, () => {
+watch(spaceId, (nextId) => {
   tabId.value = ''
+  if (!nextId) return
+  const sp = availableSpaces.value.find((s) => s.id === nextId)
+  if (sp?.cwd && !cwd.value.trim()) {
+    cwd.value = sp.cwd
+  }
 })
 
 const modalEl = ref<HTMLElement | null>(null)
@@ -227,7 +239,7 @@ function submit() {
 
         <template v-if="availableSpaces.length > 0">
           <label class="cm-field">
-            <span>Desktop app Space (optional)</span>
+            <span>Space (optional)</span>
             <select v-model="spaceId" data-testid="core-space-select">
               <option value="">No Space (standalone Core session)</option>
               <option
@@ -235,7 +247,7 @@ function submit() {
                 :key="`${sp.instance_id}:${sp.machine_id}:${sp.id}`"
                 :value="sp.id"
               >
-                {{ sp.label }}
+                {{ sp.label }}{{ sp.source === 'app' ? ' (App)' : sp.source === 'herdrem' ? ' (Core)' : '' }}
               </option>
             </select>
           </label>
@@ -248,7 +260,7 @@ function submit() {
           </label>
         </template>
         <p v-else class="cm-hint">
-          No shared herdr-app layout detected. New sessions will be grouped by Core project or directory.
+          No Spaces yet. New sessions will be grouped by project directory.
         </p>
 
         <p v-if="formError" class="cm-error" role="alert">{{ formError }}</p>

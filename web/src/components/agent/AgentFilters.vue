@@ -4,11 +4,19 @@ import { useAgentsStore } from '../../stores/connection'
 
 const props = defineProps<{
   coreCounts?: { blocked: number; working: number; done: number }
-  coreOnly?: boolean
+  extraAgentTypes?: string[]
 }>()
 
 const agents = useAgentsStore()
 const touchedUnavailable = ref(false)
+
+const allAgentTypes = computed(() => {
+  const set = new Set<string>(agents.agentTypes)
+  for (const name of props.extraAgentTypes || []) {
+    if (name) set.add(name)
+  }
+  return [...set].sort((x, y) => x.localeCompare(y))
+})
 
 const KINDS = [
   { v: 'all', label: 'all' },
@@ -118,8 +126,8 @@ function onStatClick(v: (typeof STATUSES)[number]['v']) {
       </div>
     </div>
 
-    <!-- Kind chips + type select (below search) — TUI-only controls -->
-    <div v-if="!coreOnly" class="chip-rows">
+    <!-- Kind chips + type select (below search) — unified across all backends -->
+    <div class="chip-rows">
       <div class="chip-row" role="group" aria-label="Kind filter">
         <button
           v-for="k in KINDS" :key="k.v"
@@ -134,7 +142,7 @@ function onStatClick(v: (typeof STATUSES)[number]['v']) {
           aria-label="Agent type filter"
         >
           <option value="all">all types</option>
-          <option v-for="t in agents.agentTypes" :key="t" :value="t">{{ t }}</option>
+          <option v-for="t in allAgentTypes" :key="t" :value="t">{{ t }}</option>
         </select>
       </div>
     </div>

@@ -1,9 +1,17 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { displayAgent, paneKind } from '../../stores/connection'
 import type { Pane } from '../../api/types'
 
-const props = withDefaults(defineProps<{ pane: Pane; size?: number }>(), { size: 22 })
+const props = withDefaults(
+  defineProps<{
+    pane?: Pane | null
+    kind?: 'agent' | 'shell'
+    agent?: string
+    size?: number
+  }>(),
+  { size: 22 },
+)
 
 const ICON_MAP: Array<[RegExp, string]> = [
   [/kiro/, 'kiro'],
@@ -15,13 +23,25 @@ const ICON_MAP: Array<[RegExp, string]> = [
   [/gemini|google/, 'gemini'],
   [/copilot|github/, 'copilot'],
   [/opencode/, 'opencode'],
-  [/agy|aider/, 'agy'],
+  [/agy|antigravity|aider/, 'agy'],
   [/pi|earendil/, 'pi'],
 ]
 
+const effectiveKind = computed<'agent' | 'shell'>(() => {
+  if (props.kind) return props.kind
+  if (props.pane) return paneKind(props.pane)
+  return 'agent'
+})
+
+const effectiveAgent = computed(() => {
+  if (props.agent !== undefined) return props.agent.trim()
+  if (props.pane) return displayAgent(props.pane)
+  return ''
+})
+
 const iconKey = computed(() => {
-  if (paneKind(props.pane) === 'shell') return 'shell'
-  const name = displayAgent(props.pane).toLowerCase()
+  if (effectiveKind.value === 'shell') return 'shell'
+  const name = effectiveAgent.value.toLowerCase()
   for (const [re, key] of ICON_MAP) {
     if (re.test(name)) return key
   }
@@ -29,8 +49,14 @@ const iconKey = computed(() => {
 })
 
 const iconUrl = computed(() => `${import.meta.env.BASE_URL}icons/agents/${iconKey.value}.svg`)
-const fallbackText = computed(() => displayAgent(props.pane).slice(0, 2).toUpperCase() || '?')
+const fallbackText = computed(() => {
+  if (effectiveKind.value === 'shell') return 'SH'
+  return effectiveAgent.value.slice(0, 2).toUpperCase() || '?'
+})
 const loadFailed = ref(false)
+watch(iconUrl, () => {
+  loadFailed.value = false
+})
 </script>
 
 <template>

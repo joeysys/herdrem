@@ -104,8 +104,8 @@ const groups = computed<PalGroup[]>(() => {
         run: () => emit('command', id),
       })
     }
-    addCmd('new-workspace', 'New workspace', 'pane_create')
-    addCmd('new-shell', 'New shell', 'pane_create')
+    addCmd('new-workspace', 'New space', 'pane_create')
+    addCmd('new-shell', 'New session', 'pane_create')
     push('cmd', 'Commands', cmds)
   }
 

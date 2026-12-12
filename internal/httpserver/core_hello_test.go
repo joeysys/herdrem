@@ -22,7 +22,7 @@ func TestHelloFeaturesAcrossBackendModes(t *testing.T) {
 	if len(msgs) == 0 || msgs[0]["type"] != "hello" {
 		t.Fatalf("first message = %v", msgs)
 	}
-	for _, forbidden := range []string{"core-sessions", "core-attach", "core-approval"} {
+	for _, forbidden := range []string{"core-sessions", "core-attach", "core-approval", "core-spaces"} {
 		if hasFeature(msgs[0], forbidden) {
 			t.Fatalf("%q must not be advertised when core backend is disabled", forbidden)
 		}
@@ -59,7 +59,7 @@ func TestHelloFeaturesAcrossBackendModes(t *testing.T) {
 	if len(msgs) == 0 || msgs[0]["type"] != "hello" {
 		t.Fatalf("core-only first message = %v", msgs)
 	}
-	for _, want := range []string{"core-sessions", "core-attach", "core-approval"} {
+	for _, want := range []string{"core-sessions", "core-attach", "core-approval", "core-spaces"} {
 		if !hasFeature(msgs[0], want) {
 			t.Fatalf("core-only hello lacks %q: %v", want, msgs[0]["features"])
 		}
@@ -87,7 +87,7 @@ func TestHelloFeaturesAcrossBackendModes(t *testing.T) {
 	if len(msgs) == 0 || msgs[0]["type"] != "hello" {
 		t.Fatalf("dual first message = %v", msgs)
 	}
-	for _, want := range []string{"agents", "pane-create", "session-manage", "worktree", "core-sessions", "core-attach", "core-approval"} {
+	for _, want := range []string{"agents", "pane-create", "session-manage", "worktree", "core-sessions", "core-attach", "core-approval", "core-spaces"} {
 		if !hasFeature(msgs[0], want) {
 			t.Errorf("dual-backend hello missing %q: %v", want, msgs[0]["features"])
 		}

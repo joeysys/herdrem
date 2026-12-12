@@ -1155,7 +1155,7 @@ func panesChanged(prev, cur []herdr.Pane) bool {
 		if p.WorkspaceOrder != nil {
 			order = strconv.Itoa(*p.WorkspaceOrder)
 		}
-		return p.PaneID + ":" + p.Status + ":" + strconv.FormatInt(p.LastActive, 10) + ":" + p.Branch + ":" + p.WorkspaceLabel + ":" + p.Label + ":" + p.TabID + ":" + p.TabLabel + ":" + order + ":" + strconv.FormatBool(p.WorkspaceLinked) + ":" + p.Prompt + ":" + strings.Join(p.Options, ",") + ":" + strings.Join(p.OptionLabels, "|") + ":" + p.PromptID + ":" + strconv.Itoa(len(p.ValidPaths)) + ":" + strconv.FormatBool(p.Stale)
+		return p.PaneID + ":" + p.Status + ":" + strconv.FormatInt(p.LastActive, 10) + ":" + p.Branch + ":" + p.WorkspaceLabel + ":" + p.Name + ":" + p.Label + ":" + p.TabID + ":" + p.TabLabel + ":" + order + ":" + strconv.FormatBool(p.WorkspaceLinked) + ":" + p.Prompt + ":" + strings.Join(p.Options, ",") + ":" + strings.Join(p.OptionLabels, "|") + ":" + p.PromptID + ":" + strconv.Itoa(len(p.ValidPaths)) + ":" + strconv.FormatBool(p.Stale)
 	}
 	seen := make(map[string]struct{}, len(cur))
 	for _, p := range cur {

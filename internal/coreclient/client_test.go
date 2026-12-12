@@ -25,6 +25,8 @@ type fakeCoreServer struct {
 	machines             []MachineView
 	docHerdrApp          json.RawMessage
 	docHerdrAppByMachine map[string]json.RawMessage
+	docs                 map[string]DocGetResult // "machine\x00name" -> value+version
+	docSetConflictOnce   bool
 	subs                 []net.Conn
 	sendCount            atomic.Int32
 	runCount             atomic.Int32
@@ -221,18 +223,94 @@ func (s *fakeCoreServer) serveConn(c net.Conn) {
 				On   string `json:"on"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			machine := p.On
+			if machine == "" {
+				machine = "local"
+			}
 			s.mu.Lock()
-			var doc json.RawMessage
-			if p.On != "" && s.docHerdrAppByMachine != nil {
-				doc = s.docHerdrAppByMachine[p.On]
+			if p.Name == "" || p.Name == HerdrAppDocName {
+				var doc json.RawMessage
+				if p.On != "" && s.docHerdrAppByMachine != nil {
+					doc = s.docHerdrAppByMachine[p.On]
+				} else {
+					doc = s.docHerdrApp
+				}
+				s.mu.Unlock()
+				if len(doc) == 0 {
+					doc = json.RawMessage("null")
+				}
+				writeRPCResult(c, req.ID, DocGetResult{Value: doc, Version: 1})
 			} else {
-				doc = s.docHerdrApp
+				ent, ok := s.docs[machine+"\x00"+p.Name]
+				s.mu.Unlock()
+				if !ok || len(ent.Value) == 0 {
+					writeRPCResult(c, req.ID, DocGetResult{Value: json.RawMessage("null"), Version: ent.Version})
+				} else {
+					writeRPCResult(c, req.ID, ent)
+				}
+			}
+		case "doc.set":
+			var p struct {
+				Name    string          `json:"name"`
+				On      string          `json:"on"`
+				Value   json.RawMessage `json:"value"`
+				Version uint64          `json:"version"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			machine := p.On
+			if machine == "" {
+				machine = "local"
+			}
+			key := machine + "\x00" + p.Name
+			s.mu.Lock()
+			if s.docs == nil {
+				s.docs = make(map[string]DocGetResult)
+			}
+			cur := s.docs[key]
+			if s.docSetConflictOnce {
+				s.docSetConflictOnce = false
+				cur.Version++
+				s.docs[key] = cur
+				s.mu.Unlock()
+				writeRPCError(c, req.ID, -32000, "conflict", "conflict")
+				continue
+			}
+			if p.Version != cur.Version {
+				s.mu.Unlock()
+				writeRPCError(c, req.ID, -32000, "conflict", "conflict")
+				continue
+			}
+			nextVer := cur.Version + 1
+			s.docs[key] = DocGetResult{Value: append(json.RawMessage(nil), p.Value...), Version: nextVer}
+			s.mu.Unlock()
+			writeRPCResult(c, req.ID, DocSetResult{Version: nextVer})
+		case "terminal.label":
+			var p struct {
+				Terminal string            `json:"terminal"`
+				Labels   map[string]string `json:"labels"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			s.mu.Lock()
+			term, ok := s.terminals[p.Terminal]
+			if ok {
+				if term.Labels == nil {
+					term.Labels = make(map[string]string)
+				}
+				for k, v := range p.Labels {
+					if v == "" {
+						delete(term.Labels, k)
+					} else {
+						term.Labels[k] = v
+					}
+				}
+				s.terminals[p.Terminal] = term
 			}
 			s.mu.Unlock()
-			if len(doc) == 0 {
-				doc = json.RawMessage("null")
+			if !ok {
+				writeRPCError(c, req.ID, -32000, "not_found", "not_found")
+				continue
 			}
-			writeRPCResult(c, req.ID, DocGetResult{Value: doc, Version: 1})
+			writeRPCResult(c, req.ID, term)
 		case "events.subscribe":
 			s.mu.Lock()
 			var list []Terminal

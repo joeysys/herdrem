@@ -454,10 +454,10 @@ code, pre { font-family: var(--font-mono); }
   overflow: hidden;
 }
 
-/* done-card archive button (approval inbox) */
+/* done-card archive button (approval inbox) — matches .ctx-trigger/.pane-menu 30×30 footprint */
 .mark-read {
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
   flex-shrink: 0;

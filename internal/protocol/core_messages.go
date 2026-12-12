@@ -8,12 +8,13 @@ import "herdrem/internal/coreclient"
 // CoreSessionsSnapshot broadcasts all known Core sessions, source health
 // states, and read-only herdr-app Spaces (type "core_sessions").
 type CoreSessionsSnapshot struct {
-	Type     string                    `json:"type"`
-	Sessions []coreclient.SessionView  `json:"sessions"`
-	Sources  []coreclient.SourceStatus `json:"sources"`
-	Spaces   []coreclient.SpaceInfo    `json:"spaces,omitempty"`
-	Rev      uint64                    `json:"rev,omitempty"`
-	ReqID    string                    `json:"req_id,omitempty"`
+	Type           string                    `json:"type"`
+	Sessions       []coreclient.SessionView  `json:"sessions"`
+	Sources        []coreclient.SourceStatus `json:"sources"`
+	Spaces         []coreclient.SpaceInfo    `json:"spaces,omitempty"`
+	Rev            uint64                    `json:"rev,omitempty"`
+	ReqID          string                    `json:"req_id,omitempty"`
+	CreatedSpaceID string                    `json:"created_space_id,omitempty"`
 }
 
 // CoreSessionDetail returns one refreshed Core session (type "core_session_detail").
@@ -231,4 +232,55 @@ type CoreAttachFocus struct {
 	Type     string `json:"type"`
 	AttachID string `json:"attach_id"`
 	Focused  bool   `json:"focused"`
+}
+
+// --- Core Space management (feature "core-spaces") ---
+// Persists herdrem-managed Spaces in `doc("herdrem-spaces")` and terminal
+// attribution via `herdrem.space` label, keeping `doc("herdr-app")` read-only.
+
+// CoreSpaceCreate creates a herdrem-managed Space on a Core instance/machine.
+type CoreSpaceCreate struct {
+	Type       string `json:"type"`
+	InstanceID string `json:"instance_id,omitempty"`
+	MachineID  string `json:"machine_id,omitempty"`
+	Label      string `json:"label"`
+	Cwd        string `json:"cwd,omitempty"`
+	ReqID      string `json:"req_id,omitempty"`
+}
+
+// CoreSpaceRename renames a herdrem-managed Space (herdr-app Spaces are rejected).
+type CoreSpaceRename struct {
+	Type       string `json:"type"`
+	InstanceID string `json:"instance_id,omitempty"`
+	MachineID  string `json:"machine_id,omitempty"`
+	SpaceID    string `json:"space_id"`
+	Label      string `json:"label"`
+	ReqID      string `json:"req_id,omitempty"`
+}
+
+// CoreSpaceReorder moves a herdrem-managed Space to insert_index within its machine.
+type CoreSpaceReorder struct {
+	Type        string `json:"type"`
+	InstanceID  string `json:"instance_id,omitempty"`
+	MachineID   string `json:"machine_id,omitempty"`
+	SpaceID     string `json:"space_id"`
+	InsertIndex int    `json:"insert_index"`
+	ReqID       string `json:"req_id,omitempty"`
+}
+
+// CoreSpaceDelete deletes an empty herdrem-managed Space.
+type CoreSpaceDelete struct {
+	Type       string `json:"type"`
+	InstanceID string `json:"instance_id,omitempty"`
+	MachineID  string `json:"machine_id,omitempty"`
+	SpaceID    string `json:"space_id"`
+	ReqID      string `json:"req_id,omitempty"`
+}
+
+// CoreSessionMoveSpace updates a Core session's Space attribution via `terminal.label`.
+type CoreSessionMoveSpace struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	SpaceID   string `json:"space_id"`
+	ReqID     string `json:"req_id,omitempty"`
 }

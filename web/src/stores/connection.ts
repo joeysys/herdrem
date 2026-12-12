@@ -9,6 +9,7 @@ import { safeStorage } from '../utils/storage';
 import { applyServerMessage, noteDisconnect, syncApprovalNotes } from './sendAck';
 import { notePendingDisconnect } from './pendingOps';
 import { extractRelayCredentials, sessionTokenFor, saveSessionToken } from '../utils/relay';
+import { normalizeAgentName } from '../utils/agentName';
 
 export const useConnectionStore = defineStore('connection', () => {
   const status = ref<'disconnected' | 'connecting' | 'connected'>('disconnected');
@@ -509,9 +510,16 @@ export const useAgentsStore = defineStore('agents', () => {
       }
       if (typeFilter.value !== 'all' && agentTypeName(a) !== typeFilter.value) return false;
       if (q) {
-        const hay = [a.project, displayAgent(a), a.pane_id, a.host, a.workspace_label].map((s) =>
-          (s || '').toLowerCase(),
-        );
+        const hay = [
+          a.project,
+          displayAgent(a),
+          a.pane_id,
+          a.name,
+          a.label,
+          a.tab_label,
+          a.host,
+          a.workspace_label,
+        ].map((s) => (s || '').toLowerCase());
         if (!hay.some((s) => s.includes(q))) return false;
       }
       return true;
@@ -597,7 +605,7 @@ export function paneKind(a: Pane): 'agent' | 'shell' {
 }
 
 export function displayAgent(a: Pane): string {
-  return String(a.display_agent || a.agent || '').trim();
+  return normalizeAgentName(String(a.display_agent || a.agent || ''));
 }
 
 /** agentTypeName returns the name used by the type filter.

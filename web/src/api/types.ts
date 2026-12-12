@@ -20,6 +20,7 @@ export interface Pane {
   option_labels?: string[] // approval display labels
   prompt_id?: string // prompt-guard: sha256 of the visible screen when the menu was parsed
   tab_id?: string
+  name?: string
   label?: string
   tab_label?: string
   /** herdr workspace number. Absent when this relay did not report an order. */
@@ -808,6 +809,7 @@ export interface CoreSession {
   name?: string
   title?: string
   cwd?: string
+  branch?: string
   argv?: string[]
   template?: string
   labels?: Record<string, string>
@@ -825,6 +827,7 @@ export interface CoreSession {
   foreground_name?: string
   space_id?: string
   space_label?: string
+  space_source?: 'app' | 'herdrem' | string
   tab_id?: string
   tab_label?: string
   created_ms: number
@@ -843,6 +846,8 @@ export interface CoreSourceStatus {
   health: 'ready' | 'connecting' | 'offline' | 'incompatible'
   detail?: string
   machines?: CoreMachineView[]
+  can_manage_spaces?: boolean
+  can_label?: boolean
 }
 
 export interface CoreSpaceTabInfo {
@@ -855,6 +860,9 @@ export interface CoreSpaceInfo {
   machine_id: string
   id: string
   label: string
+  source?: 'app' | 'herdrem' | string
+  cwd?: string
+  order?: number
   tabs?: CoreSpaceTabInfo[]
 }
 
@@ -865,6 +873,7 @@ export interface CoreSessionsSnapshot {
   spaces?: CoreSpaceInfo[]
   rev?: number
   req_id?: string
+  created_space_id?: string
 }
 
 export interface CoreSessionDetail {
@@ -1066,6 +1075,48 @@ export interface CoreAttachFocusReq {
   focused: boolean
 }
 
+export interface CoreSpaceCreateReq {
+  type: 'core_space_create'
+  instance_id?: string
+  machine_id?: string
+  label: string
+  cwd?: string
+  req_id?: string
+}
+
+export interface CoreSpaceRenameReq {
+  type: 'core_space_rename'
+  instance_id?: string
+  machine_id?: string
+  space_id: string
+  label: string
+  req_id?: string
+}
+
+export interface CoreSpaceReorderReq {
+  type: 'core_space_reorder'
+  instance_id?: string
+  machine_id?: string
+  space_id: string
+  insert_index: number
+  req_id?: string
+}
+
+export interface CoreSpaceDeleteReq {
+  type: 'core_space_delete'
+  instance_id?: string
+  machine_id?: string
+  space_id: string
+  req_id?: string
+}
+
+export interface CoreSessionMoveSpaceReq {
+  type: 'core_session_move_space'
+  session_id: string
+  space_id: string
+  req_id?: string
+}
+
 export type ClientMessage =
   | GitStatusReq
   | GitStageReq
@@ -1117,3 +1168,8 @@ export type ClientMessage =
   | CoreAttachInputReq
   | CoreAttachResizeReq
   | CoreAttachFocusReq
+  | CoreSpaceCreateReq
+  | CoreSpaceRenameReq
+  | CoreSpaceReorderReq
+  | CoreSpaceDeleteReq
+  | CoreSessionMoveSpaceReq

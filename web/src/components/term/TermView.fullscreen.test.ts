@@ -6,6 +6,7 @@ import TermView from './TermView.vue'
 import { useAgentsStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
 import { useTheme } from '../../composables/useTheme'
+import { useLayoutMode } from '../../composables/useLayoutMode'
 
 vi.mock('../../api/ws', () => ({
   ws: {
@@ -231,6 +232,25 @@ describe('TermView fullscreen', () => {
       useTheme().setTheme('dark')
       useTerminalStore().toggleFullscreen(false)
       globalThis.ResizeObserver = origRO
+    }
+  })
+
+  it('hides Open settings in desktop mode and shows it in mobile mode', async () => {
+    const layout = useLayoutMode()
+    try {
+      layout.setPreference('desktop')
+      const w = mountView()
+      await nextTick()
+      expect(w.find('button[aria-label="Open settings"]').exists()).toBe(false)
+      await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
+      await nextTick()
+      expect(w.find('.head-menu button[aria-label="Open settings"]').exists()).toBe(false)
+
+      layout.setPreference('mobile')
+      await nextTick()
+      expect(w.find('.head-menu button[aria-label="Open settings"]').exists()).toBe(true)
+    } finally {
+      layout.setPreference('auto')
     }
   })
 })

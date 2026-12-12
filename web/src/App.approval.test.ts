@@ -102,6 +102,9 @@ describe('approval inbox cards', () => {
     const card = cardByPaneId(wrapper, 'p2');
     const btn = card.find('button[aria-label="Mark as read"]');
     expect(btn.exists()).toBe(true);
+    // Mark-read replaces the overflow menu button so the card does not grow taller.
+    expect(card.find('.ctx-trigger').exists()).toBe(false);
+    expect(cardByPaneId(wrapper, 'p1').find('.ctx-trigger').exists()).toBe(true);
     await btn.trigger('click');
     await flush();
 

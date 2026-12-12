@@ -49,6 +49,15 @@ var ErrUncertainOutcome = errors.New("herdr-core outcome uncertain")
 // read-only observe attach stream.
 var ErrObserveOnly = errors.New("herdr-core attach stream is observe-only")
 
+// Space management sentinel errors mapped cleanly to WS error keys by Service.
+var (
+	ErrSpaceReadOnly    = errors.New("herdr-app spaces are read-only in herdrem")
+	ErrSpaceNotEmpty    = errors.New("space is not empty; move or finish its sessions first")
+	ErrSpaceNotFound    = errors.New("space not found")
+	ErrSpaceInvalid     = errors.New("invalid space parameters")
+	ErrSpaceUnsupported = errors.New("core instance does not support space management")
+)
+
 // Frame kinds for herdr-core framed mode (Core 0.1.21 schema/README.md).
 const (
 	FrameData           uint8 = 0
@@ -331,6 +340,11 @@ type DocGetResult struct {
 	Version uint64          `json:"version"`
 }
 
+// DocSetResult matches `doc.set`.
+type DocSetResult struct {
+	Version uint64 `json:"version"`
+}
+
 // ProbeResult summarizes a diagnostic handshake against one Core instance.
 type ProbeResult struct {
 	InstanceID     string
@@ -346,14 +360,16 @@ type ProbeResult struct {
 // SourceStatus is the runtime health summary reported to the PWA for one Core
 // backend instance.
 type SourceStatus struct {
-	InstanceID string        `json:"instance_id"`
-	CoreID     string        `json:"core_id,omitempty"`
-	CoreName   string        `json:"core_name,omitempty"`
-	Version    string        `json:"version,omitempty"`
-	Generation int           `json:"generation,omitempty"`
-	Health     SourceHealth  `json:"health"` // ready | connecting | offline | incompatible
-	Detail     string        `json:"detail,omitempty"`
-	Machines   []MachineView `json:"machines,omitempty"`
+	InstanceID      string        `json:"instance_id"`
+	CoreID          string        `json:"core_id,omitempty"`
+	CoreName        string        `json:"core_name,omitempty"`
+	Version         string        `json:"version,omitempty"`
+	Generation      int           `json:"generation,omitempty"`
+	Health          SourceHealth  `json:"health"` // ready | connecting | offline | incompatible
+	Detail          string        `json:"detail,omitempty"`
+	Machines        []MachineView `json:"machines,omitempty"`
+	CanManageSpaces bool          `json:"can_manage_spaces,omitempty"`
+	CanLabel        bool          `json:"can_label,omitempty"`
 }
 
 // SpaceTabInfo describes a herdr-app tab inside a Space (read-only).
@@ -362,12 +378,17 @@ type SpaceTabInfo struct {
 	Label string `json:"label,omitempty"`
 }
 
-// SpaceInfo describes a herdr-app Space (read-only from doc.get("herdr-app")).
+// SpaceInfo describes a Space on a Core instance/machine, either read-only from
+// `doc("herdr-app")` (Source="app") or managed by herdrem in `doc("herdrem-spaces")`
+// (Source="herdrem").
 type SpaceInfo struct {
 	InstanceID string         `json:"instance_id"`
 	MachineID  string         `json:"machine_id"`
 	ID         string         `json:"id"`
 	Label      string         `json:"label"`
+	Source     string         `json:"source,omitempty"` // "app" | "herdrem"
+	Cwd        string         `json:"cwd,omitempty"`
+	Order      *int           `json:"order,omitempty"`
 	Tabs       []SpaceTabInfo `json:"tabs,omitempty"`
 }
 
@@ -396,6 +417,7 @@ type SessionView struct {
 	Name           string              `json:"name,omitempty"`
 	Title          string              `json:"title,omitempty"`
 	Cwd            string              `json:"cwd,omitempty"`
+	Branch         string              `json:"branch,omitempty"`
 	Argv           []string            `json:"argv,omitempty"`
 	Template       string              `json:"template,omitempty"`
 	Labels         map[string]string   `json:"labels,omitempty"`
@@ -413,6 +435,7 @@ type SessionView struct {
 	ForegroundName string              `json:"foreground_name,omitempty"`
 	SpaceID        string              `json:"space_id,omitempty"`
 	SpaceLabel     string              `json:"space_label,omitempty"`
+	SpaceSource    string              `json:"space_source,omitempty"` // "app" | "herdrem" | ""
 	TabID          string              `json:"tab_id,omitempty"`
 	TabLabel       string              `json:"tab_label,omitempty"`
 	CreatedMS      uint64              `json:"created_ms"`

@@ -5,14 +5,30 @@ import {
   coreCwdBase,
   coreSessionTitle,
   formatCorePlainText,
+  loadCoreViewMode,
+  saveCoreViewMode,
   useCoreSessionsStore,
+  type CoreViewMode,
 } from '../../stores/coreSessions'
 import { useConnectionStore } from '../../stores/connection'
+import { useFilesStore } from '../../stores/files'
+import { useTerminalStore } from '../../stores/terminal'
+import { useTodoStore } from '../../stores/todo'
+import { createCoreTerminalTransport } from '../../composables/coreTerminalTransport'
+import { useLayoutMode } from '../../composables/useLayoutMode'
+import { useTermZoom } from '../../composables/useTermZoom'
+import { isShortcutActive, isTextInput, register, shortcutChord, shortcutVersion } from '../../composables/useShortcuts'
+import { MAX_HITS } from '../../utils/domHighlight'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
+import AnsiStream from '../term/AnsiStream.vue'
 import CoreLiveTerminal from '../term/CoreLiveTerminal.vue'
-import type { CoreApprovalOption, CoreSession } from '../../api/types'
-
-type CoreViewMode = 'text' | 'observe' | 'interactive'
+import FindBar from '../common/FindBar.vue'
+import HistoryPanel from '../term/HistoryPanel.vue'
+import ShellKeys from '../term/ShellKeys.vue'
+import TermIcon from '../term/TermIcon.vue'
+import TermInput from '../term/TermInput.vue'
+import TodoPanel from '../todo/TodoPanel.vue'
+import type { CoreSession, TodoBinding } from '../../api/types'
 
 const props = defineProps<{
   sessionId: string
@@ -22,20 +38,46 @@ const emit = defineEmits<{
   back: []
   openFiles: [session: CoreSession]
   openGit: [session: CoreSession]
+  editCommands: [section: 'shell_cmds' | 'skills' | 'agent_cmds']
+  openSettings: []
 }>()
 
 const coreStore = useCoreSessionsStore()
 const conn = useConnectionStore()
+const files = useFilesStore()
+const term = useTerminalStore()
+const todo = useTodoStore()
+const { isDesktop } = useLayoutMode()
 
+const rootEl = ref<HTMLElement | null>(null)
 const scrollEl = ref<HTMLElement | null>(null)
+const activeZoomEl = ref<HTMLElement | null>(null)
+const zoom = useTermZoom(activeZoomEl)
 const liveTermRef = ref<InstanceType<typeof CoreLiveTerminal> | null>(null)
-const draft = ref('')
-const secretValue = ref('')
-const capturedSecretTail = ref('')
+const textAnsiRef = ref<InstanceType<typeof AnsiStream> | null>(null)
+const searchRef = ref<InstanceType<typeof FindBar> | null>(null)
+
+const preferredViewMode = ref<CoreViewMode>(loadCoreViewMode())
 const viewMode = ref<CoreViewMode>('text')
 const liveScreenText = ref('')
 const liveBracketedPaste = ref(false)
+const showHistory = ref(false)
+const showTodo = ref(false)
+const showMenu = ref(false)
+
+// --- output search (shared across Observe / Live / Text modes) ---
+const SEARCH_LINES = 3000
+const searchOpen = ref(false)
+const searchQuery = ref('')
+const appliedQuery = ref('')
+const hitCount = ref(0)
+const hitIndex = ref(0)
+let deepLoadedFor = ''
+let pendingJump = false
+let searchDebounce: ReturnType<typeof setTimeout> | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let boundZoomEl: HTMLElement | null = null
+let offShortcuts: Array<() => void> = []
 
 const session = computed<CoreSession | null>(
   () => coreStore.sessions.find((s) => s.session_id === props.sessionId) || null,
@@ -52,15 +94,10 @@ const stateMeta = computed(() =>
 )
 const isFinished = computed(() => session.value?.terminal_state === 'finished')
 const isRemoved = computed(() => coreStore.hasSnapshot && !session.value)
-const inputUnavailable = computed(() => !session.value || isFinished.value)
 const isBlocked = computed(() => !isFinished.value && session.value?.agent_state === 'blocked')
-const sending = computed(() => coreStore.isSending(props.sessionId))
-const note = computed(() => coreStore.sendNote(props.sessionId))
 const verifiedApproval = computed(() =>
   conn.hasFeature('core-approval') && isBlocked.value ? coreStore.getApproval(props.sessionId) : null,
 )
-const approving = computed(() => coreStore.isApproving(props.sessionId))
-const approvalNote = computed(() => coreStore.approvalNote(props.sessionId))
 const attachState = computed(() => coreStore.getAttach(props.sessionId))
 const isLiveInteractiveOpen = computed(
   () => viewMode.value === 'interactive' && attachState.value?.status === 'open',
@@ -76,6 +113,18 @@ const canOpenGit = computed(
   () => !!session.value?.capabilities.git && !!session.value?.cwd && conn.hasFeature('git-diff'),
 )
 
+const todoBinding = computed<TodoBinding>(() => {
+  const s = session.value
+  const label = s?.space_label || (s ? coreCwdBase(s) : '') || s?.native_address || 'default'
+  return {
+    host: s?.file_host || s?.machine_id || 'local',
+    workspace_id: s?.space_id || (s?.cwd ? `core:${s.cwd}` : s?.session_id || 'default'),
+    workspace_label: label,
+  }
+})
+const hasTodo = computed(() => todo.hasItems(todoBinding.value))
+const zoomed = computed(() => zoom.percent.value !== 100)
+
 const activeScreenSource = computed(() => {
   if (viewMode.value !== 'text' && liveScreenText.value) return liveScreenText.value
   return contentEntry.value?.text || ''
@@ -89,7 +138,6 @@ const secretPromptLine = computed(() => {
 })
 
 const passwordPromptDetected = computed(() => secretPromptLine.value !== '')
-const canSendSecretInline = computed(() => isLiveInteractiveOpen.value && passwordPromptDetected.value)
 
 const readModeLabel = computed(() => {
   if (!contentEntry.value) return ''
@@ -98,76 +146,182 @@ const readModeLabel = computed(() => {
   return `${how} · ${comp}`
 })
 
-const QUICK_KEYS = [
-  { label: 'Enter', key: 'enter' },
-  { label: 'Esc', key: 'esc' },
-  { label: 'Tab', key: 'tab' },
-  { label: '↑', key: 'up' },
-  { label: '↓', key: 'down' },
-  { label: '←', key: 'left' },
-  { label: '→', key: 'right' },
-  { label: 'Ctrl+C', key: 'ctrl+c', danger: true },
-] as const
+const coreTransport = createCoreTerminalTransport({
+  sessionId: () => props.sessionId,
+  isLiveInteractiveOpen: () => isLiveInteractiveOpen.value,
+  liveScreenText: () => activeScreenSource.value,
+  liveBracketedPaste: () => liveBracketedPaste.value,
+  sendLiveKey: (key) => Boolean(liveTermRef.value?.sendKeyName(key)),
+})
+
+const isAgentMode = computed(() => coreTransport.meta.value.kind === 'agent')
+
+function liveChord(id: string, name: string) {
+  void shortcutVersion.value
+  if (!isShortcutActive(id)) return name
+  const chord = shortcutChord(id)
+  return chord ? `${name} (${chord})` : name
+}
+const fileTitle = computed(() => liveChord('term.files', 'Files'))
+const diffTitle = computed(() => liveChord('term.diff', conn.hasFeature('git-commit') ? 'Git status' : 'Diff'))
+const todoTitle = computed(() => liveChord('term.todo', 'Todo'))
+const searchTitle = computed(() => liveChord('term.find', 'Search output'))
+const historyTitle = computed(() => liveChord('term.history', 'Input history'))
+
+function resolveInitialViewMode(): CoreViewMode {
+  return canAttach.value ? preferredViewMode.value : 'text'
+}
+
+function syncZoomBinding() {
+  const next = viewMode.value === 'text' ? scrollEl.value : (liveTermRef.value?.getViewportEl?.() ?? null)
+  if (next === boundZoomEl) return
+  if (boundZoomEl) zoom.unbind(boundZoomEl)
+  boundZoomEl = next
+  activeZoomEl.value = next
+  if (next) zoom.bind(next)
+}
+
+function toggleZoom() {
+  zoom.setZoom(zoomed.value ? 1 : 1.5)
+}
+
+function onToggleFullscreen() {
+  term.toggleFullscreen()
+}
+
+function setActiveSearchHit(index: number, scroll = false) {
+  if (viewMode.value === 'text') textAnsiRef.value?.setActiveHit(index, scroll)
+  else liveTermRef.value?.setActiveHit?.(index, scroll)
+}
+
+watch(searchQuery, (q) => {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  if (!q) {
+    appliedQuery.value = ''
+    hitCount.value = 0
+    return
+  }
+  searchDebounce = setTimeout(() => {
+    pendingJump = true
+    appliedQuery.value = q
+  }, 120)
+})
+
+function openSearch() {
+  if (searchOpen.value) {
+    searchRef.value?.focus()
+    return
+  }
+  searchOpen.value = true
+  pendingJump = true
+  if (viewMode.value === 'text' && deepLoadedFor !== props.sessionId && session.value) {
+    deepLoadedFor = props.sessionId
+    coreStore.requestRead(props.sessionId, SEARCH_LINES)
+  }
+  void nextTick(() => searchRef.value?.focus())
+}
+
+function closeSearch() {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  searchOpen.value = false
+  searchQuery.value = ''
+  appliedQuery.value = ''
+  hitCount.value = 0
+  hitIndex.value = 0
+  pendingJump = false
+}
+
+function onHits(n: number) {
+  hitCount.value = n
+  if (!n) {
+    hitIndex.value = 0
+    return
+  }
+  if (pendingJump) {
+    pendingJump = false
+    hitIndex.value = n - 1
+    setActiveSearchHit(hitIndex.value, true)
+  } else {
+    hitIndex.value = Math.min(hitIndex.value, n - 1)
+  }
+}
+
+function stepHit(delta: number) {
+  const n = hitCount.value
+  if (!n) return
+  hitIndex.value = (hitIndex.value + delta + n) % n
+  setActiveSearchHit(hitIndex.value, true)
+}
+
+function toggleTodo() {
+  showHistory.value = false
+  showTodo.value = !showTodo.value
+}
+
+function onTodoFill(text: string) {
+  coreTransport.requestFill(text)
+  showTodo.value = false
+}
+
+function closeMenu() {
+  showMenu.value = false
+}
+
+function onCloseTodoPanel() {
+  showTodo.value = false
+}
+
+function termFindOk(): boolean {
+  if (files.preview) return false
+  const active = document.activeElement
+  return !active || active === document.body || !!rootEl.value?.contains(active)
+}
+
+function bindCoreShortcuts() {
+  const add = (def: Parameters<typeof register>[0]) => offShortcuts.push(register(def))
+  add({ id: 'term.find', label: 'Search output', scope: 'global', key: 'f', mod: true, browserTab: 'blocked', blockedNote: 'In a normal browser tab, Ctrl/⌘+F is the browser find. Use the ⌕ search button', when: termFindOk, run: () => openSearch() })
+  add({ id: 'term.history', label: 'Input history', scope: 'terminal', key: 'r', mod: true, browserTab: 'blocked', blockedNote: 'In a normal browser tab, Ctrl/⌘+R reloads the page. Use the history button', when: () => termFindOk() && !isTextInput(document.activeElement) && !isFinished.value, run: () => openHistory() })
+  add({ id: 'term.files', label: 'File tree', scope: 'terminal', key: 'e', when: () => canOpenFiles.value && !!session.value, run: () => { if (session.value) emit('openFiles', session.value) } })
+  add({ id: 'term.diff', label: 'Git Diff', scope: 'terminal', key: 'g', when: () => canOpenGit.value && !!session.value, run: () => { if (session.value) emit('openGit', session.value) } })
+  add({ id: 'term.todo', label: 'Todo', scope: 'terminal', key: 't', run: () => toggleTodo() })
+}
 
 watch(
   () => props.sessionId,
   (id) => {
-    draft.value = coreStore.getDraft(id)
-    secretValue.value = ''
-    capturedSecretTail.value = ''
     liveScreenText.value = ''
     liveBracketedPaste.value = false
-    viewMode.value = 'text'
+    showHistory.value = false
+    showTodo.value = false
+    showMenu.value = false
+    deepLoadedFor = ''
+    closeSearch()
+    viewMode.value = resolveInitialViewMode()
     coreStore.openSession(id)
   },
   { immediate: true },
 )
 
-watch(secretPromptLine, (line, prev) => {
-  if (line === prev) return
-  if (prev) secretValue.value = ''
-  capturedSecretTail.value = line
-}, { immediate: true })
-
 watch(viewMode, (mode) => {
   if (mode !== 'interactive') {
-    secretValue.value = ''
     liveBracketedPaste.value = false
   }
-})
-
-watch(() => conn.status, (s) => {
-  if (s === 'disconnected') secretValue.value = ''
-})
-
-watch(isLiveInteractiveOpen, (open) => {
-  if (!open) secretValue.value = ''
-})
-
-function onVisibilityChange() {
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-    secretValue.value = ''
+  if (mode === 'text') {
+    liveScreenText.value = ''
   }
-}
-
-// Keep draft purely local in the store (never sent remotely while editing).
-watch(draft, (val) => {
-  if (props.sessionId) coreStore.setDraft(props.sessionId, val)
+  void nextTick(syncZoomBinding)
 })
 
-// Keep local draft synced if cleared after ack or relay switch.
-watch(
-  () => coreStore.getDraft(props.sessionId),
-  (stored) => {
-    if (stored !== draft.value) draft.value = stored
-  },
-)
-
-// Auto-refresh screen when turn or status changes.
+// Auto-refresh screen and sync attach availability when turn or status changes.
 watch(
   () => [session.value?.turn, session.value?.agent_state, session.value?.terminal_state, canAttach.value],
-  () => {
-    if (!canAttach.value && viewMode.value !== 'text') viewMode.value = 'text'
+  ([, , , attachable], prev) => {
+    const wasAttachable = prev?.[3]
+    if (!attachable && viewMode.value !== 'text') {
+      viewMode.value = 'text'
+    } else if (attachable && !wasAttachable && viewMode.value === 'text' && preferredViewMode.value !== 'text') {
+      viewMode.value = preferredViewMode.value
+    }
     if (session.value) coreStore.requestRead(props.sessionId)
   },
 )
@@ -185,9 +339,10 @@ watch(formattedText, async () => {
 })
 
 onMounted(() => {
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onVisibilityChange)
-  }
+  syncZoomBinding()
+  bindCoreShortcuts()
+  document.addEventListener('click', closeMenu)
+  document.addEventListener('close-todo-panel', onCloseTodoPanel)
   pollTimer = setInterval(() => {
     if (props.sessionId && session.value && !isFinished.value && conn.status === 'connected') {
       // While attached, still poll occasionally if blocked so verified approval
@@ -200,18 +355,25 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('visibilitychange', onVisibilityChange)
-  }
-  secretValue.value = ''
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  if (searchDebounce) clearTimeout(searchDebounce)
+  if (boundZoomEl) {
+    zoom.unbind(boundZoomEl)
+    boundZoomEl = null
+  }
+  document.removeEventListener('click', closeMenu)
+  document.removeEventListener('close-todo-panel', onCloseTodoPanel)
+  offShortcuts.forEach((fn) => fn())
+  offShortcuts = []
 })
 
 function setViewMode(mode: CoreViewMode) {
   if (mode !== 'text' && !canAttach.value) return
+  preferredViewMode.value = mode
+  saveCoreViewMode(mode)
   viewMode.value = mode
   if (mode === 'text') {
     coreStore.requestRead(props.sessionId)
@@ -229,65 +391,28 @@ function onLiveScreenChange(payload: {
   liveBracketedPaste.value = payload.bracketedPaste
 }
 
-function approveOption(opt: CoreApprovalOption) {
-  if (!verifiedApproval.value || approving.value) return
-  coreStore.approveSession(props.sessionId, verifiedApproval.value.prompt_id, opt.index)
-}
-
-function prefillDraft() {
-  if (!isLiveInteractiveOpen.value || !draft.value) return
-  coreStore.sendAttachPrefill(props.sessionId, draft.value, { paste: liveBracketedPaste.value, submit: false })
-}
-
-function submitSecret() {
-  if (!canSendSecretInline.value || !secretValue.value) return
-  const tail = capturedSecretTail.value || secretPromptLine.value
-  if (!tail) return
-  const pw = secretValue.value
-  secretValue.value = ''
-  coreStore.sendAttachSecret(props.sessionId, pw, tail)
-}
-
-function cancelSecret() {
-  secretValue.value = ''
-  pressKey('ctrl+c')
-}
-
 function refresh() {
   if (!session.value) return
+  if (viewMode.value !== 'text') {
+    liveTermRef.value?.reconnect?.()
+  }
   coreStore.requestRead(props.sessionId, 500)
 }
 
-function submitDraft(force = false) {
-  if (inputUnavailable.value || sending.value) return
-  if (!draft.value) {
-    // Empty input + Enter sends bare Enter key via terminal.keys (or live attach).
-    pressKey('enter')
-    return
-  }
-  coreStore.sendDraft(props.sessionId, draft.value, force)
+function openHistory() {
+  if (coreTransport.meta.value.readonly) return
+  showTodo.value = false
+  showHistory.value = true
 }
 
-function onTextareaKeydown(e: KeyboardEvent) {
-  if (e.isComposing || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return
-  if (e.key === 'Enter') {
-    e.preventDefault()
-    if (e.repeat) return
-    submitDraft(false)
-  }
-}
-
-function pressKey(key: string) {
-  if (inputUnavailable.value) return
-  if (isLiveInteractiveOpen.value && liveTermRef.value?.sendKeyName(key)) {
-    return
-  }
-  coreStore.sendKeys(props.sessionId, [key])
+function pickHistory(cmd: string) {
+  showHistory.value = false
+  coreTransport.requestFill(cmd, 'replace')
 }
 </script>
 
 <template>
-  <section class="core-view" aria-label="Core session">
+  <section ref="rootEl" class="core-view" :class="{ fullscreen: term.fullscreen }" aria-label="Core session">
     <header class="term-head core-head">
       <button type="button" class="icon-btn" aria-label="Back to list" title="Back" @click="emit('back')">‹</button>
       <div class="core-head-main">
@@ -305,65 +430,206 @@ function pressKey(key: string) {
           <span v-else-if="session && coreCwdBase(session)" class="cwd-tag" :title="session.cwd">
             {{ coreCwdBase(session) }}
           </span>
-          <span v-if="readModeLabel" class="read-mode-tag">{{ readModeLabel }}</span>
+          <span v-if="session?.branch" class="branch-tag">⎇ {{ session.branch }}</span>
+          <span v-if="viewMode === 'text' && readModeLabel" class="read-mode-tag">{{ readModeLabel }}</span>
         </div>
       </div>
-      <div class="core-head-actions">
-        <div
-          v-if="canAttach"
-          class="core-mode-switch"
-          role="group"
-          aria-label="Core terminal view mode"
+
+      <button
+        v-if="zoomed"
+        type="button"
+        class="zoom-chip"
+        :aria-label="`Zoom ${zoom.percent.value}%, reset to 100%`"
+        title="Reset zoom to 100%"
+        @click="zoom.setZoom(1)"
+      >{{ zoom.percent.value }}%</button>
+
+      <div
+        v-if="canAttach"
+        class="core-mode-switch"
+        role="group"
+        aria-label="Core terminal view mode"
+      >
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: viewMode === 'observe' }"
+          :aria-pressed="viewMode === 'observe'"
+          @click="setViewMode('observe')"
         >
-          <button
-            type="button"
-            class="mode-btn"
-            :class="{ active: viewMode === 'text' }"
-            :aria-pressed="viewMode === 'text'"
-            @click="setViewMode('text')"
-          >
-            Text
-          </button>
-          <button
-            type="button"
-            class="mode-btn"
-            :class="{ active: viewMode === 'observe' }"
-            :aria-pressed="viewMode === 'observe'"
-            @click="setViewMode('observe')"
-          >
-            Observe
-          </button>
-          <button
-            type="button"
-            class="mode-btn"
-            :class="{ active: viewMode === 'interactive' }"
-            :aria-pressed="viewMode === 'interactive'"
-            @click="setViewMode('interactive')"
-          >
-            Live
-          </button>
-        </div>
+          Observe
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: viewMode === 'interactive' }"
+          :aria-pressed="viewMode === 'interactive'"
+          @click="setViewMode('interactive')"
+        >
+          Live
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: viewMode === 'text' }"
+          :aria-pressed="viewMode === 'text'"
+          @click="setViewMode('text')"
+        >
+          Text
+        </button>
+      </div>
+
+      <!-- Desktop / wide: show all action icons inline (aligned with TermView) -->
+      <div class="head-actions desktop-only">
         <button
           v-if="canOpenFiles && session"
           type="button"
           class="icon-btn"
           aria-label="Browse files"
-          title="Files"
-          @click="emit('openFiles', session)"
-        >
-          📁
-        </button>
+          :title="fileTitle"
+          @click.stop="emit('openFiles', session)"
+        ><TermIcon name="files" /></button>
         <button
           v-if="canOpenGit && session"
           type="button"
           class="icon-btn"
           aria-label="Git diff"
-          title="Git"
-          @click="emit('openGit', session)"
-        >
-          ⎇
-        </button>
-        <button type="button" class="icon-btn" aria-label="Refresh output" title="Refresh" :disabled="!session" @click="refresh">↻</button>
+          :title="diffTitle"
+          @click.stop="emit('openGit', session)"
+        ><TermIcon name="diff" /></button>
+        <button
+          type="button"
+          class="icon-btn"
+          :class="{ active: hasTodo }"
+          aria-label="Todo notes"
+          :title="todoTitle"
+          @click="toggleTodo"
+        ><TermIcon name="todo" /></button>
+        <button
+          type="button"
+          class="icon-btn"
+          :class="{ active: searchOpen }"
+          aria-label="Search output"
+          :title="searchTitle"
+          :aria-pressed="searchOpen"
+          @click="searchOpen ? closeSearch() : openSearch()"
+        ><TermIcon name="search" /></button>
+        <button
+          type="button"
+          class="icon-btn"
+          :class="{ active: showHistory }"
+          aria-label="Input history"
+          :title="historyTitle"
+          :aria-pressed="showHistory"
+          :disabled="!session || isFinished"
+          @click="showHistory ? (showHistory = false) : openHistory()"
+        ><TermIcon name="history" /></button>
+        <button
+          type="button"
+          class="icon-btn"
+          :class="{ active: term.fullscreen }"
+          aria-label="Toggle fullscreen"
+          title="Fullscreen"
+          :aria-pressed="term.fullscreen"
+          @click="onToggleFullscreen"
+        ><TermIcon name="fullscreen" /></button>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Refresh output"
+          title="Refresh"
+          :disabled="!session"
+          @click="refresh"
+        ><TermIcon name="refresh" /></button>
+        <button
+          v-if="!isDesktop"
+          type="button"
+          class="icon-btn"
+          aria-label="Open settings"
+          title="Settings"
+          @click="emit('openSettings')"
+        ><TermIcon name="settings" /></button>
+      </div>
+
+      <!-- Mobile: collapse into dropdown menu (aligned with TermView) -->
+      <div class="head-actions mobile-only">
+        <button
+          type="button"
+          class="icon-btn"
+          :class="{ active: showMenu }"
+          aria-label="More actions"
+          title="More"
+          aria-haspopup="menu"
+          :aria-expanded="showMenu"
+          @click.stop="showMenu = !showMenu"
+        ><TermIcon name="more" /></button>
+        <div v-if="showMenu" class="head-menu" role="menu" aria-label="Terminal actions" @click.stop>
+          <button
+            v-if="canOpenFiles && session"
+            type="button"
+            role="menuitem"
+            aria-label="Browse files"
+            @click.stop="emit('openFiles', session); showMenu = false"
+          ><TermIcon name="files" />Files</button>
+          <button
+            v-if="canOpenGit && session"
+            type="button"
+            role="menuitem"
+            aria-label="Git diff"
+            @click.stop="emit('openGit', session); showMenu = false"
+          ><TermIcon name="diff" />Diff</button>
+          <button
+            type="button"
+            role="menuitem"
+            aria-label="Todo notes"
+            :class="{ active: hasTodo }"
+            @click="toggleTodo(); showMenu = false"
+          ><TermIcon name="todo" />Todo</button>
+          <button
+            type="button"
+            role="menuitem"
+            aria-label="Search output"
+            :class="{ active: searchOpen }"
+            @click="searchOpen ? closeSearch() : openSearch(); showMenu = false"
+          ><TermIcon name="search" />Search</button>
+          <button
+            type="button"
+            role="menuitem"
+            aria-label="Input history"
+            :class="{ active: showHistory }"
+            :disabled="!session || isFinished"
+            @click="showHistory ? (showHistory = false) : openHistory(); showMenu = false"
+          ><TermIcon name="history" />History</button>
+          <button
+            type="button"
+            role="menuitem"
+            :aria-label="`Toggle zoom (now ${zoom.percent.value}%)`"
+            :class="{ active: zoomed }"
+            @click="toggleZoom(); showMenu = false"
+          ><TermIcon name="zoom" />Zoom<span class="menu-val">{{ zoom.percent.value }}%</span></button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-label="Toggle fullscreen"
+            :class="{ active: term.fullscreen }"
+            :aria-checked="term.fullscreen"
+            @click="onToggleFullscreen(); showMenu = false"
+          ><TermIcon name="fullscreen" />Fullscreen</button>
+          <button
+            type="button"
+            role="menuitem"
+            aria-label="Refresh output"
+            :disabled="!session"
+            @click="refresh(); showMenu = false"
+          ><TermIcon name="refresh" />Refresh</button>
+          <button
+            v-if="!isDesktop"
+            type="button"
+            role="menuitem"
+            aria-label="Open settings"
+            @click="emit('openSettings'); showMenu = false"
+          ><TermIcon name="settings" />Settings</button>
+        </div>
       </div>
     </header>
 
@@ -376,48 +642,34 @@ function pressKey(key: string) {
       <strong>Agent blocked: action required</strong>
       <span v-if="session?.raw_status?.msg"> — {{ session.raw_status.msg }}</span>
       <span v-if="!verifiedApproval" class="banner-hint">Use the keys below or send a reply to continue in this terminal.</span>
-      <div v-if="verifiedApproval" class="core-approve-bar" role="group" aria-label="Verified Core quick approval">
-        <span class="qa-verified-badge" title="Server re-verifies visible screen fingerprint before sending">Verified</span>
-        <button
-          v-for="opt in verifiedApproval.options"
-          :key="`${verifiedApproval.prompt_id}:${opt.index}`"
-          type="button"
-          class="core-appr-btn"
-          :class="[opt.tone, { sticky: opt.sticky }]"
-          :title="opt.full"
-          :disabled="approving"
-          @click="approveOption(opt)"
-        >
-          {{ opt.label }}
-        </button>
-      </div>
-      <p v-if="approvalNote" class="core-approve-note" role="status">{{ approvalNote }}</p>
     </div>
 
     <div v-if="isFinished" class="core-banner info" role="status">
       Terminal process exited
-      <span v-if="session?.exit_code !== undefined && session?.exit_code !== null">(exit code {{ session.exit_code }})</span>
-      <span v-else-if="session?.reason">({{ session.reason }})</span>
-      — You can still read previous output.
+      <template v-if="session?.exit_code !== undefined && session?.exit_code !== null">
+        (exit code {{ session.exit_code }})
+      </template>
+      <template v-else-if="session?.reason"> ({{ session.reason }})</template>.
+      Output remains readable; input is disabled.
     </div>
 
-    <div v-else-if="isRemoved" class="core-banner info" role="status">This Core session was removed. Cached output is still available.</div>
-
-    <div v-else-if="session?.agent_state === 'recovered_shell'" class="core-banner info" role="status">
-      The original program exited. Core restored the terminal to a shell you can keep using.
+    <div v-if="isRemoved" class="core-banner warn" role="status">
+      This Core session was removed or is no longer reported by its Core daemon.
     </div>
 
-    <div v-if="viewMode === 'text' && contentEntry && (!contentEntry.complete || contentEntry.how === 'stitched')" class="core-banner warn" role="status">
-      Showing partial or stitched output (mode: {{ contentEntry.how }}<template v-if="contentEntry.why">, reason: {{ contentEntry.why }}</template>).
+    <div v-if="viewMode === 'text' && contentEntry && (!contentEntry.complete || contentEntry.how === 'stitched')" class="core-banner info" role="status">
+      Showing partial or stitched output ({{ contentEntry.how }}<template v-if="contentEntry.why"> · {{ contentEntry.why }}</template>).
+      Use <strong>Refresh</strong> to re-read or open the full terminal in Core.
     </div>
 
-    <div v-if="passwordPromptDetected && !canSendSecretInline && !isRemoved" class="core-banner secret" role="alert">
+    <div v-if="passwordPromptDetected && !isLiveInteractiveOpen" class="core-banner secret" role="alert">
+      <strong>Password prompt detected.</strong>
       <template v-if="viewMode === 'interactive'">
-        <strong>Live Attach is not connected.</strong> Reconnect to continue securely.
+        Live Attach is not connected. Reconnect to continue securely. Or use
+        <code>hc attach {{ session?.native_address || sessionId }}</code> / <strong>herdr-app</strong>.
       </template>
       <template v-else>
-        <strong>Password or sensitive input prompt detected:</strong>
-        Remote password entry is not supported for Core sessions in plain-text mode. In a terminal, run
+        Remote password entry requires Live Attach. In a terminal, run
         <code>hc attach {{ session?.native_address || sessionId }}</code>
         or enter it in the <strong>herdr-app</strong> desktop app.
       </template>
@@ -431,98 +683,77 @@ function pressKey(key: string) {
       </button>
     </div>
 
-    <CoreLiveTerminal
-      v-if="viewMode !== 'text'"
-      ref="liveTermRef"
-      :session-id="sessionId"
-      :mode="viewMode"
-      :initial-cols="session?.cols || 80"
-      :initial-rows="session?.rows || 24"
-      @screen-change="onLiveScreenChange"
-    />
+    <div class="core-main">
+      <CoreLiveTerminal
+        v-if="viewMode !== 'text'"
+        ref="liveTermRef"
+        :session-id="sessionId"
+        :mode="viewMode"
+        :initial-cols="session?.cols || 80"
+        :initial-rows="session?.rows || 24"
+        :highlight="searchOpen ? appliedQuery : ''"
+        :zoom="zoom.zoom.value"
+        :fullscreen="term.fullscreen"
+        @screen-change="onLiveScreenChange"
+        @hits="onHits"
+      />
 
-    <div v-else ref="scrollEl" class="core-reader-wrap">
-      <div v-if="coreStore.loading && !formattedText && !isRemoved" class="core-empty">Reading Core terminal output...</div>
-      <pre v-else class="core-reader">{{ formattedText || '(No output yet)' }}</pre>
-    </div>
-
-    <div class="core-input-area">
-      <div class="core-key-row" role="group" aria-label="Core terminal keys">
-        <button
-          v-for="k in QUICK_KEYS"
-          :key="k.key"
-          type="button"
-          class="core-key-btn"
-          :class="{ danger: 'danger' in k && k.danger }"
-          :disabled="inputUnavailable"
-          @click="pressKey(k.key)"
-        >
-          {{ k.label }}
-        </button>
+      <div v-else ref="scrollEl" class="core-reader-wrap">
+        <div v-if="coreStore.loading && !formattedText && !isRemoved" class="core-empty">Reading Core terminal output...</div>
+        <AnsiStream
+          v-else
+          ref="textAnsiRef"
+          class="core-reader"
+          :raw="formattedText || '(No output yet)'"
+          :valid-paths="[]"
+          :highlight="searchOpen ? appliedQuery : ''"
+          :zoom="zoom.zoom.value"
+          :fullscreen="term.fullscreen"
+          @hits="onHits"
+        />
       </div>
 
-      <p v-if="note" class="core-send-note" role="status">{{ note }}</p>
-
-      <form v-if="canSendSecretInline" class="core-secret-form" @submit.prevent="submitSecret">
-        <span class="secret-prompt-pill" :title="capturedSecretTail">Password (verified prompt)</span>
-        <input
-          v-model="secretValue"
-          type="password"
-          class="core-secret-input"
-          autocomplete="off"
-          autocapitalize="off"
-          autocorrect="off"
-          spellcheck="false"
-          aria-label="Core secret password input"
-          placeholder="Enter password (never stored)"
-        />
-        <button type="submit" class="core-send-btn" :disabled="!secretValue">Send</button>
-        <button type="button" class="core-force-btn" @click="cancelSecret">Cancel</button>
-      </form>
-
-      <form v-else class="core-draft-form" @submit.prevent="submitDraft(false)">
-        <textarea
-          v-model="draft"
-          class="core-draft-input"
-          rows="2"
-          :disabled="inputUnavailable || sending"
-          placeholder="Draft stays local until you press Enter or click Send. Press Enter on an empty draft to send the Enter key."
-          aria-label="Core session draft input"
-          @keydown="onTextareaKeydown"
-        />
-        <div class="core-submit-col">
-          <button
-            type="submit"
-            class="core-send-btn"
-            :disabled="inputUnavailable || sending || !draft"
-          >
-            {{ sending ? 'Sending...' : 'Send' }}
-          </button>
-          <button
-            v-if="isLiveInteractiveOpen && draft"
-            type="button"
-            class="core-prefill-btn"
-            :disabled="inputUnavailable || sending"
-            :title="/[\r\n]/.test(draft)
-              ? 'Multi-line pre-fill is not supported; keep editing in the local draft and use Send to submit it'
-              : 'Pre-fill single-line draft into the live terminal without submitting Enter'"
-            @click="prefillDraft"
-          >
-            Pre-fill
-          </button>
-          <button
-            v-if="isBlocked && draft"
-            type="button"
-            class="core-force-btn"
-            :disabled="inputUnavailable || sending"
-            title="Force send to the blocked terminal"
-            @click="submitDraft(true)"
-          >
-            Force send
-          </button>
-        </div>
-      </form>
+      <FindBar
+        v-if="searchOpen"
+        ref="searchRef"
+        v-model="searchQuery"
+        label="output"
+        :current="hitCount ? hitIndex + 1 : 0"
+        :total="hitCount"
+        :capped="hitCount >= MAX_HITS"
+        @next="stepHit(1)"
+        @prev="stepHit(-1)"
+        @close="closeSearch"
+      />
     </div>
+
+    <TermInput
+      v-if="isAgentMode"
+      :transport="coreTransport"
+      @edit="emit('editCommands', 'skills')"
+      @history="openHistory"
+    />
+    <ShellKeys
+      v-else
+      :transport="coreTransport"
+      @edit="emit('editCommands', 'shell_cmds')"
+      @history="openHistory"
+    />
+
+    <HistoryPanel
+      v-if="showHistory"
+      :where="coreTransport.meta.value.where"
+      :default-kind="isAgentMode ? 'ag' : 'sh'"
+      @pick="pickHistory"
+      @close="showHistory = false"
+    />
+    <TodoPanel
+      v-if="showTodo"
+      :binding="todoBinding"
+      :title="`todo · ${todoBinding.workspace_label || todoBinding.workspace_id}`"
+      @close="showTodo = false"
+      @fill="onTodoFill"
+    />
   </section>
 </template>
 
@@ -535,14 +766,22 @@ function pressKey(key: string) {
   background: var(--bg);
   color: var(--text);
 }
+.core-view.fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--term-bg);
+}
 .core-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: var(--ui-bw, 1px) solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
+  position: relative;
+  z-index: 10;
 }
 .core-head-main {
   flex: 1;
@@ -599,24 +838,86 @@ function pressKey(key: string) {
   font-size: var(--text-2xs);
   color: var(--muted);
 }
-.core-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.branch-tag {
+  color: var(--blue);
 }
+
 .icon-btn {
+  font-family: var(--font-mono);
+  font-size: var(--text-md);
+  line-height: 1;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: var(--ui-bw, 1px) solid var(--border);
+  border-radius: var(--radius);
   width: 32px;
   height: 32px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 15px;
-  display: inline-grid;
+  display: grid;
   place-items: center;
-  cursor: pointer;
+  transition: color 0.15s, background 0.15s, transform 0.1s;
+  flex-shrink: 0;
 }
-.icon-btn:hover { border-color: var(--border-strong); }
+.icon-btn:hover:not(:disabled) { color: var(--text); background: var(--surface-3); }
+.icon-btn:active:not(:disabled) { transform: scale(0.92); }
+.icon-btn.active { color: var(--blue); border-color: var(--blue-border, rgba(96, 165, 250, 0.5)); background: var(--blue-soft); }
+.icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.head-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.desktop-only { display: flex; }
+.mobile-only { display: none; position: relative; }
+.head-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-2);
+  min-width: 140px;
+  animation: view-in 0.15s ease both;
+}
+.head-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius);
+  text-align: left;
+  white-space: nowrap;
+}
+.head-menu button:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.head-menu button.active { color: var(--blue); }
+.head-menu button:disabled { opacity: 0.45; cursor: not-allowed; }
+.menu-val { margin-left: auto; padding-left: 12px; font-size: var(--text-2xs); color: var(--muted); }
+.head-menu button.active .menu-val { color: var(--blue); }
+
+.zoom-chip {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--blue);
+  background: var(--blue-soft);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, 0.5));
+  border-radius: 999px;
+}
+.zoom-chip:hover { filter: brightness(1.15); }
+
+@media (max-width: 639px) {
+  .desktop-only { display: none; }
+  .mobile-only { display: flex; }
+}
 
 .core-banner {
   padding: 8px 14px;
@@ -630,21 +931,20 @@ function pressKey(key: string) {
 .core-banner.info { background: var(--surface-2); color: var(--text-dim); }
 .banner-hint { margin-left: 6px; color: var(--muted); }
 
+.core-main {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .core-reader-wrap {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding: 14px 16px;
-}
-.core-reader {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  line-height: 1.55;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  color: var(--text);
+  background: var(--term-bg, var(--bg));
+  font-size: calc(var(--text-sm) * var(--term-zoom, 1));
 }
 .core-empty {
   color: var(--muted);
@@ -652,83 +952,9 @@ function pressKey(key: string) {
   padding: 20px 0;
 }
 
-.core-input-area {
-  border-top: 1px solid var(--border);
-  background: var(--surface);
-  padding: 10px 12px;
-  flex-shrink: 0;
-}
-.core-key-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-.core-key-btn {
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  padding: 4px 9px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-dim);
-  cursor: pointer;
-}
-.core-key-btn:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
-.core-key-btn.danger { color: var(--red); }
-.core-key-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-.core-send-note {
-  margin: 0 0 6px;
-  font-size: var(--text-xs);
-  color: var(--orange);
-}
-.core-draft-form {
-  display: flex;
-  gap: 8px;
-  align-items: flex-end;
-}
-.core-draft-input {
-  flex: 1;
-  min-width: 0;
-  resize: vertical;
-  max-height: 160px;
-  padding: 8px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-}
-.core-submit-col {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.core-send-btn, .core-force-btn {
-  padding: 8px 14px;
-  border-radius: var(--radius);
-  border: 1px solid var(--blue);
-  background: var(--blue);
-  color: #fff;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.core-force-btn {
-  background: transparent;
-  color: var(--orange);
-  border-color: var(--orange);
-  padding: 4px 10px;
-}
-.core-send-btn:disabled, .core-force-btn:disabled, .core-prefill-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
 .core-mode-switch {
   display: inline-flex;
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
@@ -748,40 +974,6 @@ function pressKey(key: string) {
   color: #fff;
   font-weight: 600;
 }
-.core-approve-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 7px;
-}
-.qa-verified-badge {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--green);
-  color: var(--green);
-}
-.core-appr-btn {
-  padding: 4px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  cursor: pointer;
-}
-.core-appr-btn.yes { border-color: var(--green); color: var(--green); }
-.core-appr-btn.no { border-color: var(--red); color: var(--red); }
-.core-appr-btn.sticky { border-style: dashed; }
-.core-appr-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.core-approve-note {
-  margin: 5px 0 0;
-  font-size: var(--text-2xs);
-  color: var(--orange);
-}
 .secret-switch-btn {
   margin-left: 8px;
   padding: 2px 8px;
@@ -791,38 +983,5 @@ function pressKey(key: string) {
   color: var(--blue);
   font-size: var(--text-2xs);
   cursor: pointer;
-}
-.core-secret-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.secret-prompt-pill {
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  color: var(--red);
-}
-.core-secret-input {
-  flex: 1;
-  min-width: 160px;
-  padding: 7px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--red);
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-}
-.core-prefill-btn {
-  padding: 4px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--blue);
-  background: transparent;
-  color: var(--blue);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
 }
 </style>

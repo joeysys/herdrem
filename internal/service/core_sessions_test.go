@@ -28,6 +28,8 @@ type testCoreDaemon struct {
 	terminals    map[string]coreclient.Terminal
 	machines     []coreclient.MachineView
 	docByMachine map[string]json.RawMessage
+	docs         map[string]coreclient.DocGetResult
+	enableSpaces bool
 	lastSend     string
 	lastKeys     []string
 	lastRun      coreclient.RunParams
@@ -84,11 +86,17 @@ func (d *testCoreDaemon) handleConn(c net.Conn) {
 		}
 		switch req.Method {
 		case "hello":
+			d.mu.Lock()
+			methods := append([]string{"hello", "server.status", "doc.get"}, coreclient.RequiredMethods...)
+			if d.enableSpaces {
+				methods = append(methods, "doc.set", "terminal.label")
+			}
+			d.mu.Unlock()
 			writeRes(coreclient.HelloResult{
 				Core:       coreclient.CoreInfo{ID: "c1", Name: "testbox"},
 				Version:    "0.1.21",
 				Generation: 1,
-				Methods:    append([]string{"hello", "server.status", "doc.get"}, coreclient.RequiredMethods...),
+				Methods:    methods,
 			})
 		case "events.subscribe":
 			d.mu.Lock()
@@ -112,12 +120,74 @@ func (d *testCoreDaemon) handleConn(c net.Conn) {
 				key = "local"
 			}
 			d.mu.Lock()
-			doc := d.docByMachine[key]
-			d.mu.Unlock()
-			if len(doc) == 0 {
-				doc = json.RawMessage("null")
+			if p.Name == "" || p.Name == coreclient.HerdrAppDocName {
+				doc := d.docByMachine[key]
+				d.mu.Unlock()
+				if len(doc) == 0 {
+					doc = json.RawMessage("null")
+				}
+				writeRes(coreclient.DocGetResult{Value: doc, Version: 1})
+			} else {
+				ent := d.docs[key+"\x00"+p.Name]
+				d.mu.Unlock()
+				if len(ent.Value) == 0 {
+					ent.Value = json.RawMessage("null")
+				}
+				writeRes(ent)
 			}
-			writeRes(coreclient.DocGetResult{Value: doc, Version: 1})
+		case "doc.set":
+			var p struct {
+				Name    string          `json:"name"`
+				On      string          `json:"on"`
+				Value   json.RawMessage `json:"value"`
+				Version uint64          `json:"version"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			key := p.On
+			if key == "" {
+				key = "local"
+			}
+			dk := key + "\x00" + p.Name
+			d.mu.Lock()
+			if d.docs == nil {
+				d.docs = make(map[string]coreclient.DocGetResult)
+			}
+			cur := d.docs[dk]
+			if p.Version != cur.Version {
+				d.mu.Unlock()
+				b, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": "conflict", "data": map[string]any{"kind": "conflict"}},
+				})
+				_, _ = c.Write(append(b, '\n'))
+				continue
+			}
+			nextVer := cur.Version + 1
+			d.docs[dk] = coreclient.DocGetResult{Value: append(json.RawMessage(nil), p.Value...), Version: nextVer}
+			d.mu.Unlock()
+			writeRes(coreclient.DocSetResult{Version: nextVer})
+		case "terminal.label":
+			var p struct {
+				Terminal string            `json:"terminal"`
+				Labels   map[string]string `json:"labels"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			d.mu.Lock()
+			term := d.terminals[p.Terminal]
+			if term.Labels == nil {
+				term.Labels = make(map[string]string)
+			}
+			for k, v := range p.Labels {
+				if v == "" {
+					delete(term.Labels, k)
+				} else {
+					term.Labels[k] = v
+				}
+			}
+			d.terminals[p.Terminal] = term
+			d.mu.Unlock()
+			writeRes(term)
 		case "terminal.list":
 			d.mu.Lock()
 			var list []coreclient.Terminal
@@ -443,5 +513,120 @@ func TestCoreSessionRun_RemoteMachineSpaceAttribution(t *testing.T) {
 	daemon.mu.Unlock()
 	if gotRun.On != "rohan" || gotRun.Labels["herdr.space"] != "sp-shared" || gotRun.Labels["herdr.tab"] != "tb-r1" {
 		t.Fatalf("terminal.run params = %+v, want On=rohan, space=sp-shared, tab=tb-r1", gotRun)
+	}
+}
+
+func TestCoreSpaces_WSCRUDAndReadOnlyAppGuard(t *testing.T) {
+	daemon := startTestCoreDaemon(t, []coreclient.Terminal{
+		{Address: "t1", Cwd: "/srv/alpha", State: "live", CreatedMS: 100},
+	})
+	daemon.mu.Lock()
+	daemon.enableSpaces = true
+	daemon.docByMachine = map[string]json.RawMessage{
+		"local": json.RawMessage(`{"spaces":[{"id":"sp-app","name":"App Space","tabs":[]}]}`),
+	}
+	daemon.mu.Unlock()
+
+	cli := coreclient.NewClient(coreclient.NewUnixTransport(daemon.sock))
+	inst := coreclient.NewInstance(coreclient.InstanceOptions{ID: "local", Client: cli})
+	mgr := coreclient.NewManager([]*coreclient.Instance{inst})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, sources, spaces := mgr.Snapshot()
+		if len(sources) == 1 && sources[0].CanManageSpaces && len(spaces) == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := hub.New(logger)
+	go h.Run(ctx)
+	svc := New(nil, nil, nil, nil, nil, h, logger)
+	svc.SetCoreManager(mgr)
+	_, send := startWSHarness(t, svc)
+
+	// 1. Renaming a herdr-app Space via WS must be rejected with key=unsupported.
+	errResp := send(map[string]any{
+		"type":        "core_space_rename",
+		"instance_id": "local",
+		"machine_id":  "local",
+		"space_id":    "sp-app",
+		"label":       "Nope",
+		"req_id":      "sp-err-1",
+	})
+	if errResp["type"] != "error" || errResp["key"] != "unsupported" || errResp["req_id"] != "sp-err-1" {
+		t.Fatalf("rename app space resp = %v, want unsupported error", errResp)
+	}
+
+	// 2. Create a herdrem Space -> returns core_sessions snapshot with matching req_id.
+	created := send(map[string]any{
+		"type":        "core_space_create",
+		"instance_id": "local",
+		"machine_id":  "local",
+		"label":       "My Space",
+		"cwd":         "/srv/my",
+		"req_id":      "sp-create-1",
+	})
+	if created["type"] != "core_sessions" || created["req_id"] != "sp-create-1" {
+		t.Fatalf("create space resp = %v, want core_sessions", created)
+	}
+	spacesList, _ := created["spaces"].([]any)
+	var newSpaceID string
+	for _, raw := range spacesList {
+		m, _ := raw.(map[string]any)
+		if m["source"] == "herdrem" && m["label"] == "My Space" {
+			newSpaceID, _ = m["id"].(string)
+		}
+	}
+	if newSpaceID == "" {
+		t.Fatalf("created herdrem space missing in snapshot: %v", spacesList)
+	}
+	if created["created_space_id"] != newSpaceID {
+		t.Fatalf("created_space_id = %v, want %q", created["created_space_id"], newSpaceID)
+	}
+
+	// 3. Move t1 into the new Space, verify non-empty delete is rejected, move back out, then delete.
+	sid := coreclient.EncodeSessionID("local", "local", "t1")
+	moved := send(map[string]any{
+		"type":       "core_session_move_space",
+		"session_id": sid,
+		"space_id":   newSpaceID,
+		"req_id":     "sp-move-1",
+	})
+	if moved["type"] != "core_sessions" || moved["req_id"] != "sp-move-1" {
+		t.Fatalf("move resp = %v", moved)
+	}
+
+	delBusy := send(map[string]any{
+		"type":        "core_space_delete",
+		"instance_id": "local",
+		"machine_id":  "local",
+		"space_id":    newSpaceID,
+		"req_id":      "sp-del-busy",
+	})
+	if delBusy["type"] != "error" || delBusy["key"] != "conflict" {
+		t.Fatalf("delete non-empty space resp = %v, want conflict error", delBusy)
+	}
+
+	_ = send(map[string]any{
+		"type":       "core_session_move_space",
+		"session_id": sid,
+		"space_id":   "",
+		"req_id":     "sp-move-clear",
+	})
+	delOK := send(map[string]any{
+		"type":        "core_space_delete",
+		"instance_id": "local",
+		"machine_id":  "local",
+		"space_id":    newSpaceID,
+		"req_id":      "sp-del-ok",
+	})
+	if delOK["type"] != "core_sessions" || delOK["req_id"] != "sp-del-ok" {
+		t.Fatalf("delete empty space resp = %v, want core_sessions", delOK)
 	}
 }

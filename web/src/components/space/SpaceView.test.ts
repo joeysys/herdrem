@@ -75,11 +75,15 @@ describe('SpaceView inside-space cards', () => {
     expect(prompt.text()).toContain('Allow edits to src/main.ts?')
   })
 
-  it('sends mark_pane_read from the done card without emitting openTerminal', async () => {
-    const wrapper = mountInside()
+  it('sends mark_pane_read from the done card without emitting openTerminal, replacing pane-menu', async () => {
+    const wrapper = mount(SpaceView, {
+      props: { agents: panes, now: Date.now(), canManage: true, modelValue: { host: 'local', workspace_id: 'ws-a' } },
+    })
     const card = cardByPaneId(wrapper, 'p2')
     const btn = card.find('button[aria-label="Mark as read"]')
     expect(btn.exists()).toBe(true)
+    expect(card.find('.pane-menu').exists()).toBe(false)
+    expect(cardByPaneId(wrapper, 'p1').find('.pane-menu').exists()).toBe(true)
     await btn.trigger('click')
 
     expect(ws.send).toHaveBeenCalledWith({ type: 'mark_pane_read', pane_id: 'p2' })
@@ -336,5 +340,129 @@ describe('SpaceView inside-space cards', () => {
 
     await cards[1].find('.sc-open').trigger('click')
     expect(wrapper.emitted('update:modelValue')).toEqual([[{ host: 'h2', workspace_id: 'ws-shared' }]])
+  })
+
+  it('renders unified Core Spaces alongside TUI Spaces, enforces read-only App boundary, and launches new sessions inside a Core Space', async () => {
+    const coreSession = {
+      session_id: 'core:local:local:t1',
+      source: 'core' as const,
+      instance_id: 'local',
+      machine_id: 'local',
+      native_address: 't1',
+      title: 'agy',
+      cwd: '/srv/alpha',
+      branch: 'main',
+      space_id: 'sp-hr',
+      space_label: 'Alpha',
+      space_source: 'herdrem' as const,
+      terminal_state: 'live' as const,
+      agent_state: 'working' as const,
+      turn: 1,
+      created_ms: 5000,
+      capabilities: { read: true, send: true, keys: true, files: true, git: true },
+    }
+    const coreSpaces = [
+      { instance_id: 'local', machine_id: 'local', id: 'sp-app', label: 'Desktop App', source: 'app' as const, order: 0 },
+      { instance_id: 'local', machine_id: 'local', id: 'sp-hr', label: 'Alpha', source: 'herdrem' as const, cwd: '/srv/alpha', order: 1 },
+    ]
+    const coreSources = [{ instance_id: 'local', health: 'ready' as const, can_manage_spaces: true, can_label: true }]
+
+    const wrapper = mount(SpaceView, {
+      props: {
+        now: Date.now(),
+        agents: [panes[0]],
+        coreSessions: [coreSession],
+        coreSpaces,
+        coreSources,
+        includeEmptyCoreSpaces: true,
+        canManageCoreSpaces: true,
+      },
+    })
+
+    expect(wrapper.find('.new-space-btn').exists()).toBe(true)
+    const appCard = wrapper.get('[data-core-space-id="sp-app"]')
+    expect(appCard.get('.sc-badge').text()).toBe('APP')
+    expect(appCard.find('.sc-menu').exists()).toBe(false)
+
+    const hrCard = wrapper.get('[data-core-space-id="sp-hr"]')
+    expect(hrCard.get('.sc-badge').text()).toBe('CORE')
+    expect(hrCard.find('.sc-menu').exists()).toBe(true)
+
+    await hrCard.get('.sc-open').trigger('click')
+    const emittedKey = wrapper.emitted('update:coreSpace')?.[0]?.[0] as string
+    expect(emittedKey).toBeTruthy()
+
+    await wrapper.setProps({ coreSpace: emittedKey })
+    expect(wrapper.find('.space-inside').exists()).toBe(true)
+    expect(wrapper.get('.space-name').text()).toBe('Alpha')
+    await wrapper.get('.split-btn').trigger('click')
+    expect(wrapper.emitted('newCoreSession')).toEqual([[{
+      instanceId: 'local',
+      machineId: 'local',
+      spaceId: 'sp-hr',
+      cwd: '/srv/alpha',
+    }]])
+  })
+
+  it('sorts TUI Spaces and Core Spaces together by recency in Recent mode', () => {
+    const wrapper = mount(SpaceView, {
+      props: {
+        now: Date.now(),
+        agents: [
+          { ...panes[0], pane_id: 'p-old', workspace_id: 'ws-old', workspace_label: 'TUI Old', last_active: 1000 },
+          { ...panes[1], pane_id: 'p-new', workspace_id: 'ws-new', workspace_label: 'TUI New', last_active: 3000 },
+        ],
+        coreSessions: [
+          {
+            session_id: 'core:local:local:t-mid',
+            source: 'core',
+            instance_id: 'local',
+            machine_id: 'local',
+            native_address: 't-mid',
+            title: 'agy',
+            cwd: '/srv/mid',
+            space_id: 'sp-mid',
+            space_label: 'Core Mid',
+            space_source: 'herdrem',
+            terminal_state: 'live',
+            agent_state: 'idle',
+            turn: 1,
+            created_ms: 1500_000,
+            status_ms: 2000_000,
+            capabilities: { read: true, send: true, keys: true, files: true, git: true },
+          },
+          {
+            session_id: 'core:local:local:t-latest',
+            source: 'core',
+            instance_id: 'local',
+            machine_id: 'local',
+            native_address: 't-latest',
+            title: 'agy',
+            cwd: '/srv/latest',
+            space_id: 'sp-latest',
+            space_label: 'Core Latest',
+            space_source: 'herdrem',
+            terminal_state: 'live',
+            agent_state: 'working',
+            turn: 1,
+            created_ms: 4000_000,
+            capabilities: { read: true, send: true, keys: true, files: true, git: true },
+          },
+        ],
+        coreSpaces: [
+          { instance_id: 'local', machine_id: 'local', id: 'sp-mid', label: 'Core Mid', source: 'herdrem' },
+          { instance_id: 'local', machine_id: 'local', id: 'sp-latest', label: 'Core Latest', source: 'herdrem' },
+        ],
+        coreSources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
+        includeEmptyCoreSpaces: true,
+      },
+    })
+
+    expect(wrapper.findAll('.space-grid .space-card .sc-label').map((n) => n.text())).toEqual([
+      'Core Latest',
+      'TUI New',
+      'Core Mid',
+      'TUI Old',
+    ])
   })
 })

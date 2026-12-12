@@ -106,3 +106,25 @@ func TestParsePaneListContract(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeSnapshotAgentName(t *testing.T) {
+	raw := []byte(`{
+		"id": "snap",
+		"result": {
+			"snapshot": {
+				"protocol": 22,
+				"version": "0.9.5",
+				"panes": [{"pane_id": "w17:p12", "agent": "agy"}],
+				"agents": [{"pane_id": "w17:p12", "agent": "agy", "name": "webapp-agy", "state_change_seq": 7}]
+			}
+		}
+	}`)
+	snap, err := parseSnapshot(raw)
+	if err != nil {
+		t.Fatalf("parseSnapshot: %v", err)
+	}
+	mergeSnapshotAgents(snap)
+	if snap.Panes[0].Name != "webapp-agy" {
+		t.Fatalf("pane name = %q, want %q", snap.Panes[0].Name, "webapp-agy")
+	}
+}

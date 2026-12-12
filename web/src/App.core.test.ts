@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import App from './App.vue'
@@ -7,6 +7,8 @@ import { useLayoutMode } from './composables/useLayoutMode'
 import { useAgentsStore, useConnectionStore } from './stores/connection'
 import { useCoreSessionsStore } from './stores/coreSessions'
 import { useDiffStore } from './stores/diff'
+import { useFilesStore } from './stores/files'
+import { ws } from './api/ws'
 import { safeStorage } from './utils/storage'
 import type { CoreSession } from './api/types'
 
@@ -49,103 +51,127 @@ beforeEach(() => {
   sessionStorage.clear()
 })
 
-describe('App Core sessions in Spaces view & source filter', () => {
-  it('shows Core sessions when spaces viewMode is persisted on a Core-only relay', async () => {
+describe('App Core sessions in Spaces view & header create menu', () => {
+  it('shows Core sessions when spaces viewMode is persisted on a Core-only relay and gates header create menu to Core', async () => {
     safeStorage.setItem('herdrem_viewmode', 'spaces')
     const wrapper = mount(App)
     const conn = useConnectionStore()
     const core = useCoreSessionsStore()
 
-    conn.setHello('0.2.0', ['core-sessions', 'files', 'git-diff'])
+    conn.setHello('0.2.0', ['core-sessions', 'core-spaces', 'files', 'git-diff'])
     core.applySnapshot({
       type: 'core_sessions',
       sessions: [mkCoreSession()],
-      sources: [{ instance_id: 'local', health: 'ready' }],
+      sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
     })
     await nextTick()
 
-    expect(wrapper.find('.core-spaces-wrap').exists()).toBe(true)
+    expect(wrapper.find('.source-filter-row').exists()).toBe(false)
+    expect(wrapper.find('.core-space-card').exists()).toBe(true)
     expect(wrapper.text()).toContain('Desktop Space')
+    await wrapper.find('.core-space-card .sc-open').trigger('click')
+    await nextTick()
     expect(wrapper.find('[data-session-id="core:local:local:t1"]').exists()).toBe(true)
-    // Core-only relay does not advertise pane-create -> TUI workspace button hidden.
+    // Core-only relay: no section headers, shows unified New space & New session for Core only.
     await wrapper.find('[aria-label="Create"]').trigger('click')
-    expect(wrapper.text()).toContain('New Core session')
-    expect(wrapper.text()).not.toContain('New workspace')
+    expect(wrapper.findAll('#app-create-menu .new-pane-section')).toHaveLength(0)
+    expect(wrapper.find('[data-create="core-space"]').text()).toContain('New space')
+    expect(wrapper.find('[data-create="core-session"]').text()).toContain('New session')
+    expect(wrapper.find('[data-create="tui-space"]').exists()).toBe(false)
+    expect(wrapper.find('[data-create="tui-session"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('respects sourceFilter in Spaces view for dual-backend relays', async () => {
-    safeStorage.setItem('herdrem_viewmode', 'spaces')
-    const wrapper = mount(App)
-    const conn = useConnectionStore()
-    const agents = useAgentsStore()
-    const core = useCoreSessionsStore()
-
-    conn.setHello('0.2.0', ['agents', 'terminal', 'pane-create', 'core-sessions'])
-    agents.setAgents([
-      { pane_id: '%1', kind: 'agent', agent: 'claude', status: 'idle', workspace_id: 'ws1', workspace_label: 'TUI Space' },
-    ])
-    core.applySnapshot({
-      type: 'core_sessions',
-      sessions: [mkCoreSession()],
-      sources: [{ instance_id: 'local', health: 'ready' }],
-    })
-    await nextTick()
-
-    // 'all': both TUI Space and Core Space visible.
-    expect(wrapper.text()).toContain('TUI Space')
-    expect(wrapper.text()).toContain('Desktop Space')
-
-    // 'core': hides TUI Space, keeps Core Space.
-    core.sourceFilter = 'core'
-    await nextTick()
-    expect(wrapper.text()).not.toContain('TUI Space')
-    expect(wrapper.text()).toContain('Desktop Space')
-
-    // 'tui': shows TUI Space, hides Core Space.
-    core.sourceFilter = 'tui'
-    await nextTick()
-    expect(wrapper.text()).toContain('TUI Space')
-    expect(wrapper.text()).not.toContain('Desktop Space')
-
-    // Enter a TUI Space (setting activeSpace), then switch sourceFilter to 'core':
-    // Core sessions MUST remain visible instead of rendering a blank list.
-    const tuiSpaceCard = wrapper.find('.space-card')
-    expect(tuiSpaceCard.exists()).toBe(true)
-    await tuiSpaceCard.trigger('click')
-    await nextTick()
-    expect(wrapper.find('.core-spaces-wrap').exists()).toBe(false)
-
-    core.sourceFilter = 'core'
-    await nextTick()
-    expect(wrapper.find('.core-spaces-wrap').exists()).toBe(true)
-    expect(wrapper.text()).toContain('Desktop Space')
-    expect(wrapper.find('[data-session-id="core:local:local:t1"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('forces the All source on a Core-only relay even when localStorage persists tui', async () => {
+  it('groups header Create menu by active backend, opens TUI New session as tab, and defaults Core New space to also launching a terminal', async () => {
     safeStorage.setItem('herdrem_viewmode', 'spaces')
     safeStorage.setItem('herdrem_core_source_filter', 'tui')
-    const wrapper = mount(App)
-    const conn = useConnectionStore()
-    const core = useCoreSessionsStore()
+    vi.mocked(ws.send).mockClear()
+    const wrapper = mount(App, { attachTo: document.body })
+    try {
+      const conn = useConnectionStore()
+      const agents = useAgentsStore()
+      const core = useCoreSessionsStore()
 
-    // No 'agents' feature -> core-only: stale 'tui' filter must not hide Core sessions.
-    conn.setHello('0.2.0', ['core-sessions'])
-    core.applySnapshot({
-      type: 'core_sessions',
-      sessions: [mkCoreSession()],
-      sources: [{ instance_id: 'local', health: 'ready' }],
-    })
-    await nextTick()
+      // 1. TUI-only relay: no section headers, unified New space & New session, and New session creates a tab (not a split).
+      conn.setHello('0.2.0', ['agents', 'terminal', 'pane-create'])
+      agents.setAgents([
+        { pane_id: '%1', kind: 'agent', agent: 'claude', status: 'idle', host: 'box-a', workspace_id: 'ws1', workspace_label: 'TUI Space', last_active: 100 },
+      ])
+      await nextTick()
+      await wrapper.get('[aria-label="Create"]').trigger('click')
+      expect(wrapper.findAll('#app-create-menu .new-pane-section')).toHaveLength(0)
+      expect(wrapper.find('[data-create="tui-space"]').text()).toContain('New space')
+      expect(wrapper.find('[data-create="tui-session"]').text()).toContain('New session')
+      expect(wrapper.find('[data-create="core-space"]').exists()).toBe(false)
+      expect(wrapper.find('[data-create="core-session"]').exists()).toBe(false)
 
-    expect(wrapper.find('[data-session-id="core:local:local:t1"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('Desktop Space')
-    // The TUI source chip is not rendered on a Core-only relay.
-    const chips = wrapper.findAll('.src-chip').map((b) => b.text())
-    expect(chips.some((t) => t.startsWith('TUI'))).toBe(false)
-    wrapper.unmount()
+      await wrapper.get('[data-create="tui-session"]').trigger('click')
+      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'pane_create',
+        mode: 'tab',
+        workspace_id: 'ws1',
+        host: 'box-a',
+      }))
+
+      // 2. Dual-backend relay: no backend filter row; both TUI & Core Spaces render together;
+      //    header Create menu shows Core / TUI section headers with unified New space & New session.
+      vi.mocked(ws.send).mockClear()
+      conn.setHello('0.2.0', ['agents', 'terminal', 'pane-create', 'core-sessions', 'core-spaces'])
+      core.applySnapshot({
+        type: 'core_sessions',
+        rev: 1,
+        sessions: [mkCoreSession()],
+        sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
+      })
+      await nextTick()
+
+      expect(wrapper.find('.source-filter-row').exists()).toBe(false)
+      expect(wrapper.findAll('.src-chip')).toHaveLength(0)
+      expect(wrapper.text()).toContain('TUI Space')
+      expect(wrapper.text()).toContain('Desktop Space')
+
+      const createBtn = wrapper.get('[aria-label="Create"]')
+      await createBtn.trigger('click')
+      expect(wrapper.findAll('#app-create-menu .new-pane-section').map((s) => s.text())).toEqual(['Core', 'TUI'])
+      expect(wrapper.find('[data-create="core-space"]').text()).toContain('New space')
+      expect(wrapper.find('[data-create="core-session"]').text()).toContain('New session')
+      expect(wrapper.find('[data-create="tui-space"]').text()).toContain('New space')
+      expect(wrapper.find('[data-create="tui-session"]').text()).toContain('New session')
+
+      // 3. Clicking Core "New space" defaults "Also start a default terminal" to checked:
+      //    after core_space_create succeeds with created_space_id, it immediately launches core_session_run in that Space.
+      await wrapper.get('[data-create="core-space"]').trigger('click')
+      await nextTick()
+      const launchCheck = wrapper.get('.session-sheet input[name="launch_terminal"]').element as HTMLInputElement
+      expect(launchCheck.checked).toBe(true)
+      await wrapper.get('.session-sheet input[name="label"]').setValue('Header Space')
+      await wrapper.get('.session-sheet input[name="cwd"]').setValue('/srv/header')
+      await wrapper.get('.session-sheet form').trigger('submit')
+      const call = vi.mocked(ws.send).mock.calls.find(([m]) => m.type === 'core_space_create')?.[0] as
+        | { type: string; req_id?: string; label?: string; cwd?: string }
+        | undefined
+      expect(call).toEqual(expect.objectContaining({ type: 'core_space_create', label: 'Header Space', cwd: '/srv/header' }))
+      core.applySnapshot({
+        type: 'core_sessions',
+        rev: 2,
+        req_id: String(call?.req_id),
+        created_space_id: 'sp-header',
+        sessions: core.sessions,
+        sources: core.sources,
+      })
+      await flushPromises()
+      await nextTick()
+      expect(wrapper.find('.session-sheet').exists()).toBe(false)
+      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'core_session_run',
+        instance_id: 'local',
+        cwd: '/srv/header',
+        space_id: 'sp-header',
+      }))
+      expect(document.activeElement).toBe(createBtn.element)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('opens a Core session card with Space as well as Enter', async () => {
@@ -313,9 +339,9 @@ describe('App Core sessions in Spaces view & source filter', () => {
     })
     await nextTick()
 
-    const groups = wrapper.findAll('.core-space-group')
-    expect(groups).toHaveLength(5)
-    const titles = wrapper.findAll('.core-space-title').map((el) => el.text().replace(/\s+/g, ' ').trim())
+    const cards = wrapper.findAll('.core-space-card')
+    expect(cards).toHaveLength(5)
+    const titles = cards.map((card) => `${card.find('.sc-label').text().trim()} · ${card.find('.sc-host').text().trim()}`)
     expect(new Set(titles).size).toBe(5)
     expect(titles).toEqual(expect.arrayContaining([
       'Space A · local / local',
@@ -342,9 +368,9 @@ describe('App Core sessions in Spaces view & source filter', () => {
 
       const createBtn = wrapper.get('[aria-label="Create"]')
       await createBtn.trigger('click')
-      const item = wrapper.findAll('.new-pane-item').find((b) => b.text().includes('New Core session'))
-      expect(item).toBeTruthy()
-      await item!.trigger('click')
+      const item = wrapper.find('[data-create="core-session"]')
+      expect(item.exists()).toBe(true)
+      await item.trigger('click')
       const modal = wrapper.find('.core-modal')
       expect(modal.exists()).toBe(true)
 
@@ -355,5 +381,316 @@ describe('App Core sessions in Spaces view & source filter', () => {
     } finally {
       wrapper.unmount()
     }
+  })
+
+  it('folds Core sessions into unified agents and shells header counts without a separate core label, and respects kindFilter', async () => {
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    const core = useCoreSessionsStore()
+
+    conn.setHello('0.2.0', ['agents', 'terminal', 'core-sessions'])
+    agents.setAgents([
+      { pane_id: '%1', kind: 'agent', agent: 'claude', status: 'idle', workspace_id: 'ws1' },
+      { pane_id: '%2', kind: 'shell', status: 'idle', workspace_id: 'ws1' },
+    ])
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [
+        mkCoreSession({
+          session_id: 'core:local:local:t1',
+          agent_state: 'idle',
+          reported: true,
+          raw_status: { state: 'idle', app: 'antigravity' },
+        }),
+        mkCoreSession({
+          session_id: 'core:local:local:t2',
+          argv: ['/usr/bin/fish'],
+          foreground_name: 'fish',
+          agent_state: 'no_agent',
+          reported: false,
+          raw_status: undefined,
+        }),
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+
+    const head = wrapper.get('.head-counts')
+    expect(head.text()).not.toContain('core')
+    expect(head.get('.count.agents').text()).toBe('2')
+    expect(head.get('.count.shells').text()).toBe('2')
+
+    // Filtering by kind applies uniformly to Core sessions as well.
+    agents.kindFilter = 'agent'
+    await nextTick()
+    expect(wrapper.find('[data-core-session-id="core:local:local:t1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-core-session-id="core:local:local:t2"]').exists()).toBe(false)
+
+    agents.kindFilter = 'shell'
+    await nextTick()
+    expect(wrapper.find('[data-core-session-id="core:local:local:t1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-core-session-id="core:local:local:t2"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('exposes capability-gated ⋯ context menu actions on Core cards and dispatches them properly', async () => {
+    const layout = useLayoutMode()
+    layout.setPreference('desktop')
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const core = useCoreSessionsStore()
+    const diff = useDiffStore()
+    const files = useFilesStore()
+    vi.mocked(ws.send).mockClear()
+
+    try {
+      conn.booted = true
+      conn.setHello('0.2.0', ['core-sessions', 'files', 'git-diff', 'git-commit'])
+      core.applySnapshot({
+        type: 'core_sessions',
+        sessions: [
+          mkCoreSession({
+            session_id: 'core:local:local:t1',
+            file_host: 'local',
+            capabilities: { read: true, send: true, keys: true, files: true, git: true },
+          }),
+          mkCoreSession({
+            session_id: 'core:local:local:t2',
+            native_address: 't2',
+            terminal_state: 'finished',
+            agent_state: 'finished',
+            capabilities: { read: true, send: false, keys: false, files: false, git: false },
+          }),
+        ],
+        sources: [{ instance_id: 'local', health: 'ready' }],
+      })
+      await nextTick()
+
+      // 1. Live authorized Core card offers open, read, files, git diff, git status, interrupt — no TUI-only items.
+      await wrapper.find('[data-core-session-id="core:local:local:t1"] .ctx-trigger').trigger('click')
+      await nextTick()
+      const labels = wrapper.findAll('.ctx-item').map((b) => b.text().toLowerCase())
+      expect(labels.some((l) => l.includes('open terminal'))).toBe(true)
+      expect(labels.some((l) => l.includes('read output'))).toBe(true)
+      expect(labels.some((l) => l.includes('browse files'))).toBe(true)
+      expect(labels.some((l) => l.includes('git diff'))).toBe(true)
+      expect(labels.some((l) => l.includes('git status'))).toBe(true)
+      expect(labels.some((l) => l.includes('interrupt'))).toBe(true)
+      expect(labels.some((l) => l.includes('mark as read'))).toBe(false)
+      expect(labels.some((l) => l.includes('mark as agent'))).toBe(false)
+
+      // 2. Clicking interrupt sends ctrl+c over core_session_keys without opening the terminal.
+      const interruptBtn = wrapper.findAll('.ctx-item').find((b) => b.text().toLowerCase().includes('interrupt'))!
+      await interruptBtn.trigger('click')
+      await nextTick()
+      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'core_session_keys',
+        session_id: 'core:local:local:t1',
+        keys: ['ctrl+c'],
+      }))
+      expect(wrapper.find('.core-view').exists()).toBe(false)
+
+      // 3. Clicking git diff opens the Core session and diff panel bound to session_id.
+      await wrapper.find('[data-core-session-id="core:local:local:t1"] .ctx-trigger').trigger('click')
+      await nextTick()
+      const diffBtn = wrapper.findAll('.ctx-item').find((b) => b.text().toLowerCase().includes('git diff'))!
+      await diffBtn.trigger('click')
+      await nextTick()
+      expect(wrapper.find('.core-view').exists()).toBe(true)
+      expect(diff.open).toBe(true)
+      expect(diff.state?.mode).toBe('unstaged')
+      expect(diff.state?.paneId).toBe('core:local:local:t1')
+
+      // 4. Clicking browse files opens the file browser bound to session_id.
+      await wrapper.find('[data-core-session-id="core:local:local:t1"] .ctx-trigger').trigger('click')
+      await nextTick()
+      const filesBtn = wrapper.findAll('.ctx-item').find((b) => b.text().toLowerCase().includes('browse files'))!
+      await filesBtn.trigger('click')
+      await nextTick()
+      expect(files.browserOpen).toBe(true)
+      expect(files.paneId).toBe('core:local:local:t1')
+
+      // 5. Finished & unauthorized Core card hides interrupt, files, and git actions.
+      await wrapper.find('[data-core-session-id="core:local:local:t2"] .ctx-trigger').trigger('click')
+      await nextTick()
+      const finishedLabels = wrapper.findAll('.ctx-item').map((b) => b.text().toLowerCase())
+      expect(finishedLabels.some((l) => l.includes('open terminal'))).toBe(true)
+      expect(finishedLabels.some((l) => l.includes('read output'))).toBe(true)
+      expect(finishedLabels.some((l) => l.includes('browse files'))).toBe(false)
+      expect(finishedLabels.some((l) => l.includes('git diff'))).toBe(false)
+      expect(finishedLabels.some((l) => l.includes('git status'))).toBe(false)
+      expect(finishedLabels.some((l) => l.includes('interrupt'))).toBe(false)
+    } finally {
+      wrapper.unmount()
+      layout.setPreference('auto')
+    }
+  })
+
+  it('supports Core Space management for herdrem Spaces while keeping herdr-app Spaces read-only', async () => {
+    safeStorage.setItem('herdrem_viewmode', 'spaces')
+    vi.mocked(ws.send).mockClear()
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const core = useCoreSessionsStore()
+
+    conn.setHello('0.2.0', ['core-sessions', 'core-spaces'])
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [
+        mkCoreSession({
+          session_id: 'core:local:local:t-app',
+          native_address: 't-app',
+          space_id: 'sp-app',
+          space_label: 'App Space',
+          space_source: 'app',
+        }),
+        mkCoreSession({
+          session_id: 'core:local:local:t-hr',
+          native_address: 't-hr',
+          space_id: 'sp-hr',
+          space_label: 'Herdrem Space',
+          space_source: 'herdrem',
+        }),
+      ],
+      spaces: [
+        { instance_id: 'local', machine_id: 'local', id: 'sp-app', label: 'App Space', source: 'app', order: 0 },
+        { instance_id: 'local', machine_id: 'local', id: 'sp-hr', label: 'Herdrem Space', source: 'herdrem', cwd: '/srv/hr', order: 1 },
+        { instance_id: 'local', machine_id: 'local', id: 'sp-empty', label: 'Empty Space', source: 'herdrem', order: 2 },
+      ],
+      sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true, can_label: true }],
+    })
+    await nextTick()
+
+    // App Space is read-only (no ⋯ menu), herdrem Spaces have ⋯ menus, and empty herdrem Space is shown.
+    const appCard = wrapper.get('[data-core-space-id="sp-app"]')
+    expect(appCard.attributes('data-space-source')).toBe('app')
+    expect(appCard.find('.sc-menu').exists()).toBe(false)
+
+    const hrCard = wrapper.get('[data-core-space-id="sp-hr"]')
+    expect(hrCard.attributes('data-space-source')).toBe('herdrem')
+    expect(hrCard.find('.sc-menu').exists()).toBe(true)
+
+    expect(wrapper.find('[data-core-space-id="sp-empty"]').exists()).toBe(true)
+
+    // "+ Space" with "Also start a default terminal" unchecked creates only the Space (no core_session_run).
+    await wrapper.get('.new-space-btn').trigger('click')
+    await nextTick()
+    await wrapper.get('.session-sheet input[name="label"]').setValue('Backend')
+    await wrapper.get('.session-sheet input[name="cwd"]').setValue('/srv/backend')
+    await wrapper.get('.session-sheet input[name="launch_terminal"]').setValue(false)
+    await wrapper.get('.session-sheet form').trigger('submit')
+    const createCall = vi.mocked(ws.send).mock.calls.find(([m]) => m.type === 'core_space_create')?.[0] as
+      | { type: string; req_id?: string; instance_id?: string; machine_id?: string; label?: string; cwd?: string }
+      | undefined
+    expect(createCall).toEqual(expect.objectContaining({
+      type: 'core_space_create',
+      instance_id: 'local',
+      machine_id: 'local',
+      label: 'Backend',
+      cwd: '/srv/backend',
+    }))
+    // Acknowledge via snapshot carrying the matching req_id to close the dialog.
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      req_id: String(createCall?.req_id),
+      created_space_id: 'sp-backend',
+      sessions: core.sessions,
+      spaces: core.spaces,
+      sources: core.sources,
+    })
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.find('.session-sheet').exists()).toBe(false)
+    expect(vi.mocked(ws.send).mock.calls.some(([m]) => m.type === 'core_session_run')).toBe(false)
+
+    // Enter herdrem Space -> session ⋯ offers "move to space…" and sends core_session_move_space.
+    await hrCard.get('.sc-open').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-core-session-id="core:local:local:t-hr"] .pane-menu').trigger('click')
+    await nextTick()
+    const moveBtn = wrapper.findAll('.ctx-item').find((b) => b.text().toLowerCase().includes('move to space'))
+    expect(moveBtn).toBeTruthy()
+    await moveBtn!.trigger('click')
+    await nextTick()
+    await wrapper.get('[data-testid="move-space-select"]').setValue('sp-empty')
+    await wrapper.get('.session-sheet form').trigger('submit')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_session_move_space',
+      session_id: 'core:local:local:t-hr',
+      space_id: 'sp-empty',
+    }))
+    // Close move dialog before entering App Space.
+    await wrapper.get('.session-sheet button[type="button"]').trigger('click')
+    await nextTick()
+
+    // Return to grid, enter App Space -> App-attributed session does NOT offer "move to space…".
+    await wrapper.get('.space-back').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-core-space-id="sp-app"] .sc-open').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-core-session-id="core:local:local:t-app"] .pane-menu').trigger('click')
+    await nextTick()
+    const appMenuLabels = wrapper.findAll('.ctx-item').map((b) => b.text().toLowerCase())
+    expect(appMenuLabels.some((l) => l.includes('move to space'))).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('interleaves TUI panes and Core sessions chronologically in List view while keeping blocked agents pinned', async () => {
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    const core = useCoreSessionsStore()
+
+    conn.setHello('0.2.0', ['agents', 'terminal', 'core-sessions'])
+    agents.setAgents([
+      { pane_id: '%tui-old', kind: 'agent', agent: 'claude', status: 'idle', last_active: 1000, workspace_id: 'ws1' },
+      { pane_id: '%tui-new', kind: 'agent', agent: 'claude', status: 'working', last_active: 3000, workspace_id: 'ws1' },
+      { pane_id: '%tui-blocked', kind: 'agent', agent: 'claude', status: 'blocked', last_active: 500, workspace_id: 'ws1' },
+    ])
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [
+        mkCoreSession({
+          session_id: 'core:local:local:mid',
+          native_address: 't-mid',
+          agent_state: 'idle',
+          created_ms: 1500_000,
+          status_ms: 2000_000,
+        }),
+        mkCoreSession({
+          session_id: 'core:local:local:newest',
+          native_address: 't-new',
+          agent_state: 'working',
+          created_ms: 4000_000,
+        }),
+        mkCoreSession({
+          session_id: 'core:local:local:blocked',
+          native_address: 't-blk',
+          agent_state: 'blocked',
+          created_ms: 800_000,
+        }),
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+
+    const orderedIds = wrapper
+      .findAll('.agent-list .agent-card')
+      .map((el) => el.attributes('data-session-id') || el.attributes('data-pane-id'))
+    expect(orderedIds).toEqual([
+      'core:local:local:blocked', // blocked, 800s
+      '%tui-blocked',             // blocked, 500s
+      'core:local:local:newest',  // 4000s
+      '%tui-new',                 // 3000s
+      'core:local:local:mid',     // status_ms 2000s > created_ms 1500s
+      '%tui-old',                 // 1000s
+    ])
+
+    wrapper.unmount()
   })
 })

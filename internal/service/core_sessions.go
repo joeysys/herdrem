@@ -412,6 +412,117 @@ func normalizeCoreKey(k string) string {
 	}
 }
 
+func (s *Service) sendCoreSnapshotReq(ctx context.Context, conn *websocket.Conn, reqID string) {
+	sessions, sources, spaces, rev := s.coreMgr.SnapshotWithRev()
+	s.sendJSON(ctx, conn, protocol.CoreSessionsSnapshot{
+		Type:     "core_sessions",
+		Sessions: sessions,
+		Sources:  sources,
+		Spaces:   spaces,
+		Rev:      rev,
+		ReqID:    reqID,
+	})
+}
+
+func (s *Service) handleCoreSpaceCreate(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSpaceCreate
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_create", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_create", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	created, _, err := s.coreMgr.CreateSpace(ctx, msg.InstanceID, msg.MachineID, msg.Label, msg.Cwd)
+	if err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_create", err.Error(), coreErrKey(err), msg.ReqID)
+		return
+	}
+	sessions, sources, spaces, rev := s.coreMgr.SnapshotWithRev()
+	s.sendJSON(ctx, conn, protocol.CoreSessionsSnapshot{
+		Type:           "core_sessions",
+		Sessions:       sessions,
+		Sources:        sources,
+		Spaces:         spaces,
+		Rev:            rev,
+		ReqID:          msg.ReqID,
+		CreatedSpaceID: created.ID,
+	})
+}
+
+func (s *Service) handleCoreSpaceRename(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSpaceRename
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_rename", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_rename", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	if _, err := s.coreMgr.RenameSpace(ctx, msg.InstanceID, msg.MachineID, msg.SpaceID, msg.Label); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_rename", err.Error(), coreErrKey(err), msg.ReqID)
+		return
+	}
+	s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
+}
+
+func (s *Service) handleCoreSpaceReorder(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSpaceReorder
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_reorder", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_reorder", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	if _, err := s.coreMgr.ReorderSpace(ctx, msg.InstanceID, msg.MachineID, msg.SpaceID, msg.InsertIndex); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_reorder", err.Error(), coreErrKey(err), msg.ReqID)
+		return
+	}
+	s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
+}
+
+func (s *Service) handleCoreSpaceDelete(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSpaceDelete
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_delete", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_delete", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	if _, err := s.coreMgr.DeleteSpace(ctx, msg.InstanceID, msg.MachineID, msg.SpaceID); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_space_delete", err.Error(), coreErrKey(err), msg.ReqID)
+		return
+	}
+	s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
+}
+
+func (s *Service) handleCoreSessionMoveSpace(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSessionMoveSpace
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_move_space", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_move_space", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	if !coreclient.IsCoreSessionID(msg.SessionID) {
+		s.sendErrorKeyReq(ctx, conn, "core_session_move_space", "invalid core session_id", "invalid", msg.ReqID)
+		return
+	}
+	if _, err := s.coreMgr.MoveSessionToSpace(ctx, msg.SessionID, msg.SpaceID); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_move_space", err.Error(), coreErrKey(err), msg.ReqID)
+		return
+	}
+	s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
+}
+
 func coreErrKey(err error) string {
 	switch {
 	case errors.Is(err, coreclient.ErrUncertainOutcome):
@@ -420,8 +531,16 @@ func coreErrKey(err error) string {
 		return "offline"
 	case errors.Is(err, coreclient.ErrIncompatible):
 		return "incompatible"
-	case errors.Is(err, coreclient.ErrObserveOnly):
+	case errors.Is(err, coreclient.ErrObserveOnly),
+		errors.Is(err, coreclient.ErrSpaceReadOnly),
+		errors.Is(err, coreclient.ErrSpaceUnsupported):
 		return "unsupported"
+	case errors.Is(err, coreclient.ErrSpaceNotEmpty):
+		return "conflict"
+	case errors.Is(err, coreclient.ErrSpaceNotFound):
+		return "not_found"
+	case errors.Is(err, coreclient.ErrSpaceInvalid):
+		return "invalid"
 	}
 	var rpcErr *coreclient.RPCError
 	if errors.As(err, &rpcErr) {

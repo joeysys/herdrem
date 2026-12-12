@@ -200,4 +200,46 @@ describe('NewCoreSessionModal instance/machine/space linkage', () => {
     expect(document.activeElement).toBe(trigger)
     trigger.remove()
   })
+
+  it('prefills initial Space and cwd when launched from a Core Space and auto-fills cwd on Space selection', async () => {
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+      spaces: [
+        { instance_id: 'local', machine_id: 'local', id: 'sp-hr', label: 'Alpha', source: 'herdrem', cwd: '/srv/alpha' },
+        { instance_id: 'local', machine_id: 'local', id: 'sp-beta', label: 'Beta', source: 'herdrem', cwd: '/srv/beta' },
+      ],
+    })
+
+    const wrapper = mount(NewCoreSessionModal, {
+      props: {
+        initialInstanceId: 'local',
+        initialMachineId: 'local',
+        initialSpaceId: 'sp-hr',
+        initialCwd: '/srv/alpha',
+      },
+    })
+    await nextTick()
+
+    expect((wrapper.get('[data-testid="core-space-select"]').element as HTMLSelectElement).value).toBe('sp-hr')
+    await wrapper.find('form').trigger('submit')
+    const call = vi.mocked(ws.send).mock.calls[0][0] as CoreSessionRunReq
+    expect(call.space_id).toBe('sp-hr')
+    expect(call.cwd).toBe('/srv/alpha')
+    wrapper.unmount()
+
+    // Selecting a Space with default cwd while cwd input is blank fills cwd automatically.
+    vi.mocked(ws.send).mockClear()
+    const wrapper2 = mount(NewCoreSessionModal)
+    await nextTick()
+    await wrapper2.get('[data-testid="core-space-select"]').setValue('sp-beta')
+    await nextTick()
+    await wrapper2.find('form').trigger('submit')
+    const call2 = vi.mocked(ws.send).mock.calls[0][0] as CoreSessionRunReq
+    expect(call2.space_id).toBe('sp-beta')
+    expect(call2.cwd).toBe('/srv/beta')
+    wrapper2.unmount()
+  })
 })

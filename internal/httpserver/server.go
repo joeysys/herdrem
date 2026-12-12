@@ -1153,7 +1153,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		hello.Features = append(hello.Features, "input-history")
 	}
 	if s.svc != nil && s.svc.HasCore() {
-		hello.Features = append(hello.Features, "core-sessions", "core-attach", "core-approval")
+		hello.Features = append(hello.Features, "core-sessions", "core-attach", "core-approval", "core-spaces")
 	}
 	if data, err := json.Marshal(hello); err == nil {
 		_ = conn.Write(ctx, websocket.MessageText, data)

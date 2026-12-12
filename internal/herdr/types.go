@@ -41,8 +41,9 @@ type Pane struct {
 	OptionLabels          []string         `json:"option_labels,omitempty"` // approval display labels
 	PromptID              string           `json:"prompt_id,omitempty"`     // sha256 of the visible screen at menu parse; feature prompt-guard
 	TabID                 string           `json:"tab_id,omitempty"`
+	Name                  string           `json:"name,omitempty"`       // agent/pane name from snapshot agents[].name
 	Label                 string           `json:"label,omitempty"`
-	TabLabel              string           `json:"tab_label,omitempty"`        // filled from the snapshot tabs[], not a herdr pane field
+	TabLabel              string           `json:"tab_label,omitempty"`  // filled from the snapshot tabs[], not a herdr pane field
 	WorkspaceOrder        *int             `json:"workspace_order,omitempty"`  // herdr workspace number; nil when this poll did not see the workspace
 	WorkspaceLinked       bool             `json:"workspace_linked,omitempty"` // worktree.is_linked_worktree; false is a primary checkout
 	LastActive            int64            `json:"last_active,omitempty"`      // epoch seconds of last content change
@@ -68,6 +69,7 @@ type ScrollInfo struct {
 type Agent struct {
 	PaneID         string           `json:"pane_id"`
 	TerminalID     string           `json:"terminal_id,omitempty"`
+	Name           string           `json:"name,omitempty"`
 	Agent          string           `json:"agent,omitempty"`
 	AgentSession   *AgentSessionRef `json:"agent_session,omitempty"`
 	AgentStatus    string           `json:"agent_status,omitempty"`

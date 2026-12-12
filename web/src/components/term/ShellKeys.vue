@@ -1,25 +1,41 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { useTerminalStore } from '../../stores/terminal'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useCmdHistoryStore } from '../../stores/cmdHistory'
+import { useConnectionStore } from '../../stores/connection'
 import { useHaptic } from '../../composables/useHaptic'
+import { useHistorySuggest } from '../../composables/useHistorySuggest'
 import { useKeyRepeat } from '../../composables/useKeyRepeat'
 import { useQuickPopover } from '../../composables/useQuickPopover'
-import { useWrappingInput } from '../../composables/useWrappingInput'
-import { useConnectionStore } from '../../stores/connection'
-import {
-  detectMenu, isStickyChoice, menuLabel,
-} from '../../utils/menu'
+import { caretOnEdgeLine, useWrappingInput } from '../../composables/useWrappingInput'
+import { createTuiTerminalTransport } from '../../composables/tuiTerminalTransport'
+import { insertSnippet, prependSnippet } from '../../utils/inputFill'
+import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
+import { autoFocus } from '../../utils/softKeyboard'
 import { safeStorage } from '../../utils/storage'
 import type { Pane } from '../../api/types'
+import type {
+  TerminalApprovalOption,
+  TerminalSendOutcome,
+  TerminalSendResult,
+  TerminalSessionTransport,
+} from '../../types/terminalTransport'
 import { useKeyRowConfig } from '../../composables/useKeyRowConfig'
 import ArrowPad from './ArrowPad.vue'
+import HistorySuggest from './HistorySuggest.vue'
 import KeyRowConfigModal from './KeyRowConfigModal.vue'
 
-const props = defineProps<{ pane: Pane | null; modelValue?: string; secret?: boolean; busy?: boolean }>()
+const props = defineProps<{
+  pane?: Pane | null
+  transport?: TerminalSessionTransport | null
+  modelValue?: string
+  secret?: boolean
+  busy?: boolean
+}>()
 const emit = defineEmits<{
   'update:modelValue': [value: string]
   fill: [text: string]
   edit: []
+  history: []
   submit: []
   cancel: []
   // The optional input box reports key/focus events so TermView can drive
@@ -28,7 +44,17 @@ const emit = defineEmits<{
   inputFocus: [focused: boolean]
 }>()
 
-const term = useTerminalStore()
+const fallbackTransport = createTuiTerminalTransport(() => props.pane ?? null)
+const activeTransport = computed<TerminalSessionTransport>(() => props.transport ?? fallbackTransport)
+const meta = computed(() => activeTransport.value.meta.value)
+const caps = computed(() => activeTransport.value.capabilities.value)
+
+// Self-managed mode: backend owns the shell input directly without a parent
+// inline <pre> prompt sharing a v-model (e.g. Core & future VT backends).
+const selfManaged = computed(() => Boolean(props.transport) && props.modelValue === undefined)
+
+const conn = useConnectionStore()
+const history = useCmdHistoryStore()
 const { haptic } = useHaptic()
 const { start, stop } = useKeyRepeat()
 
@@ -37,7 +63,12 @@ const arrowBtnEl = ref<HTMLElement | null>(null)
 const rootEl = ref<HTMLElement | null>(null)
 const arrowPos = ref({ left: -1, right: -1, bottom: 0 })
 const isDesktop = ref(typeof window !== 'undefined' && window.matchMedia('(hover: hover) and (pointer: fine)').matches)
-const agentName = computed(() => String(props.pane?.display_agent || props.pane?.agent || ''))
+const agentName = computed(() => meta.value.agentName)
+const isReadonly = computed(() => meta.value.readonly)
+
+function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
+  return typeof value === 'object' && value !== null && 'then' in value && typeof (value as Promise<T>).then === 'function'
+}
 
 // --- quick popover (shell cmds only in shell mode) ---
 const qp = useQuickPopover(() => agentName.value, 'shell')
@@ -50,9 +81,16 @@ function hoverCmds() {
   qp.btnEl.value = qpBtnCmdsEl.value
   qp.hoverOpen('shellCmds')
 }
-function qpFill(text: string) {
+function qpFill(snippet: string) {
   haptic()
-  emit('fill', text)
+  if (selfManaged.value) {
+    if (!effectiveSecret.value && !isReadonly.value) {
+      if (!showInput.value) showInput.value = true
+      insertIntoBox(snippet, 'prepend')
+    }
+  } else {
+    emit('fill', snippet)
+  }
   qp.close()
 }
 function qpEdit() {
@@ -60,6 +98,7 @@ function qpEdit() {
   qp.close()
 }
 function toggleArrows() {
+  if (isReadonly.value) return
   showArrows.value = !showArrows.value
   if (showArrows.value && arrowBtnEl.value) {
     const r = arrowBtnEl.value.getBoundingClientRect()
@@ -67,7 +106,7 @@ function toggleArrows() {
     // sits at the bottom of the scroll area just above this bar — ~two line
     // heights of gap keeps the pad from covering the line being typed.
     const top = rootEl.value?.getBoundingClientRect().top ?? r.top
-    const bottom = window.innerHeight - top + 44
+    const bottom = window.innerHeight - top + (caps.value.inlineShellInput ? 44 : 12)
     if (isDesktop.value) {
       arrowPos.value = { left: r.left, right: -1, bottom }
     } else {
@@ -82,6 +121,7 @@ let ctrlTimer: ReturnType<typeof setTimeout> | null = null
 const CTRL_SKIP = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Up', 'Down', 'Left', 'Right'])
 
 function toggleCtrl() {
+  if (isReadonly.value) return
   ctrlActive.value = !ctrlActive.value
   if (ctrlTimer) clearTimeout(ctrlTimer)
   if (ctrlActive.value) ctrlTimer = setTimeout(() => (ctrlActive.value = false), 5000)
@@ -99,77 +139,196 @@ function resetCtrl() {
   if (ctrlTimer) { clearTimeout(ctrlTimer); ctrlTimer = null }
 }
 
-// --- approval options (shell panes can also get blocked) ---
-interface ApproveOption { payload: string; label: string; full: string; index: number; tone: 'yes' | 'no' | 'neutral'; sticky: boolean }
+// --- approval options provided by the active transport ---
+const approvalState = computed(() => activeTransport.value.approval.value)
+const showApprovalBar = computed(() => Boolean(approvalState.value && approvalState.value.options.length > 0))
 
-const isBlocked = computed(() => (props.pane?.status || '').toLowerCase().includes('block'))
-
-const approveOptions = computed<ApproveOption[]>(() => {
-  const p = props.pane
-  if (!p) return []
-  let options = p.options || []
-  let labels = p.option_labels || []
-  if (!options.length && term.content) {
-    const parsed = detectMenu(term.content)
-    options = parsed.options
-    labels = parsed.labels
-  }
-  if (!options.length) {
-    return [
-      { payload: 'y', label: 'y · approve', full: 'approve', index: 0, tone: 'yes', sticky: false },
-      { payload: 'n', label: 'n · deny', full: 'deny', index: 1, tone: 'no', sticky: false },
-    ]
-  }
-  return options.slice(0, 4).map((payload, i) => {
-    const full = labels[i] || payload
-    return {
-      payload,
-      label: menuLabel(full) || payload,
-      full,
-      index: i,
-      tone: toneFor(payload, full),
-      sticky: isStickyChoice(full),
-    }
-  })
-})
-
-function toneFor(payload: string, label?: string): 'yes' | 'no' | 'neutral' {
-  const s = `${payload} ${label || ''}`.toLowerCase()
-  if (/\byes\b|approve|allow|accept|continue|^y\b/.test(s)) return 'yes'
-  if (/\bno\b|deny|reject|abort|skip|^n\b/.test(s)) return 'no'
-  return 'neutral'
-}
-
-function approve(opt: ApproveOption) {
+function approve(opt: TerminalApprovalOption) {
+  if (isReadonly.value || approvalState.value?.busy) return
   haptic(18)
-  term.respond(opt.payload, opt.index, true)
+  void activeTransport.value.approve(opt)
 }
 
 // --- optional input box ---
-// The inline prompt input inside the terminal stays the default; this toggle
-// reveals a regular input row below the key bar and is persisted per device.
+// On backends with an inline prompt inside the output (TUI), the box is
+// optional and persisted per device; on non-inline backends (Core / VT streams),
+// the box defaults open so shell commands can be entered immediately.
 const SHOW_INPUT_KEY = 'herdrem_shell_input'
-const showInput = ref(safeStorage.getItem(SHOW_INPUT_KEY) === 'true')
+const showInput = ref(
+  !caps.value.inlineShellInput ? true : safeStorage.getItem(SHOW_INPUT_KEY) === 'true',
+)
 watch(showInput, (v) => {
-  safeStorage.setItem(SHOW_INPUT_KEY, String(v))
+  if (caps.value.inlineShellInput) {
+    safeStorage.setItem(SHOW_INPUT_KEY, String(v))
+  }
 })
 
-// Shared command buffer — v-model bound to TermView's shellText so the inline
-// prompt and this box always show the same draft.
+// --- self-managed draft, secret mode, send ack & history (non-inline backends) ---
+const localText = ref('')
+const phase = ref<'idle' | 'sending'>('idle')
+const sendNote = ref('')
+const capturedTail = ref('')
+const boxFocused = ref(false)
+let alive = true
+let sendGen = 0
+
+const ownSecretLine = computed(() => {
+  if (!selfManaged.value || !caps.value.secretInput) return ''
+  const line = lastNonEmptyLine(meta.value.screenText)
+  return isSecretPrompt(line) ? line : ''
+})
+const effectiveSecret = computed(() => (selfManaged.value ? ownSecretLine.value !== '' : Boolean(props.secret)))
+const effectiveBusy = computed(() =>
+  selfManaged.value
+    ? (phase.value === 'sending' || Boolean(activeTransport.value.busy?.value))
+    : Boolean(props.busy),
+)
+const effectiveNote = computed(() =>
+  selfManaged.value ? (activeTransport.value.statusNote?.value || sendNote.value) : '',
+)
+
+watch(
+  () => meta.value.id,
+  (id) => {
+    if (!selfManaged.value) return
+    capturedTail.value = ''
+    sendNote.value = ''
+    phase.value = 'idle'
+    sendGen++
+    if (!id) {
+      localText.value = ''
+      return
+    }
+    localText.value = effectiveSecret.value ? '' : activeTransport.value.getDraft()
+    if (effectiveSecret.value) capturedTail.value = ownSecretLine.value
+  },
+  { immediate: true },
+)
+
+watch(localText, (t) => {
+  if (!selfManaged.value || effectiveSecret.value) return
+  if (meta.value.id) activeTransport.value.setDraft(t)
+})
+
+watch(
+  () => activeTransport.value.getDraft(),
+  (stored) => {
+    if (!selfManaged.value || effectiveSecret.value) return
+    if (stored !== localText.value) localText.value = stored
+  },
+)
+
+watch(ownSecretLine, (line, prev) => {
+  if (!selfManaged.value || line === prev) return
+  if (prev) localText.value = ''
+  capturedTail.value = line
+}, { immediate: true })
+
+watch(effectiveSecret, (on, was) => {
+  if (!selfManaged.value) return
+  if (on) {
+    localText.value = ''
+    showInput.value = true
+    return
+  }
+  if (was && meta.value.id) localText.value = activeTransport.value.getDraft()
+})
+
+function blankSecret() {
+  if (selfManaged.value && effectiveSecret.value) localText.value = ''
+}
+function onPageHide() {
+  if (document.visibilityState === 'hidden') blankSecret()
+}
+onMounted(() => document.addEventListener('visibilitychange', onPageHide))
+onUnmounted(() => {
+  alive = false
+  document.removeEventListener('visibilitychange', onPageHide)
+})
+watch(() => conn.status, (s) => {
+  if (s === 'disconnected') blankSecret()
+})
+
+// Shared command buffer — either v-model bound to TermView's shellText or
+// self-managed against activeTransport's per-session draft.
 const text = computed({
-  get: () => props.modelValue ?? '',
-  set: (v) => emit('update:modelValue', v),
+  get: () => (selfManaged.value ? localText.value : (props.modelValue ?? '')),
+  set: (v) => {
+    if (selfManaged.value) localText.value = v
+    else emit('update:modelValue', v)
+  },
 })
 
 const boxInputEl = ref<HTMLTextAreaElement | null>(null)
 const secretBoxEl = ref<HTMLInputElement | null>(null)
+
+function insertIntoBox(snippet: string, kind: 'append' | 'prepend' | 'replace') {
+  const el = boxInputEl.value
+  const r =
+    kind === 'replace'
+      ? { text: snippet, cursor: snippet.length }
+      : kind === 'prepend'
+        ? prependSnippet(localText.value, snippet)
+        : insertSnippet(localText.value, el ? el.selectionStart : null, snippet)
+  localText.value = r.text
+  nextTick(() => {
+    if (!el) return
+    if (kind === 'replace') el.focus()
+    else if (!autoFocus(el)) return
+    el.setSelectionRange(r.cursor, r.cursor)
+  })
+}
+
+watch(
+  () => activeTransport.value.fillSignal.value,
+  (sig) => {
+    if (!selfManaged.value || effectiveSecret.value || isReadonly.value || !sig) return
+    if (!showInput.value) showInput.value = true
+    insertIntoBox(sig.text, sig.kind)
+  },
+)
+
+// Shell prompt suggestions & ArrowUp/Down history recall (self-managed mode)
+const shellSuggest = useHistorySuggest({
+  text: localText,
+  kind: 'sh',
+  where: () => meta.value.where,
+  enabled: () => selfManaged.value && boxFocused.value && !effectiveSecret.value && !isReadonly.value,
+  accept: (cmd) => insertIntoBox(cmd, 'replace'),
+  openHistory: () => emit('history'),
+})
+
+let recalling = false
+let histCursor = -1
+let histDraft = ''
+watch(localText, () => {
+  if (!recalling) histCursor = -1
+}, { flush: 'sync' })
+
+function recallShellHistory(dir: 1 | -1): boolean {
+  const list = history.entries.filter((e) => (e.k ?? 'sh') === 'sh').map((e) => e.c)
+  if (!list.length) return false
+  if (histCursor < 0) histDraft = localText.value
+  const next = histCursor + dir
+  if (next < -1 || next >= list.length) return false
+  histCursor = next
+  recalling = true
+  localText.value = next < 0 ? histDraft : list[next]
+  recalling = false
+  nextTick(() => {
+    const el = boxInputEl.value
+    const at = localText.value.length
+    el?.setSelectionRange(at, at)
+  })
+  return true
+}
 
 function toggleInput() {
   haptic(8)
   showInput.value = !showInput.value
   if (showInput.value) {
     nextTick(() => {
-      if (props.secret) {
+      if (effectiveSecret.value) {
         secretBoxEl.value?.focus()
         return
       }
@@ -179,8 +338,57 @@ function toggleInput() {
   }
 }
 
+function runSend(outcome: TerminalSendOutcome, onDone: (result: TerminalSendResult) => void) {
+  if (!isPromise(outcome)) {
+    onDone(outcome)
+    return
+  }
+  const targetId = meta.value.id
+  const gen = ++sendGen
+  phase.value = 'sending'
+  sendNote.value = 'Sending'
+  void outcome.then((result) => {
+    if (!alive || gen !== sendGen || meta.value.id !== targetId) return
+    phase.value = 'idle'
+    if (document.activeElement === document.body) {
+      if (effectiveSecret.value) secretBoxEl.value?.focus()
+      else boxInputEl.value?.focus()
+    }
+    onDone(result)
+  })
+}
+
+function submitSelfManaged(force = false): boolean {
+  if (isReadonly.value || effectiveBusy.value) return false
+  const t = localText.value
+  if (!t) return false
+  haptic()
+  if (effectiveSecret.value) {
+    const tail = capturedTail.value || ownSecretLine.value
+    const outcome = activeTransport.value.sendSecret(t, tail)
+    localText.value = ''
+    runSend(outcome, (result) => {
+      sendNote.value = result.ok ? '' : (result.message || 'Send failed')
+    })
+    return true
+  }
+  const where = meta.value.where
+  const outcome = activeTransport.value.sendText(t, { submit: true, force })
+  runSend(outcome, (result) => {
+    if (!result.ok) {
+      sendNote.value = result.message || (result.reason === 'unconfirmed' ? 'Unconfirmed' : 'Send failed')
+      return
+    }
+    sendNote.value = ''
+    history.record(t, { kind: 'sh', ...where })
+    if (localText.value === t) localText.value = ''
+  })
+  return true
+}
+
 function submitInput(): boolean {
-  if (props.busy) return false
+  if (isReadonly.value || effectiveBusy.value) return false
+  if (selfManaged.value) return submitSelfManaged(false)
   const t = text.value
   if (!t) return false
   haptic()
@@ -190,8 +398,27 @@ function submitInput(): boolean {
   return true
 }
 
+function cancelSecretAction() {
+  if (!selfManaged.value) {
+    emit('cancel')
+    return
+  }
+  sendGen++
+  phase.value = 'idle'
+  sendNote.value = ''
+  activeTransport.value.clearStatusNote?.()
+  localText.value = ''
+  void activeTransport.value.sendKey('Ctrl+c')
+}
+
+function onOptionalPrefill() {
+  if (!selfManaged.value || isReadonly.value || effectiveBusy.value || effectiveSecret.value || !localText.value) return
+  haptic()
+  activeTransport.value.prefillText?.(localText.value)
+}
+
 function submitOrEnter() {
-  if (props.busy) return
+  if (isReadonly.value || effectiveBusy.value) return
   if (submitInput()) return
   sendKey('Enter')
 }
@@ -208,19 +435,41 @@ function onSecretEnter(e: KeyboardEvent) {
 defineExpose({
   inputEl: () => {
     if (!showInput.value) return null
-    return props.secret ? secretBoxEl.value : boxInputEl.value
+    return effectiveSecret.value ? secretBoxEl.value : boxInputEl.value
   },
   sendKey,
 })
 
 // Enter submits (or sends Enter when empty); long text wraps; Shift+Enter
-// adds a line where the relay can paste multi-line text.
-const conn = useConnectionStore()
-const wrap = useWrappingInput(boxInputEl, text, submitOrEnter, () => conn.hasFeature('send-text-paste'))
+// adds a line where the backend supports multi-line text.
+const wrap = useWrappingInput(boxInputEl, text, submitOrEnter, () => caps.value.multilineSubmit)
+
+function onBoxInput() {
+  wrap.onInput()
+  if (selfManaged.value && !effectiveBusy.value) {
+    sendNote.value = ''
+    activeTransport.value.clearStatusNote?.()
+  }
+}
 
 function onBoxKeydown(e: KeyboardEvent) {
   wrap.onKeydown(e)
+  if (selfManaged.value && !e.isComposing && !effectiveSecret.value) {
+    if (!shellSuggest.suggestions.value.length && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      const up = e.key === 'ArrowUp'
+      if (caretOnEdgeLine(e.target, up ? 'up' : 'down') && recallShellHistory(up ? 1 : -1)) {
+        e.preventDefault()
+        return
+      }
+    }
+    shellSuggest.onKeydown(e)
+  }
   emit('inputKeydown', e)
+}
+
+function onBoxFocus(focused: boolean) {
+  boxFocused.value = focused
+  emit('inputFocus', focused)
 }
 
 // --- special keys ---
@@ -234,31 +483,44 @@ function openConfig() {
 }
 
 function sendKey(key: string) {
+  if (isReadonly.value) return
   haptic(8)
-  term.sendKey(consumeCtrl(key))
+  void activeTransport.value.sendKey(consumeCtrl(key))
 }
 
 function pressSpecial(k: { key: string; repeat?: boolean }) {
+  if (isReadonly.value) return
   if (k.repeat) start(() => sendKey(k.key))
   else sendKey(k.key)
 }
 
 function onArrowKey(key: string) {
-  term.sendKey(consumeCtrl(key))
+  if (isReadonly.value) return
+  void activeTransport.value.sendKey(consumeCtrl(key))
 }
+
+const showOptionalPrefill = computed(() =>
+  Boolean(selfManaged.value && caps.value.optionalPrefill && activeTransport.value.prefillText && !effectiveSecret.value && !isReadonly.value && localText.value.length > 0),
+)
+const showForceSend = computed(() =>
+  Boolean(selfManaged.value && caps.value.forceSend && meta.value.blocked && !effectiveSecret.value && !isReadonly.value && localText.value.length > 0),
+)
 </script>
 
 <template>
   <div ref="rootEl" class="term-input">
-    <div v-if="isBlocked" class="approve-bar" role="group" aria-label="Approve">
+    <div v-if="showApprovalBar && approvalState" class="approve-bar" role="group" aria-label="Approve">
       <span class="approve-label">waiting</span>
+      <span v-if="approvalState.verified" class="qa-checked">Verified</span>
+      <p v-if="approvalState.note" class="qa-note" role="status">{{ approvalState.note }}</p>
       <button
-        v-for="opt in approveOptions"
-        :key="opt.payload + opt.index"
+        v-for="opt in approvalState.options"
+        :key="opt.key"
         type="button"
         class="appr-btn"
         :class="[opt.tone, { sticky: opt.sticky }]"
         :title="opt.full"
+        :disabled="approvalState.busy || isReadonly"
         @click="approve(opt)"
       >{{ opt.label }}</button>
     </div>
@@ -282,7 +544,7 @@ function onArrowKey(key: string) {
             type="button"
             class="key qp-btn cmds"
             :class="{ on: qp.open.value === 'shellCmds' }"
-            :disabled="!qp.shellCmdItems.value.length"
+            :disabled="isReadonly || !qp.shellCmdItems.value.length"
             aria-label="Shell commands"
             title="Shell commands"
             @click.stop="openCmds"
@@ -296,6 +558,7 @@ function onArrowKey(key: string) {
           type="button"
           class="key arrows"
           :class="{ active: showArrows }"
+          :disabled="isReadonly"
           aria-label="Arrow pad"
           title="Arrow keys pad"
           @click="toggleArrows"
@@ -306,6 +569,7 @@ function onArrowKey(key: string) {
           type="button"
           class="key ctrl"
           :class="{ active: ctrlActive }"
+          :disabled="isReadonly"
           aria-label="Ctrl modifier"
           :aria-pressed="ctrlActive"
           title="Ctrl modifier (next key sent as Ctrl+key)"
@@ -316,6 +580,7 @@ function onArrowKey(key: string) {
           type="button"
           class="key"
           :class="{ danger: item.danger }"
+          :disabled="isReadonly"
           :aria-label="item.key"
           :title="item.key"
           @pointerdown="pressSpecial(item as { key: string; repeat?: boolean })"
@@ -341,10 +606,21 @@ function onArrowKey(key: string) {
       />
     </Teleport>
 
+    <HistorySuggest
+      v-if="selfManaged && !effectiveSecret && !isReadonly"
+      class="suggest-float"
+      :items="shellSuggest.suggestions.value"
+      :typed="localText"
+      :active="shellSuggest.active.value"
+      @pick="(cmd) => insertIntoBox(cmd, 'replace')"
+    />
+
+    <p v-if="effectiveNote" class="send-note" role="status" :title="effectiveNote">{{ effectiveNote }}</p>
+
     <form v-if="showInput" class="input-row" @submit.prevent="submitInput">
       <span class="prompt" aria-hidden="true">❯</span>
       <input
-        v-if="secret"
+        v-if="effectiveSecret"
         ref="secretBoxEl"
         v-model="text"
         class="cmd"
@@ -356,10 +632,11 @@ function onArrowKey(key: string) {
         enterkeyhint="send"
         aria-label="Password"
         placeholder="password"
-        :readonly="busy"
+        :disabled="isReadonly"
+        :readonly="effectiveBusy"
         @keydown.enter="onSecretEnter"
-        @focus="emit('inputFocus', true)"
-        @blur="emit('inputFocus', false)"
+        @focus="onBoxFocus(true)"
+        @blur="onBoxFocus(false)"
       />
       <textarea
         v-else
@@ -367,25 +644,48 @@ function onArrowKey(key: string) {
         v-model="text"
         class="cmd"
         rows="1"
-        placeholder="send to shell…"
+        :placeholder="isReadonly ? 'session finished' : 'send to shell…'"
         autocomplete="off"
         autocapitalize="off"
         autocorrect="off"
         spellcheck="false"
         :enterkeyhint="wrap.enterKeyHint.value"
         aria-label="Command to send to shell"
+        :disabled="isReadonly"
+        :readonly="effectiveBusy"
         @beforeinput="wrap.onBeforeInput"
-        @input="wrap.onInput"
+        @input="onBoxInput"
         @keydown.ctrl.enter.prevent="submitOrEnter"
         @keydown.meta.enter.prevent="submitOrEnter"
         @keydown="onBoxKeydown"
-        @focus="emit('inputFocus', true)"
-        @blur="emit('inputFocus', false)"
+        @focus="onBoxFocus(true)"
+        @blur="onBoxFocus(false)"
       ></textarea>
-      <button v-if="secret" type="button" class="send-btn" aria-label="Cancel" @click="emit('cancel')">Cancel</button>
-      <button type="submit" class="send-btn" :disabled="busy || !text.length" :aria-label="secret ? 'Send password' : 'Send command to shell'">send</button>
+      <button v-if="effectiveSecret" type="button" class="send-btn" aria-label="Cancel" @click="cancelSecretAction">Cancel</button>
+      <button
+        v-if="showOptionalPrefill"
+        type="button"
+        class="aux-btn prefill-btn"
+        :disabled="effectiveBusy"
+        :title="activeTransport.prefillHint?.(localText)"
+        @click="onOptionalPrefill"
+      >pre-fill</button>
+      <button
+        v-if="showForceSend"
+        type="button"
+        class="aux-btn force-btn"
+        :disabled="effectiveBusy"
+        title="Force send to the blocked terminal"
+        @click="submitSelfManaged(true)"
+      >force</button>
+      <button
+        type="submit"
+        class="send-btn"
+        :disabled="isReadonly || effectiveBusy || !text.length"
+        :aria-label="effectiveSecret ? 'Send password' : 'Send command to shell'"
+      >send</button>
     </form>
-    <button v-else-if="secret" type="button" class="send-btn secret-cancel" aria-label="Cancel" @click="emit('cancel')">Cancel</button>
+    <button v-else-if="effectiveSecret" type="button" class="send-btn secret-cancel" aria-label="Cancel" @click="cancelSecretAction">Cancel</button>
 
     <Teleport to="body">
       <div v-if="qp.open.value === 'shellCmds'" class="qp-pop" :style="{ left: qp.pos.value.left + 'px', bottom: qp.pos.value.bottom + 'px' }" @click.stop @mouseenter="qp.cancelClose()" @mouseleave="qp.hoverClose()">
@@ -422,6 +722,34 @@ function onArrowKey(key: string) {
   padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
 }
 
+.suggest-float {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 6px);
+  z-index: 15;
+}
+
+.send-note {
+  position: absolute;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 16;
+  max-width: min(72%, 28rem);
+  margin: 0;
+  padding: 2px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--amber);
+  background: var(--surface);
+  border: var(--ui-bw, 1px) solid var(--amber-border, rgba(251, 191, 36, 0.45));
+  border-radius: 999px;
+}
+
 .approve-bar {
   display: flex;
   align-items: center;
@@ -441,6 +769,18 @@ function onArrowKey(key: string) {
   color: var(--red);
   animation: pulse 1.2s ease-in-out infinite;
 }
+.qa-checked {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  color: var(--green);
+}
+.qa-note {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--amber);
+}
 .appr-btn {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
@@ -451,6 +791,7 @@ function onArrowKey(key: string) {
   transition: transform 0.1s, filter 0.15s;
 }
 .appr-btn:active { transform: scale(0.94); }
+.appr-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .appr-btn.yes { color: var(--on-green, #06281a); background: var(--green); border-color: var(--green); }
 .appr-btn.yes:hover { filter: brightness(1.12); }
 .appr-btn.no { color: var(--red); background: transparent; border-color: var(--red-border, rgba(248, 113, 113, 0.5)); }
@@ -475,10 +816,11 @@ function onArrowKey(key: string) {
   user-select: none;
   transition: transform 0.08s, background 0.15s, color 0.15s;
 }
-.key:hover { background: var(--surface-3); color: var(--text); }
-.key:active { transform: translateY(1px); border-bottom-width: var(--ui-bw, 1px); }
+.key:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.key:active:not(:disabled) { transform: translateY(1px); border-bottom-width: var(--ui-bw, 1px); }
+.key:disabled { opacity: 0.45; cursor: not-allowed; }
 .key.danger { color: var(--red); }
-.key.danger:hover { background: var(--red-soft); }
+.key.danger:hover:not(:disabled) { background: var(--red-soft); }
 .key.ctrl.active, .key.arrows.active, .key.input-toggle.active {
   color: var(--blue);
   background: var(--blue-soft);
@@ -549,6 +891,28 @@ function onArrowKey(key: string) {
 .send-btn:hover:not(:disabled) { filter: brightness(1.2); }
 .send-btn:active:not(:disabled) { transform: scale(0.94); }
 .send-btn:disabled { opacity: var(--disabled-opacity, 0.35); border-style: var(--disabled-bs, solid); cursor: default; }
+
+.aux-btn {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  background: transparent;
+  border-radius: var(--radius);
+  padding: 6px 9px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aux-btn.prefill-btn {
+  color: var(--blue);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, 0.4));
+}
+.aux-btn.force-btn {
+  color: var(--orange);
+  border: var(--ui-bw, 1px) solid var(--orange);
+}
+.aux-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* Quick popover buttons inline in key-row */
 .qp-wrap { position: relative; flex-shrink: 0; }

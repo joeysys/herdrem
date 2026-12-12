@@ -25,12 +25,19 @@ const (
 	remoteAuthCacheTTL    = 60 * time.Second
 	maxRemoteAuthEntries  = 1024
 	remoteCheckTimeout    = 5 * time.Second
+	branchCacheTTL        = 15 * time.Second
+	maxBranchEntries      = 1024
+	branchCheckTimeout    = 3 * time.Second
 )
 
 // RemoteRootChecker verifies on the target remote host whether path resolves
 // (through symlinks on that host) inside one of roots. Implementations must
 // fail closed (return false) when verification cannot be confirmed.
 type RemoteRootChecker func(ctx context.Context, host, path string, roots []string) bool
+
+// BranchResolver returns the current git branch for (host, cwd), or "" when
+// cwd is not inside a git worktree or the lookup fails.
+type BranchResolver func(ctx context.Context, host, cwd string) string
 
 // InstanceOptions configures one managed Core instance.
 type InstanceOptions struct {
@@ -39,6 +46,7 @@ type InstanceOptions struct {
 	AllowedRoots      []string          // Optional approved cwd roots for File/Git & terminal.run
 	MachineHostMap    map[string]string // Optional machine alias -> relay host mapping for remote File/Git
 	RemoteRootChecker RemoteRootChecker // Optional override for testing remote root resolution
+	BranchResolver    BranchResolver    // Optional override for testing git branch resolution
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
 	Logger            *slog.Logger
@@ -46,6 +54,11 @@ type InstanceOptions struct {
 
 type remoteAuthEntry struct {
 	ok        bool
+	expiresAt time.Time
+}
+
+type branchCacheEntry struct {
+	branch    string
 	expiresAt time.Time
 }
 
@@ -74,6 +87,7 @@ type Instance struct {
 	allowedRoots      []string
 	machineHostMap    map[string]string
 	remoteRootChecker RemoteRootChecker
+	branchResolver    BranchResolver
 	initialBackoff    time.Duration
 	maxBackoff        time.Duration
 	logger            *slog.Logger
@@ -86,19 +100,26 @@ type Instance struct {
 	snapGen       uint64            // subGen of most recent full snapshot / missed rebuild
 	termGen       map[string]uint64 // native address -> subGen of most recent event
 	removedGen    map[string]uint64 // native address -> subGen of most recent removed event
-	pendingRuns   int               // terminal.run RPCs currently in flight
-	hasDocGet     bool
-	hasAttach     bool
-	machines      []MachineView
-	knownMachines map[string]struct{}
-	layouts       map[string]machineLayout // machineID -> parsed herdr-app layout
-	spaces        []SpaceInfo
-	addrTab       map[string]tabMeta // qualified nativeAddress -> tabMeta across all machines
+	pendingRuns    int // terminal.run RPCs currently in flight
+	hasDocGet      bool
+	hasDocSet      bool
+	hasTermLabel   bool
+	hasAttach      bool
+	machines       []MachineView
+	knownMachines  map[string]struct{}
+	layouts        map[string]machineLayout // machineID -> parsed herdr-app layout
+	managedLayouts map[string]managedLayout // machineID -> parsed herdrem-spaces doc
+	spaces         []SpaceInfo
+	addrTab        map[string]tabMeta // qualified nativeAddress -> tabMeta across all machines
 
 	remoteMu       sync.Mutex
 	remoteAuth     map[string]remoteAuthEntry // "host\x00cwd" -> UI capability verdict
 	remoteInFlight map[string]bool            // "host\x00cwd" -> async probe running
 	probeCtx       context.Context
+
+	branchMu       sync.Mutex
+	branchCache    map[string]branchCacheEntry // "host\x00cwd" -> cached git branch
+	branchInFlight map[string]bool             // "host\x00cwd" -> async branch lookup running
 
 	onChange func()
 }
@@ -137,12 +158,17 @@ func NewInstance(opts InstanceOptions) *Instance {
 	if checker == nil {
 		checker = checkRemotePathWithinRoots
 	}
+	branchRes := opts.BranchResolver
+	if branchRes == nil {
+		branchRes = resolveGitBranch
+	}
 	return &Instance{
 		id:                id,
 		client:            opts.Client,
 		allowedRoots:      cleanRoots(opts.AllowedRoots),
 		machineHostMap:    cloneStringMap(opts.MachineHostMap),
 		remoteRootChecker: checker,
+		branchResolver:    branchRes,
 		initialBackoff:    initBackoff,
 		maxBackoff:        maxBackoff,
 		logger:            logger,
@@ -155,9 +181,12 @@ func NewInstance(opts InstanceOptions) *Instance {
 		removedGen:     make(map[string]uint64),
 		knownMachines:  make(map[string]struct{}),
 		layouts:        make(map[string]machineLayout),
+		managedLayouts: make(map[string]managedLayout),
 		addrTab:        make(map[string]tabMeta),
 		remoteAuth:     make(map[string]remoteAuthEntry),
 		remoteInFlight: make(map[string]bool),
+		branchCache:    make(map[string]branchCacheEntry),
+		branchInFlight: make(map[string]bool),
 		probeCtx:       context.Background(),
 	}
 }
@@ -304,6 +333,8 @@ func (inst *Instance) runOnce(ctx context.Context) (wasReady bool, incompatible 
 	layoutDone := make(chan struct{})
 	go func() {
 		defer close(layoutDone)
+		branchTicker := time.NewTicker(branchCacheTTL)
+		defer branchTicker.Stop()
 		for {
 			select {
 			case <-connCtx.Done():
@@ -316,6 +347,11 @@ func (inst *Instance) runOnce(ctx context.Context) (wasReady bool, incompatible 
 				if connCtx.Err() == nil {
 					inst.notifyChange()
 				}
+			case <-branchTicker.C:
+				if connCtx.Err() != nil {
+					return
+				}
+				inst.scheduleBranchRefreshes()
 			}
 		}
 	}()
@@ -387,6 +423,14 @@ func (inst *Instance) runOnce(ctx context.Context) (wasReady bool, incompatible 
 					queueRefresh()
 				} else {
 					inst.notifyChange()
+					if ev.Type == "created" {
+						inst.mu.RLock()
+						canAuto := inst.hasDocGet && inst.hasDocSet
+						inst.mu.RUnlock()
+						if canAuto {
+							queueRefresh()
+						}
+					}
 				}
 			}
 		}
@@ -423,13 +467,18 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 		Detail:     "",
 	}
 	inst.hasDocGet = hello.HasMethod("doc.get")
+	inst.hasDocSet = hello.HasMethod("doc.set")
+	inst.hasTermLabel = hello.HasMethod("terminal.label")
 	inst.hasAttach = hello.HasMethod("terminal.attach")
+	inst.status.CanManageSpaces = inst.hasDocGet && inst.hasDocSet
+	inst.status.CanLabel = inst.hasTermLabel
 	if !inst.hasDocGet {
 		// No layout document on this Core: drop stale layout/machine state
 		// from a previous connection. The worker refreshes machines
 		// independently of doc.get.
 		inst.machines = nil
 		inst.layouts = make(map[string]machineLayout)
+		inst.managedLayouts = make(map[string]managedLayout)
 		inst.spaces = nil
 		inst.addrTab = make(map[string]tabMeta)
 	}
@@ -840,7 +889,8 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 		var d struct {
 			Name string `json:"name"`
 		}
-		if json.Unmarshal(ev.Data, &d) != nil || (d.Name != "" && d.Name != "herdr-app") {
+		if json.Unmarshal(ev.Data, &d) != nil ||
+			(d.Name != "" && d.Name != HerdrAppDocName && d.Name != HerdremSpacesDocName) {
 			inst.mu.Unlock()
 			return false
 		}
@@ -876,6 +926,8 @@ func (inst *Instance) refreshAllLayouts(ctx context.Context) {
 		}
 		active[m] = true
 		inst.refreshLayoutForMachine(ctx, m)
+		inst.refreshManagedSpacesForMachine(ctx, m)
+		inst.ensureDefaultSpacesForMachine(ctx, m)
 	}
 	if ctx.Err() != nil {
 		return
@@ -884,6 +936,11 @@ func (inst *Instance) refreshAllLayouts(ctx context.Context) {
 	for m := range inst.layouts {
 		if !active[m] {
 			delete(inst.layouts, m)
+		}
+	}
+	for m := range inst.managedLayouts {
+		if !active[m] {
+			delete(inst.managedLayouts, m)
 		}
 	}
 	inst.rebuildMergedLayoutsLocked()
@@ -980,8 +1037,15 @@ func (inst *Instance) refreshLayoutForMachine(ctx context.Context, machineID str
 }
 
 func (inst *Instance) rebuildMergedLayoutsLocked() {
-	machines := make([]string, 0, len(inst.layouts))
+	mset := make(map[string]struct{}, len(inst.layouts)+len(inst.managedLayouts))
 	for m := range inst.layouts {
+		mset[m] = struct{}{}
+	}
+	for m := range inst.managedLayouts {
+		mset[m] = struct{}{}
+	}
+	machines := make([]string, 0, len(mset))
+	for m := range mset {
 		machines = append(machines, m)
 	}
 	sort.Slice(machines, func(i, j int) bool {
@@ -997,9 +1061,30 @@ func (inst *Instance) rebuildMergedLayoutsLocked() {
 	addrTab := make(map[string]tabMeta)
 	for _, m := range machines {
 		ml := inst.layouts[m]
-		spaces = append(spaces, ml.spaces...)
+		appIDs := make(map[string]struct{}, len(ml.spaces))
+		for _, sp := range ml.spaces {
+			sp.Source = SpaceSourceApp
+			appIDs[sp.ID] = struct{}{}
+			spaces = append(spaces, sp)
+		}
 		for addr, tm := range ml.addrTab {
 			addrTab[addr] = tm
+		}
+		managed := inst.managedLayouts[m]
+		for _, rec := range managed.spaces {
+			if _, dup := appIDs[rec.ID]; dup {
+				continue
+			}
+			ord := rec.Order
+			spaces = append(spaces, SpaceInfo{
+				InstanceID: inst.id,
+				MachineID:  m,
+				ID:         rec.ID,
+				Label:      rec.Label,
+				Source:     SpaceSourceHerdrem,
+				Cwd:        rec.Cwd,
+				Order:      &ord,
+			})
 		}
 	}
 	inst.spaces = spaces
@@ -1088,6 +1173,7 @@ func parseHerdrAppLayout(instanceID, machineID string, raw json.RawMessage) ([]S
 			MachineID:  machineID,
 			ID:         sp.ID,
 			Label:      spLabel,
+			Source:     SpaceSourceApp,
 		}
 		for _, tb := range sp.Tabs {
 			if tb.ID == "" {
@@ -1262,6 +1348,141 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func (inst *Instance) getProbeCtx() context.Context {
+	inst.remoteMu.Lock()
+	ctx := inst.probeCtx
+	inst.remoteMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// lookupBranchNonBlocking returns the cached git branch for an authorized
+// (host, cwd) pair without ever blocking on git or SSH I/O. Missing or expired
+// entries trigger a coalesced background lookup that notifies listeners only
+// when the resolved branch actually changes.
+func (inst *Instance) lookupBranchNonBlocking(host, cwd string) string {
+	if host == "" || strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	key := host + "\x00" + cwd
+	now := time.Now()
+	parentCtx := inst.getProbeCtx()
+	inst.branchMu.Lock()
+	ent, hasEntry := inst.branchCache[key]
+	fresh := hasEntry && now.Before(ent.expiresAt)
+	if fresh {
+		inst.branchMu.Unlock()
+		return ent.branch
+	}
+	if !inst.branchInFlight[key] {
+		inst.branchInFlight[key] = true
+		go inst.runBranchProbe(parentCtx, key, host, cwd)
+	}
+	inst.branchMu.Unlock()
+	// Keep the last known branch while a background refresh is in flight so
+	// cards never flicker blank on cache expiry.
+	return ent.branch
+}
+
+func (inst *Instance) runBranchProbe(parentCtx context.Context, key, host, cwd string) {
+	probeCtx, cancel := context.WithTimeout(parentCtx, branchCheckTimeout)
+	branch := inst.branchResolver(probeCtx, host, cwd)
+	cancel()
+
+	changed := false
+	inst.branchMu.Lock()
+	if parentCtx.Err() == nil {
+		prev := inst.branchCache[key].branch
+		now := time.Now()
+		if len(inst.branchCache) >= maxBranchEntries {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range inst.branchCache {
+				if !now.Before(e.expiresAt) {
+					delete(inst.branchCache, k)
+					continue
+				}
+				if oldest.IsZero() || e.expiresAt.Before(oldest) {
+					oldestKey = k
+					oldest = e.expiresAt
+				}
+			}
+			if len(inst.branchCache) >= maxBranchEntries && oldestKey != "" {
+				delete(inst.branchCache, oldestKey)
+			}
+		}
+		inst.branchCache[key] = branchCacheEntry{branch: branch, expiresAt: now.Add(branchCacheTTL)}
+		changed = branch != prev
+	}
+	delete(inst.branchInFlight, key)
+	inst.branchMu.Unlock()
+
+	if parentCtx.Err() == nil && changed {
+		inst.notifyChange()
+	}
+}
+
+func (inst *Instance) scheduleBranchRefreshes() {
+	snap := inst.captureSnapshot()
+	seen := make(map[string]struct{}, len(snap.terminals))
+	for _, t := range snap.terminals {
+		cwd := t.Cwd
+		if t.Foreground != nil && t.Foreground.Cwd != "" {
+			cwd = t.Foreground.Cwd
+		}
+		if strings.TrimSpace(cwd) == "" {
+			continue
+		}
+		machineID, _ := SplitMachineAddress(t.Address)
+		fileHost, fileOK := inst.authorizeFileHostNonBlocking(machineID, cwd)
+		if !fileOK {
+			continue
+		}
+		key := fileHost + "\x00" + cwd
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		inst.lookupBranchNonBlocking(fileHost, cwd)
+	}
+}
+
+func resolveGitBranch(ctx context.Context, host, cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if host == "" || cwd == "" || strings.HasPrefix(host, "-") {
+		return ""
+	}
+	if host == "local" {
+		abs, err := filepath.Abs(cwd)
+		if err != nil {
+			return ""
+		}
+		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			return ""
+		}
+		cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", abs, "branch", "--show-current")
+		cmd.Cancel = func() error { return cmd.Process.Kill() }
+		out, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if !filepath.IsAbs(cwd) {
+		return ""
+	}
+	remoteCmd := "git --no-optional-locks -C " + shellQuote(cwd) + " branch --show-current"
+	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, remoteCmd)
+	cmd.Cancel = func() error { return cmd.Process.Kill() }
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // AllowedCwdForRun performs a fresh verification at launch time of whether cwd
 // is permitted for `terminal.run` on the target machine (`on` or local).
 // Never relies on cached positive authorization verdicts; remote targets are
@@ -1344,11 +1565,12 @@ func pathWithinAllowedRoots(path string, roots []string) bool {
 }
 
 type instanceSnapshot struct {
-	status    SourceStatus
-	hasAttach bool
-	terminals []Terminal
-	layouts   map[string]machineLayout
-	addrTab   map[string]tabMeta
+	status         SourceStatus
+	hasAttach      bool
+	terminals      []Terminal
+	layouts        map[string]machineLayout
+	managedLayouts map[string]managedLayout
+	addrTab        map[string]tabMeta
 }
 
 func (inst *Instance) captureSnapshot() instanceSnapshot {
@@ -1374,16 +1596,21 @@ func (inst *Instance) captureSnapshot() instanceSnapshot {
 		}
 		layouts[m] = machineLayout{spaceMap: sm, tabMap: tm, addrTab: at}
 	}
+	managedLayouts := make(map[string]managedLayout, len(inst.managedLayouts))
+	for m, ml := range inst.managedLayouts {
+		managedLayouts[m] = cloneManagedLayout(ml)
+	}
 	at := make(map[string]tabMeta, len(inst.addrTab))
 	for k, v := range inst.addrTab {
 		at[k] = v
 	}
 	return instanceSnapshot{
-		status:    inst.status,
-		hasAttach: inst.hasAttach,
-		terminals: terms,
-		layouts:   layouts,
-		addrTab:   at,
+		status:         inst.status,
+		hasAttach:      inst.hasAttach,
+		terminals:      terms,
+		layouts:        layouts,
+		managedLayouts: managedLayouts,
+		addrTab:        at,
 	}
 }
 
@@ -1393,7 +1620,7 @@ func (inst *Instance) Sessions() []SessionView {
 	snap := inst.captureSnapshot()
 	out := make([]SessionView, 0, len(snap.terminals))
 	for _, t := range snap.terminals {
-		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.layouts, snap.addrTab))
+		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.layouts, snap.managedLayouts, snap.addrTab))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedMS != out[j].CreatedMS {
@@ -1409,6 +1636,7 @@ func (inst *Instance) buildSessionView(
 	status SourceStatus,
 	hasAttach bool,
 	layouts map[string]machineLayout,
+	managedLayouts map[string]managedLayout,
 	addrTab map[string]tabMeta,
 ) SessionView {
 	machineID, nativeID := SplitMachineAddress(t.Address)
@@ -1425,27 +1653,62 @@ func (inst *Instance) buildSessionView(
 	}
 
 	fileHost, fileOK := inst.authorizeFileHostNonBlocking(machineID, cwd)
+	branch := ""
+	if fileOK {
+		branch = inst.lookupBranchNonBlocking(fileHost, cwd)
+	}
 
-	// Resolve Space/Tab attribution from layout doc (scoped to this machine)
-	// or terminal labels without duplicating sessions.
-	var spaceID, spaceLabel, tabID, tabLabel string
+	// Resolve Space/Tab attribution without duplicating sessions:
+	//   1. herdr-app layout tree (read-only App ownership)
+	//   2. herdr.space / herdr.tab label matching herdr-app layout (or explicit label)
+	//   3. herdrem.space label matching herdrem-spaces doc
+	//   4. cwd matching an existing herdrem-spaces entry on this machine
+	var spaceID, spaceLabel, spaceSource, tabID, tabLabel string
 	ml := layouts[machineID]
+	managed := managedLayouts[machineID]
 	if tm, ok := addrTab[t.Address]; ok {
 		spaceID, spaceLabel, tabID, tabLabel = tm.spaceID, tm.spaceLabel, tm.tabID, tm.tabLabel
-	} else if t.Labels != nil {
-		if sid := t.Labels["herdr.space"]; sid != "" {
-			spaceID = sid
-			if sm, ok := ml.spaceMap[sid]; ok {
-				spaceLabel = sm.label
+		spaceSource = SpaceSourceApp
+	} else {
+		if t.Labels != nil {
+			if sid := strings.TrimSpace(t.Labels["herdr.space"]); sid != "" {
+				spaceID = sid
+				spaceSource = SpaceSourceApp
+				if sm, ok := ml.spaceMap[sid]; ok {
+					spaceLabel = sm.label
+				}
+			}
+			if tid := strings.TrimSpace(t.Labels["herdr.tab"]); tid != "" {
+				tabID = tid
+				if tm, ok := ml.tabMap[tid]; ok {
+					tabLabel = tm.tabLabel
+					if spaceID == "" {
+						spaceID = tm.spaceID
+						spaceLabel = tm.spaceLabel
+						spaceSource = SpaceSourceApp
+					}
+				}
+			}
+			if spaceID == "" {
+				if hsid := strings.TrimSpace(t.Labels[HerdremSpaceLabel]); hsid != "" {
+					if rec, ok := managed.byID[hsid]; ok {
+						spaceID = rec.ID
+						spaceLabel = rec.Label
+						spaceSource = SpaceSourceHerdrem
+					}
+				}
 			}
 		}
-		if tid := t.Labels["herdr.tab"]; tid != "" {
-			tabID = tid
-			if tm, ok := ml.tabMap[tid]; ok {
-				tabLabel = tm.tabLabel
-				if spaceID == "" {
-					spaceID = tm.spaceID
-					spaceLabel = tm.spaceLabel
+		if spaceID == "" && len(managed.byCwd) > 0 {
+			for _, cand := range []string{normalizeSpaceCwd(t.Cwd), normalizeSpaceCwd(cwd)} {
+				if cand == "" {
+					continue
+				}
+				if rec, ok := managed.byCwd[cand]; ok {
+					spaceID = rec.ID
+					spaceLabel = rec.Label
+					spaceSource = SpaceSourceHerdrem
+					break
 				}
 			}
 		}
@@ -1472,6 +1735,7 @@ func (inst *Instance) buildSessionView(
 		Name:           t.Name,
 		Title:          t.Title,
 		Cwd:            cwd,
+		Branch:         branch,
 		Argv:           append([]string(nil), t.Argv...),
 		Template:       t.Template,
 		Labels:         labelsCopy,
@@ -1489,6 +1753,7 @@ func (inst *Instance) buildSessionView(
 		ForegroundName: fgName,
 		SpaceID:        spaceID,
 		SpaceLabel:     spaceLabel,
+		SpaceSource:    spaceSource,
 		TabID:          tabID,
 		TabLabel:       tabLabel,
 		CreatedMS:      t.CreatedMS,
@@ -1854,35 +2119,50 @@ func (m *Manager) RunTerminalWithRev(ctx context.Context, instanceID string, par
 	if !ok {
 		return SessionView{}, "", 0, fmt.Errorf("unknown core instance %q", instanceID)
 	}
-	if err := inst.AllowedCwdForRun(ctx, params.On, params.Cwd); err != nil {
-		return SessionView{}, "", 0, err
-	}
 	targetMachine := strings.TrimSpace(params.On)
 	if targetMachine == "" {
 		targetMachine = "local"
 	}
-	// Check whether requested herdr.space / herdr.tab exists in known layout for
-	// targetMachine; if expired/absent, drop the stale attribution and return a
-	// warning note so the terminal still starts as a normal Core session.
+	// Resolve optional Space/Tab attribution against BOTH herdr-app (read-only)
+	// and herdrem-spaces (managed) BEFORE AllowedCwdForRun so a herdrem Space's
+	// default cwd is also checked against approved roots.
 	var note string
 	if params.Labels != nil {
 		params.Labels = maps.Clone(params.Labels)
 		inst.mu.RLock()
 		ml := inst.layouts[targetMachine]
-		hasSpaces := len(ml.spaceMap) > 0
-		if sid := params.Labels["herdr.space"]; sid != "" {
-			if _, ok := ml.spaceMap[sid]; !ok {
+		managed := inst.managedLayouts[targetMachine]
+		hasAppSpaces := len(ml.spaceMap) > 0
+		hasAnySpaces := hasAppSpaces || len(managed.byID) > 0
+		sid := strings.TrimSpace(params.Labels["herdr.space"])
+		if sid == "" {
+			sid = strings.TrimSpace(params.Labels[HerdremSpaceLabel])
+		}
+		if sid != "" {
+			if _, isApp := ml.spaceMap[sid]; isApp {
+				params.Labels["herdr.space"] = sid
+				delete(params.Labels, HerdremSpaceLabel)
+				if tid := params.Labels["herdr.tab"]; tid != "" {
+					if tm, ok := ml.tabMap[tid]; !ok || tm.spaceID != sid {
+						delete(params.Labels, "herdr.tab")
+						note = "requested tab expired; started in target space"
+					}
+				}
+			} else if rec, isManaged := managed.byID[sid]; isManaged {
 				delete(params.Labels, "herdr.space")
 				delete(params.Labels, "herdr.tab")
-				if hasSpaces {
+				params.Labels[HerdremSpaceLabel] = sid
+				if strings.TrimSpace(params.Cwd) == "" && rec.Cwd != "" {
+					params.Cwd = rec.Cwd
+				}
+			} else {
+				delete(params.Labels, "herdr.space")
+				delete(params.Labels, "herdr.tab")
+				delete(params.Labels, HerdremSpaceLabel)
+				if hasAnySpaces {
 					note = "requested space not found; started as standalone Core session"
 				} else {
 					note = "no herdr-app layout available; started as standalone Core session"
-				}
-			} else if tid := params.Labels["herdr.tab"]; tid != "" {
-				if tm, ok := ml.tabMap[tid]; !ok || tm.spaceID != sid {
-					delete(params.Labels, "herdr.tab")
-					note = "requested tab expired; started in target space"
 				}
 			}
 		} else if params.Labels["herdr.tab"] != "" {
@@ -1890,6 +2170,9 @@ func (m *Manager) RunTerminalWithRev(ctx context.Context, instanceID string, par
 			note = "requested tab requires a space; started as standalone Core session"
 		}
 		inst.mu.RUnlock()
+	}
+	if err := inst.AllowedCwdForRun(ctx, params.On, params.Cwd); err != nil {
+		return SessionView{}, "", 0, err
 	}
 
 	inst.mu.Lock()

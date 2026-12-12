@@ -1,15 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { bucket, paneKind, canMarkRead, paneTitle, spaceTitle, displayAgent, shellLabel, relTime, spaceKey, spaceRefOfPane, paneSpaceKey } from '../../stores/connection'
+import { bucket, paneKind, canMarkRead, paneTitle, spaceTitle, spaceKey, spaceRefOfPane, paneSpaceKey } from '../../stores/connection'
 import { ws } from '../../api/ws'
 import { dispatchRespond, promptChecked } from '../../utils/guard'
 import { approvalNotes } from '../../stores/sendAck'
 import { useHaptic } from '../../composables/useHaptic'
 import { safeStorage } from '../../utils/storage'
 import { insertIndex } from '../../utils/session'
-import type { Pane, SpaceRef } from '../../api/types'
-import AgentIcon from '../agent/AgentIcon.vue'
+import type { CoreSession, CoreSourceStatus, CoreSpaceInfo, Pane, SpaceRef } from '../../api/types'
+import { coreCwdBase, coreSessionBucket, coreSessionKind, coreSessionTitle } from '../../stores/coreSessions'
+import SessionCard from '../agent/SessionCard.vue'
+import {
+  coreSessionActivityMs,
+  coreSessionToCard,
+  coreSpaceKeyForInfo,
+  coreSpaceKeyForSession,
+  tuiPaneToCard,
+} from '../../utils/sessionCard'
 import SessionMenu from './SessionMenu.vue'
+import CoreSpaceDialog from './CoreSpaceDialog.vue'
 
 const props = defineProps<{
   agents: Pane[]
@@ -23,8 +32,26 @@ const props = defineProps<{
   menuSpace?: SpaceRef | null
   uncommittedNotice?: string
   uncommittedEmptyMessage?: string
+  /** Optional Core sessions, Spaces, and source capabilities for unified Spaces view. */
+  coreSessions?: CoreSession[]
+  coreSpaces?: CoreSpaceInfo[]
+  coreSources?: CoreSourceStatus[]
+  activeCoreSessionId?: string
+  coreSpace?: string | null
+  includeEmptyCoreSpaces?: boolean
+  canManageCoreSpaces?: boolean
 }>()
-const emit = defineEmits<{ openTerminal: [paneId: string]; 'update:modelValue': [value: SpaceRef | null]; back: []; newTab: [workspaceId: string, host?: string]; 'menu-opened': [] }>()
+const emit = defineEmits<{
+  openTerminal: [paneId: string]
+  openCore: [sessionId: string]
+  openCoreCtx: [session: CoreSession, event: Event]
+  'update:modelValue': [value: SpaceRef | null]
+  'update:coreSpace': [value: string | null]
+  back: []
+  newTab: [workspaceId: string, host?: string]
+  newCoreSession: [opts: { instanceId: string; machineId: string; spaceId?: string; cwd?: string }]
+  'menu-opened': []
+}>()
 
 interface Space {
   key: string
@@ -110,6 +137,305 @@ function aggregateStatus(panes: Pane[]): string {
 
 const activeSpace = computed(() => spaces.value.find((s) => s.key === activeSpaceKey.value) || null)
 
+// --- Unified Core Spaces (herdr-app read-only + herdrem-spaces managed + dir fallback) ---
+interface CoreSpaceCard {
+  key: string
+  instanceId: string
+  machineId: string
+  spaceId: string
+  label: string
+  origin: string
+  source: 'app' | 'herdrem' | 'dir'
+  cwd: string
+  order?: number
+  sessions: CoreSession[]
+  status: string
+  agentCount: number
+  shellCount: number
+  recency: number
+  canEdit: boolean
+}
+
+const activeCoreSpaceKey = computed({
+  get: () => props.coreSpace ?? null,
+  set: (v) => emit('update:coreSpace', v),
+})
+
+function sourceAllowsSpaceManage(instanceId: string): boolean {
+  if (!props.canManageCoreSpaces) return false
+  const src = (props.coreSources || []).find((s) => s.instance_id === instanceId)
+  return Boolean(src?.can_manage_spaces)
+}
+
+function aggregateCoreStatus(list: CoreSession[]): string {
+  const bs = list.map((s) => coreSessionBucket(s))
+  if (bs.includes('blocked')) return 'blocked'
+  if (bs.includes('done')) return 'done'
+  if (bs.includes('working')) return 'working'
+  return 'idle'
+}
+
+const coreSpaceCards = computed<CoreSpaceCard[]>(() => {
+  const map = new Map<string, CoreSpaceCard>()
+  const coreSess = props.coreSessions || []
+  const declaredSpaces = props.coreSpaces || []
+
+  // Seed declared Spaces (both herdr-app and herdrem-spaces) so metadata
+  // (source, cwd, order) and empty Spaces are preserved.
+  for (const sp of declaredSpaces) {
+    const instanceId = sp.instance_id || 'local'
+    const machineId = sp.machine_id || 'local'
+    const key = coreSpaceKeyForInfo(sp)
+    const src: 'app' | 'herdrem' = sp.source === 'herdrem' ? 'herdrem' : 'app'
+    map.set(key, {
+      key,
+      instanceId,
+      machineId,
+      spaceId: sp.id,
+      label: sp.label || sp.id,
+      origin: '',
+      source: src,
+      cwd: sp.cwd || '',
+      order: sp.order,
+      sessions: [],
+      status: 'idle',
+      agentCount: 0,
+      shellCount: 0,
+      recency: 0,
+      canEdit: src === 'herdrem' && sourceAllowsSpaceManage(instanceId),
+    })
+  }
+
+  for (const s of coreSess) {
+    const instanceId = s.instance_id || 'local'
+    const machineId = s.machine_id || 'local'
+    const key = coreSpaceKeyForSession(s)
+    const isSpace = Boolean(s.space_id || s.space_label)
+    let card = map.get(key)
+    if (!card) {
+      const src: 'app' | 'herdrem' | 'dir' = !isSpace
+        ? 'dir'
+        : s.space_source === 'herdrem'
+          ? 'herdrem'
+          : 'app'
+      card = {
+        key,
+        instanceId,
+        machineId,
+        spaceId: s.space_id || '',
+        label: isSpace ? (s.space_label || s.space_id || 'Core Space') : (coreCwdBase(s) || 'Core'),
+        origin: '',
+        source: src,
+        cwd: s.cwd || '',
+        sessions: [],
+        status: 'idle',
+        agentCount: 0,
+        shellCount: 0,
+        recency: 0,
+        canEdit: src === 'herdrem' && sourceAllowsSpaceManage(instanceId),
+      }
+      map.set(key, card)
+    } else if (isSpace && s.space_label && card.label === card.spaceId) {
+      card.label = s.space_label
+    }
+    card.sessions.push(s)
+  }
+
+  const list = [...map.values()].filter((c) => {
+    if (c.sessions.length > 0) return true
+    if (activeCoreSpaceKey.value && c.key === activeCoreSpaceKey.value) return true
+    return Boolean(props.includeEmptyCoreSpaces)
+  })
+
+  for (const c of list) {
+    c.status = aggregateCoreStatus(c.sessions)
+    c.agentCount = c.sessions.filter((s) => coreSessionKind(s) === 'agent').length
+    c.shellCount = c.sessions.filter((s) => coreSessionKind(s) === 'shell').length
+    let latest = 0
+    for (const s of c.sessions) {
+      latest = Math.max(latest, coreSessionActivityMs(s))
+    }
+    c.recency = latest
+  }
+
+  // Compute instance/machine origin labels when multi-instance or remote machines exist.
+  const distinctInstances = new Set(list.map((c) => c.instanceId))
+  const distinctMachines = new Set(list.map((c) => c.machineId))
+  const showInstance =
+    (props.coreSources?.length || 0) > 1 ||
+    distinctInstances.size > 1 ||
+    [...distinctInstances].some((id) => id !== 'local')
+  const showMachine =
+    distinctMachines.size > 1 ||
+    [...distinctMachines].some((m) => m !== 'local')
+
+  const sameOriginLabelCounts = new Map<string, number>()
+  for (const c of list) {
+    const k = JSON.stringify([c.instanceId, c.machineId, c.source === 'dir', c.label])
+    sameOriginLabelCounts.set(k, (sameOriginLabelCounts.get(k) || 0) + 1)
+  }
+
+  for (const c of list) {
+    const originParts: string[] = []
+    if (showInstance) originParts.push(c.instanceId)
+    if (showMachine) originParts.push(c.machineId)
+    c.origin = originParts.join(' / ')
+    const k = JSON.stringify([c.instanceId, c.machineId, c.source === 'dir', c.label])
+    if ((sameOriginLabelCounts.get(k) || 0) > 1) {
+      if (c.source === 'dir' && c.cwd) {
+        c.label = c.cwd
+      } else if (c.spaceId && c.spaceId !== c.label) {
+        c.label = `${c.label} (${c.spaceId})`
+      }
+    }
+  }
+
+  if (!manualOrder.value) {
+    return list.sort((a, b) => {
+      if (a.recency !== b.recency) return b.recency - a.recency
+      if (a.order !== undefined && b.order !== undefined && a.order !== b.order) return a.order - b.order
+      return a.label.localeCompare(b.label)
+    })
+  }
+  return list.sort((a, b) => {
+    if (a.order === undefined && b.order === undefined) return b.recency - a.recency
+    if (a.order === undefined) return 1
+    if (b.order === undefined) return -1
+    if (a.order !== b.order) return a.order - b.order
+    return b.recency - a.recency
+  })
+})
+
+const activeCoreSpace = computed(
+  () => coreSpaceCards.value.find((c) => c.key === activeCoreSpaceKey.value) || null,
+)
+
+type SpaceGridEntry =
+  | { key: string; backend: 'tui'; space: Space; tuiIndex: number; recencyMs: number }
+  | { key: string; backend: 'core'; card: CoreSpaceCard; recencyMs: number }
+
+const unifiedSpaceGrid = computed<SpaceGridEntry[]>(() => {
+  const tuiEntries: SpaceGridEntry[] = spaces.value.map((space, tuiIndex) => ({
+    key: `tui:${space.key}`,
+    backend: 'tui',
+    space,
+    tuiIndex,
+    recencyMs: spaceRecency(space.panes) * 1000,
+  }))
+  const coreEntries: SpaceGridEntry[] = coreSpaceCards.value.map((card) => ({
+    key: `core:${card.key}`,
+    backend: 'core',
+    card,
+    recencyMs: card.recency,
+  }))
+  if (manualOrder.value) {
+    return [...tuiEntries, ...coreEntries]
+  }
+  return [...tuiEntries, ...coreEntries].sort((a, b) => b.recencyMs - a.recencyMs)
+})
+
+interface CoreBranchGroup {
+  key: string
+  branch: string
+  cwd: string
+  cwdLabel?: string
+  sessions: CoreSession[]
+}
+
+const groupedCoreSessions = computed<CoreBranchGroup[]>(() => {
+  const list = activeCoreSpace.value?.sessions
+  if (!list) return []
+  if (!groupByBranch.value) return [{ key: '', branch: '', cwd: '', sessions: list }]
+  const map = new Map<string, CoreBranchGroup>()
+  for (const s of list) {
+    const branch = s.branch || '(no branch)'
+    const cwd = s.cwd || ''
+    const key = cwd + '\u0000' + branch
+    if (!map.has(key)) map.set(key, { key, branch, cwd, sessions: [] })
+    map.get(key)!.sessions.push(s)
+  }
+  const groups = [...map.values()]
+  const cwds = [...new Set(groups.map((g) => g.cwd).filter(Boolean))]
+  if (cwds.length > 1) {
+    for (const g of groups) {
+      if (g.cwd) g.cwdLabel = minCwdSuffix(g.cwd, cwds.filter((c) => c !== g.cwd))
+    }
+  }
+  return groups
+})
+
+const coreDialog = ref<
+  | { mode: 'create' }
+  | {
+      mode: 'manage'
+      space: {
+        instanceId: string
+        machineId: string
+        spaceId: string
+        label: string
+        cwd?: string
+        sessionCount: number
+        index: number
+        count: number
+        canReorder: boolean
+      }
+    }
+  | null
+>(null)
+
+function enterCoreSpace(key: string) {
+  activeSpaceRef.value = null
+  activeCoreSpaceKey.value = key
+}
+
+function openCreateCoreSpace() {
+  coreDialog.value = { mode: 'create' }
+}
+
+function openCoreSpaceMenu(card: CoreSpaceCard) {
+  if (!card.canEdit) return
+  const declared = (props.coreSpaces || [])
+    .filter(
+      (sp) =>
+        sp.source === 'herdrem' &&
+        (sp.instance_id || 'local') === card.instanceId &&
+        (sp.machine_id || 'local') === card.machineId,
+    )
+    .slice()
+    .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
+  const siblingIds = declared.length > 0
+    ? declared.map((sp) => sp.id)
+    : coreSpaceCards.value
+        .filter((c) => c.source === 'herdrem' && c.instanceId === card.instanceId && c.machineId === card.machineId)
+        .map((c) => c.spaceId)
+  const index = Math.max(0, siblingIds.indexOf(card.spaceId))
+  coreDialog.value = {
+    mode: 'manage',
+    space: {
+      instanceId: card.instanceId,
+      machineId: card.machineId,
+      spaceId: card.spaceId,
+      label: card.label,
+      cwd: card.cwd || undefined,
+      sessionCount: card.sessions.length,
+      index,
+      count: siblingIds.length,
+      canReorder: manualOrder.value,
+    },
+  }
+}
+
+function launchSessionInActiveCoreSpace() {
+  const sp = activeCoreSpace.value
+  if (!sp) return
+  emit('newCoreSession', {
+    instanceId: sp.instanceId,
+    machineId: sp.machineId,
+    spaceId: sp.spaceId || undefined,
+    cwd: sp.cwd || undefined,
+  })
+}
+
 // Group panes by branch within a space
 const groupByBranch = ref(safeStorage.getItem('herdrem_group_by_branch') === 'true')
 watch(groupByBranch, (v) => {
@@ -184,11 +510,11 @@ const insideEl = ref<HTMLElement | null>(null)
 // Covers both transitions while mounted and mounting directly into a space
 // (the desktop list→spaces auto-locate mounts with activeSpace preset).
 async function scrollActiveIntoView() {
-  if (!props.activePaneId) return
+  if (!props.activePaneId && !props.activeCoreSessionId) return
   await nextTick()
   insideEl.value?.querySelector('.agent-card.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
-watch(activeSpace, scrollActiveIntoView)
+watch([activeSpace, activeCoreSpace], scrollActiveIntoView)
 onMounted(scrollActiveIntoView)
 
 function goBack() {
@@ -391,7 +717,7 @@ function onWindowPointerUp(e: PointerEvent) {
   const el = document.elementFromPoint(e.clientX, e.clientY)
   const card = el?.closest('.space-card')
   if (!card) return
-  const cards = Array.from(document.querySelectorAll('.space-grid .space-card'))
+  const cards = Array.from(document.querySelectorAll('.space-grid .space-card:not(.core-space-card)'))
   const to = cards.indexOf(card)
   if (to < 0) return
   dragFrom = from
@@ -468,30 +794,16 @@ function detectFinePointer(): boolean {
           <span v-if="g.cwdLabel" class="branch-cwd" :title="g.cwd">{{ g.cwdLabel }}</span>
           <span class="branch-count">{{ g.panes.length }}</span>
         </div>
-        <article
+        <SessionCard
           v-for="p in g.panes"
           :key="p.pane_id"
-          class="agent-card"
-          :class="[bucket(p.status), { active: props.activePaneId && p.pane_id === props.activePaneId }]"
-          role="button"
-          tabindex="0"
-          :data-pane-id="p.pane_id"
-          :aria-current="props.activePaneId && p.pane_id === props.activePaneId ? 'true' : undefined"
+          :item="tuiPaneToCard(p, { hideBranch: groupByBranch, hideWorkspace: true })"
+          :active="Boolean(props.activePaneId && p.pane_id === props.activePaneId)"
+          :now="props.now"
           :aria-label="`Open terminal for ${paneTitle(p)}`"
-          @click="emit('openTerminal', p.pane_id)"
-          @keydown.enter.self="emit('openTerminal', p.pane_id)"
+          @open="emit('openTerminal', p.pane_id)"
         >
-          <AgentIcon :pane="p" :size="24" />
-          <div class="body">
-            <div class="name">{{ paneTitle(p) }}</div>
-            <div class="meta">
-              <span v-if="paneKind(p) === 'shell'" class="kind-tag shell">shell</span>
-              <span v-else-if="displayAgent(p)" class="kind-tag agent">{{ displayAgent(p) }}</span>
-              <span v-if="paneKind(p) === 'shell' && shellLabel(p)" class="shell-label">{{ shellLabel(p) }}</span>
-              <span v-if="!groupByBranch && p.branch" class="branch">⎇ {{ p.branch }}</span>
-              <span class="pane-id">{{ p.pane_id }}</span>
-              <span v-if="p.host && p.host !== 'local'" class="host">{{ p.host }}</span>
-            </div>
+          <template #extra>
             <pre v-if="bucket(p.status) === 'blocked' && p.prompt" class="qa-prompt">{{ p.prompt }}</pre>
             <span v-if="bucket(p.status) === 'blocked' && promptChecked(p)" class="qa-checked">Verified</span>
             <p v-if="bucket(p.status) === 'blocked' && approvalNotes[p.pane_id]" class="qa-note" role="status">{{ approvalNotes[p.pane_id] }}</p>
@@ -510,19 +822,8 @@ function detectFinePointer(): boolean {
                 <button class="qa-btn no" @click="quickApprove(p.pane_id, 'n')">n</button>
               </template>
             </div>
-          </div>
-          <div class="card-right">
-            <button
-              v-if="canManage"
-              type="button"
-              class="pane-menu"
-              aria-label="Pane actions"
-              @click.stop="openPaneMenu(p)"
-            >⋯</button>
-            <span v-if="paneKind(p) === 'shell' ? shellLabel(p) : true" class="status-badge" :class="bucket(p.status)">
-              <i class="dot"></i>{{ paneKind(p) === 'shell' ? shellLabel(p) : (p.status || '—') }}
-            </span>
-            <span v-if="relTime(p.last_active, props.now)" class="last-active">{{ relTime(p.last_active, props.now) }}</span>
+          </template>
+          <template #right>
             <button
               v-if="canMarkRead(p)"
               class="mark-read"
@@ -530,8 +831,81 @@ function detectFinePointer(): boolean {
               title="Mark as read"
               @click.stop="markRead(p.pane_id)"
             >✓</button>
-          </div>
-        </article>
+            <button
+              v-else-if="canManage"
+              type="button"
+              class="pane-menu"
+              aria-label="Pane actions"
+              @click.stop="openPaneMenu(p)"
+            >⋯</button>
+          </template>
+        </SessionCard>
+      </template>
+    </div>
+  </div>
+
+  <!-- inside a Core space (App read-only, herdrem-managed, or directory group) -->
+  <div v-else-if="activeCoreSpace" ref="insideEl" class="space-inside view-enter">
+    <div class="space-topbar">
+      <button class="space-back" title="Back to all spaces" @click="goBack">‹ all spaces</button>
+      <div class="space-actions">
+        <button type="button" class="split-btn" title="New Core session" @click="launchSessionInActiveCoreSpace">+ session</button>
+      </div>
+    </div>
+    <div class="space-title">
+      <span class="sc-badge mono" :class="activeCoreSpace.source">
+        {{ activeCoreSpace.source === 'app' ? 'APP' : 'CORE' }}
+      </span>
+      <span class="space-name">{{ activeCoreSpace.label }}</span>
+      <button
+        v-if="activeCoreSpace.canEdit"
+        type="button"
+        class="sc-menu"
+        aria-label="Core space actions"
+        @click.stop="openCoreSpaceMenu(activeCoreSpace)"
+      >⋯</button>
+      <span v-if="activeCoreSpace.origin" class="space-host mono">{{ activeCoreSpace.origin }}</span>
+      <span v-else-if="activeCoreSpace.cwd" class="space-id mono" :title="activeCoreSpace.cwd">{{ activeCoreSpace.cwd }}</span>
+      <button
+        class="group-toggle"
+        :class="{ on: groupByBranch }"
+        :title="groupByBranch ? 'Ungroup by branch' : 'Group by branch'"
+        @click="groupByBranch = !groupByBranch"
+      >⎇ branch</button>
+    </div>
+    <div v-if="activeCoreSpace.sessions.length === 0" class="space-empty" role="status">
+      No sessions in this space yet.
+    </div>
+    <div v-else class="agent-list">
+      <template v-for="g in groupedCoreSessions" :key="g.key || '_all'">
+        <div v-if="groupByBranch && g.branch" class="branch-header">
+          <span class="branch-icon">⎇</span>
+          <span class="branch-name">{{ g.branch }}</span>
+          <span v-if="g.cwdLabel" class="branch-cwd" :title="g.cwd">{{ g.cwdLabel }}</span>
+          <span class="branch-count">{{ g.sessions.length }}</span>
+        </div>
+        <SessionCard
+          v-for="s in g.sessions"
+          :key="s.session_id"
+          :item="coreSessionToCard(s, { hideSpace: true, hideBranch: groupByBranch })"
+          :active="Boolean(props.activeCoreSessionId && s.session_id === props.activeCoreSessionId)"
+          :now="props.now"
+          :aria-label="`Open Core session ${coreSessionTitle(s)}`"
+          @open="emit('openCore', s.session_id)"
+        >
+          <template #extra>
+            <p v-if="s.agent_state === 'blocked' && s.raw_status?.msg" class="qa-note">{{ s.raw_status.msg }}</p>
+          </template>
+          <template #right>
+            <button
+              type="button"
+              class="pane-menu"
+              aria-label="More actions"
+              title="More actions"
+              @click.stop="emit('openCoreCtx', s, $event)"
+            >⋯</button>
+          </template>
+        </SessionCard>
       </template>
     </div>
   </div>
@@ -539,6 +913,13 @@ function detectFinePointer(): boolean {
   <!-- spaces grid -->
   <div v-else class="space-board view-enter">
     <div class="space-sort" role="group" aria-label="Space order">
+      <button
+        v-if="canManageCoreSpaces"
+        type="button"
+        class="group-toggle new-space-btn"
+        title="Create a new Core space"
+        @click="openCreateCoreSpace"
+      >+ Space</button>
       <button
         type="button"
         class="group-toggle"
@@ -560,33 +941,33 @@ function detectFinePointer(): boolean {
       {{ props.uncommittedNotice }}
     </div>
     <div class="space-grid">
+    <template v-for="entry in unifiedSpaceGrid" :key="entry.key">
     <article
-      v-for="(s, index) in spaces"
-      :key="s.key"
+      v-if="entry.backend === 'tui'"
       class="space-card"
-      :class="s.status"
+      :class="entry.space.status"
       :draggable="manualOrder && finePointer && !!canManage"
-      @dragstart="onDragStart(index, $event)"
+      @dragstart="onDragStart(entry.tuiIndex, $event)"
       @dragover.prevent
-      @drop.prevent="onDrop(index)"
-      @pointerdown="onPointerDown(index, $event)"
+      @drop.prevent="onDrop(entry.tuiIndex)"
+      @pointerdown="onPointerDown(entry.tuiIndex, $event)"
     >
-      <button type="button" class="sc-open" draggable="false" @click="onCardClick(s.ref)">
+      <button type="button" class="sc-open" draggable="false" @click="onCardClick(entry.space.ref)">
         <div class="sc-bar" aria-hidden="true"></div>
         <div class="sc-top">
-          <span class="sc-label">{{ s.label }}</span>
-          <span class="sc-status mono" :class="s.status">{{ s.status }}</span>
+          <span class="sc-label">{{ entry.space.label }}</span>
+          <span class="sc-status mono" :class="entry.space.status">{{ entry.space.status }}</span>
         </div>
         <div class="sc-id-host mono">
-          <span class="sc-id">{{ s.id }}</span>
-          <span class="sc-host">{{ s.host }}</span>
+          <span class="sc-id">{{ entry.space.id }}</span>
+          <span class="sc-host">{{ entry.space.host }}</span>
         </div>
         <div class="sc-counts">
-          <span class="sc-count-item"><span class="sc-n">{{ s.panes.length }}</span> panes</span>
+          <span class="sc-count-item"><span class="sc-n">{{ entry.space.panes.length }}</span> panes</span>
           <span class="sc-count-sep">·</span>
-          <span class="sc-count-item"><span class="sc-n agents">{{ s.agentCount }}</span> agents</span>
+          <span class="sc-count-item"><span class="sc-n agents">{{ entry.space.agentCount }}</span> agents</span>
           <span class="sc-count-sep">·</span>
-          <span class="sc-count-item"><span class="sc-n shells">{{ s.shellCount }}</span> shells</span>
+          <span class="sc-count-item"><span class="sc-n shells">{{ entry.space.shellCount }}</span> shells</span>
         </div>
       </button>
       <button
@@ -595,16 +976,62 @@ function detectFinePointer(): boolean {
         class="sc-menu"
         draggable="false"
         aria-label="Workspace actions"
-        @click.stop="openWorkspaceMenu(s)"
+        @click.stop="openWorkspaceMenu(entry.space)"
         @pointerdown.stop
         @dragstart.stop.prevent
       >⋯</button>
     </article>
-    <div v-if="spaces.length === 0" class="space-empty" role="status">
+    <article
+      v-else
+      class="space-card core-space-card"
+      :class="entry.card.status"
+      :data-core-space-id="entry.card.spaceId || undefined"
+      :data-space-source="entry.card.source"
+    >
+      <button type="button" class="sc-open" draggable="false" @click="enterCoreSpace(entry.card.key)">
+        <div class="sc-bar" aria-hidden="true"></div>
+        <div class="sc-top">
+          <span class="sc-label-wrap">
+            <span class="sc-badge mono" :class="entry.card.source">{{ entry.card.source === 'app' ? 'APP' : 'CORE' }}</span>
+            <span class="sc-label">{{ entry.card.label }}</span>
+          </span>
+          <span class="sc-status mono" :class="entry.card.status">{{ entry.card.status }}</span>
+        </div>
+        <div class="sc-id-host mono">
+          <span class="sc-id" :title="entry.card.cwd || entry.card.spaceId">{{ entry.card.source === 'dir' ? 'directory' : entry.card.spaceId }}</span>
+          <span class="sc-host">{{ entry.card.origin || entry.card.machineId }}</span>
+        </div>
+        <div class="sc-counts">
+          <span class="sc-count-item"><span class="sc-n">{{ entry.card.sessions.length }}</span> panes</span>
+          <span class="sc-count-sep">·</span>
+          <span class="sc-count-item"><span class="sc-n agents">{{ entry.card.agentCount }}</span> agents</span>
+          <span class="sc-count-sep">·</span>
+          <span class="sc-count-item"><span class="sc-n shells">{{ entry.card.shellCount }}</span> shells</span>
+        </div>
+      </button>
+      <button
+        v-if="entry.card.canEdit"
+        type="button"
+        class="sc-menu"
+        draggable="false"
+        aria-label="Core space actions"
+        @click.stop="openCoreSpaceMenu(entry.card)"
+      >⋯</button>
+    </article>
+    </template>
+    <div v-if="unifiedSpaceGrid.length === 0" class="space-empty" role="status">
       {{ props.uncommittedEmptyMessage || 'No workspaces yet.' }}
     </div>
     </div>
   </div>
+
+  <CoreSpaceDialog
+    v-if="coreDialog"
+    :mode="coreDialog.mode"
+    :space="coreDialog.mode === 'manage' ? coreDialog.space : null"
+    @close="coreDialog = null"
+    @new-session="emit('newCoreSession', $event)"
+  />
 
   <SessionMenu
     v-if="menu"
@@ -692,31 +1119,8 @@ function detectFinePointer(): boolean {
   border-radius: 999px; padding: 1px 7px; font-size: 9px;
 }
 
-/* Pane list inside a space — aligned with App.vue agent-card style */
+/* Pane list inside a space — cards rendered by SessionCard.vue */
 .agent-list { display: flex; flex-direction: column; gap: 7px; }
-.agent-card {
-  display: flex; align-items: center; gap: 12px;
-  background: var(--surface); border: var(--ui-bw, 1px) solid var(--border); border-radius: var(--radius-lg);
-  padding: 11px 13px; cursor: pointer; text-align: left;
-  transition: border-color 0.15s, background 0.15s;
-}
-.agent-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
-.agent-card.blocked { border-color: var(--red-border, rgba(248,113,113,.4)); }
-.agent-card .body { flex: 1; min-width: 0; }
-.agent-card .name { font-weight: 600; font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent-card .meta { display: flex; align-items: center; gap: 7px; margin-top: 3px; font-size: var(--text-2xs); color: var(--muted); font-family: var(--font-mono); }
-.agent-card .kind-tag { font-weight: 600; }
-.agent-card .kind-tag.shell { color: var(--muted); }
-.agent-card .kind-tag.agent { color: var(--green); }
-.agent-card .shell-label { color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
-.agent-card .branch { color: var(--blue); }
-.agent-card .pane-id { color: var(--faint); }
-.agent-card .host { color: var(--amber); }
-.card-right {
-  display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
-  flex-shrink: 0;
-}
-.card-right .last-active { color: var(--faint); font-size: var(--text-2xs); font-family: var(--font-mono); }
 .quick-approve { display: flex; gap: 5px; margin-top: 7px; flex-wrap: wrap; }
 .quick-approve .qa-btn {
   font-family: var(--font-mono); font-size: 9px; font-weight: 600;
@@ -730,19 +1134,6 @@ function detectFinePointer(): boolean {
 .quick-approve .qa-btn.no { color: var(--red); border-color: var(--red-border, rgba(248,113,113,.5)); background: var(--red-soft); }
 .quick-approve .qa-btn.neutral { color: var(--text-dim); border-color: var(--border-strong); background: var(--surface-2); }
 .quick-approve .qa-btn:hover { filter: brightness(1.25); }
-.status-badge {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-family: var(--font-mono); font-size: var(--text-2xs);
-  text-transform: uppercase; letter-spacing: 0.06em;
-  color: var(--muted); flex-shrink: 0;
-}
-.status-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
-.status-badge.blocked { color: var(--red); }
-.status-badge.blocked .dot { background: var(--red); }
-.status-badge.working { color: var(--orange); }
-.status-badge.working .dot { background: var(--orange); animation: pulse 1.5s ease-in-out infinite; }
-.status-badge.done { color: var(--green); }
-.status-badge.done .dot { background: var(--green); }
 
 /* Spaces grid cards */
 .space-board { display: flex; flex-direction: column; gap: 10px; }
@@ -768,15 +1159,43 @@ function detectFinePointer(): boolean {
 .space-card.working .sc-bar { background: var(--orange); }
 .space-card.done .sc-bar { background: var(--green); }
 .sc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sc-menu, .pane-menu {
+.sc-menu {
   font: inherit; border: 0; background: transparent; color: var(--muted);
   cursor: pointer; padding: 0 4px; line-height: 1; flex-shrink: 0;
+}
+.pane-menu {
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  flex-shrink: 0;
+  color: var(--faint); background: transparent;
+  border: 0; border-radius: var(--radius);
+  font-size: var(--text-lg); line-height: 1; cursor: pointer;
 }
 .space-card > .sc-menu {
   position: absolute; top: 12px; right: 8px; z-index: 1;
 }
-.sc-menu:hover, .pane-menu:hover { color: var(--text); }
+.sc-menu:hover { color: var(--text); }
+.pane-menu:hover { color: var(--text); background: var(--surface-3); }
 .sc-open:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.sc-label-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sc-badge {
+  flex-shrink: 0;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 0 4px;
+  line-height: 1.55;
+  border-radius: 3px;
+  background: var(--blue-soft, rgba(96, 165, 250, 0.16));
+  color: var(--blue);
+  border: 1px solid var(--blue-border, rgba(96, 165, 250, 0.35));
+}
+.sc-badge.app {
+  background: var(--surface-2);
+  color: var(--syn-keyword, #c586c0);
+  border-color: var(--border-strong);
+}
+.new-space-btn { margin-right: auto; }
 .sc-label { font-weight: 700; font-size: var(--text-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sc-status { font-size: var(--text-2xs); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); flex-shrink: 0; }
 .space-card.blocked .sc-status { color: var(--red); }

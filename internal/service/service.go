@@ -300,6 +300,16 @@ func (s *Service) HandleMessage(ctx context.Context, conn *websocket.Conn, data 
 		s.handleCoreAttachResize(ctx, conn, data)
 	case "core_attach_focus":
 		s.handleCoreAttachFocus(ctx, conn, data)
+	case "core_space_create":
+		s.handleCoreSpaceCreate(ctx, conn, data)
+	case "core_space_rename":
+		s.handleCoreSpaceRename(ctx, conn, data)
+	case "core_space_reorder":
+		s.handleCoreSpaceReorder(ctx, conn, data)
+	case "core_space_delete":
+		s.handleCoreSpaceDelete(ctx, conn, data)
+	case "core_session_move_space":
+		s.handleCoreSessionMoveSpace(ctx, conn, data)
 	default:
 		s.sendError(ctx, conn, msgType, "unknown message type")
 	}
