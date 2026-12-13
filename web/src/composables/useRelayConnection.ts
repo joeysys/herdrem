@@ -41,6 +41,7 @@ export function useRelayConnection() {
     term.toggleFullscreen(false)
     term.clearAllCache()
     coreSessions.clearAllCache()
+    agents.clearAllCache()
     coreSessions.reset()
     agents.resetConnectionState()
     todo.setAll([])

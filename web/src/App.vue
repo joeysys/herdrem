@@ -685,9 +685,18 @@ const hideTopbarOnMobile = computed(
 );
 const hasCoreFeature = computed(() => conn.hasFeature('core-sessions'));
 const hasTUIFeature = computed(() => conn.hasFeature('agents'));
-const coreOnly = computed(() => hasCoreFeature.value && !hasTUIFeature.value);
+const hasCachedCore = computed(() => coreSessions.sessions.length > 0 || coreSessions.spaces.length > 0);
+const hasCachedTUI = computed(() => agents.agents.length > 0);
+const hasCachedList = computed(() => hasCachedTUI.value || hasCachedCore.value);
+const coreOnly = computed(
+  () =>
+    (hasCoreFeature.value || (!conn.hasLiveHello && hasCachedCore.value && !hasCachedTUI.value)) &&
+    !hasTUIFeature.value,
+);
 const showTUISessions = computed(() => !coreOnly.value);
-const showCoreSessions = computed(() => hasCoreFeature.value);
+const showCoreSessions = computed(
+  () => hasCoreFeature.value || (!conn.hasLiveHello && hasCachedCore.value),
+);
 const filteredCoreSessions = computed<CoreSession[]>(() => {
   if (!showCoreSessions.value) return [];
   const q = agents.search.trim().toLowerCase();
@@ -1867,7 +1876,7 @@ onUnmounted(() => {
        settles the main UI still renders so the user can access relay
        switch and settings. A timed-out probe is unreachable: no token
        page and no disconnect. -->
-  <div v-else-if="!conn.booted || authProbePending" class="boot-splash">
+  <div v-else-if="(!conn.booted || authProbePending) && !hasCachedList" class="boot-splash">
     <div class="boot-splash-inner">
       <img src="/brand-mark.png" alt="" width="64" height="58" aria-hidden="true" />
       <div class="boot-spinner"></div>

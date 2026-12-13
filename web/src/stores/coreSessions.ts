@@ -83,9 +83,90 @@ export interface CoreContentCacheEntry {
 }
 
 const CORE_CACHE_KEY = 'herdrem_core_term_cache'
+const CORE_LIST_CACHE_KEY = 'herdrem_core_list_cache'
 const CORE_VIEW_MODE_KEY = 'herdrem_core_view_mode'
 const MAX_CACHE_ENTRIES = 20
 const MAX_CACHE_TEXT = 200_000
+const MAX_LIST_CACHE_RELAYS = 10
+
+interface CoreListCacheEntry {
+  sessions: CoreSession[]
+  spaces: CoreSpaceInfo[]
+  ts: number
+}
+
+/** Normalizes a relay WS URL into a stable storage/scope key. */
+export function normalizeRelayScope(url: string): string {
+  return (url || 'default').replace(/\/ws$/i, '').replace(/\/+$/, '') || 'default'
+}
+
+function sanitizeCoreSessionForCache(s: CoreSession): CoreSession {
+  // Drop ephemeral git dirty state so a cold-loaded cache never lies before a live snapshot.
+  if (s.git_state === undefined) return s
+  const { git_state: _omit, ...rest } = s
+  return rest
+}
+
+function loadCoreListCacheMap(): Record<string, CoreListCacheEntry> {
+  try {
+    const raw = safeStorage.getItem(CORE_LIST_CACHE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, CoreListCacheEntry>
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeCoreListCacheMap(map: Record<string, CoreListCacheEntry>) {
+  try {
+    const entries = Object.entries(map)
+      .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
+      .slice(0, MAX_LIST_CACHE_RELAYS)
+    if (entries.length === 0) {
+      safeStorage.removeItem(CORE_LIST_CACHE_KEY)
+      return
+    }
+    safeStorage.setItem(CORE_LIST_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)))
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+function loadCoreListCacheEntry(scope: string): CoreListCacheEntry | null {
+  const ent = loadCoreListCacheMap()[scope]
+  if (!ent || (!Array.isArray(ent.sessions) && !Array.isArray(ent.spaces))) return null
+  return {
+    sessions: Array.isArray(ent.sessions) ? ent.sessions : [],
+    spaces: Array.isArray(ent.spaces) ? ent.spaces : [],
+    ts: ent.ts || 0,
+  }
+}
+
+function saveCoreListCacheEntry(scope: string, list: CoreSession[], spList: CoreSpaceInfo[]) {
+  const map = loadCoreListCacheMap()
+  if (list.length === 0 && spList.length === 0) {
+    if (scope in map) {
+      delete map[scope]
+      writeCoreListCacheMap(map)
+    }
+    return
+  }
+  map[scope] = {
+    sessions: list.map(sanitizeCoreSessionForCache),
+    spaces: spList,
+    ts: Date.now(),
+  }
+  writeCoreListCacheMap(map)
+}
+
+function removeCoreListCacheEntry(scope: string) {
+  const map = loadCoreListCacheMap()
+  if (scope in map) {
+    delete map[scope]
+    writeCoreListCacheMap(map)
+  }
+}
 
 const KNOWN_CORE_AGENTS = new Set([
   'agy', 'antigravity', 'antigravity-cli', 'claude', 'claude-code', 'codex', 'openai-codex',
@@ -537,11 +618,18 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   }
 
   function setRelayScope(url: string) {
-    const normalized = (url || 'default').replace(/\/ws$/i, '').replace(/\/+$/, '') || 'default'
+    const normalized = normalizeRelayScope(url)
     if (normalized !== relayScope.value) {
       relayScope.value = normalized
     }
     reset()
+    // Hydrate last known Core sessions & spaces for this relay so offline or
+    // weak-network startups can browse cards and open cached terminal logs.
+    const cached = loadCoreListCacheEntry(normalized)
+    if (cached) {
+      sessions.value = cached.sessions
+      spaces.value = cached.spaces
+    }
   }
 
   function applySnapshot(msg: CoreSessionsSnapshot) {
@@ -556,6 +644,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     sources.value = msg.sources || []
     spaces.value = msg.spaces || []
     hasSnapshot.value = true
+    saveCoreListCacheEntry(relayScope.value, sessions.value, spaces.value)
     // Drop cached approval prompts for any session that is no longer live+blocked
     // or whose turn moved forward.
     const liveBlocked = new Map<string, number>()
@@ -963,6 +1052,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   function noteDisconnect() {
     connEpoch++
     lastSnapshotRev = 0
+    hasSnapshot.value = false
     loading.value = false
     pendingKeysByReqId.clear()
     cancelDelayedRead()
@@ -1398,10 +1488,15 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     return true
   }
 
+  function clearScopeCache(url?: string) {
+    removeCoreListCacheEntry(url ? normalizeRelayScope(url) : relayScope.value)
+  }
+
   function clearAllCache() {
     contentCache.value = {}
     drafts.value = {}
     safeStorage.removeItem(CORE_CACHE_KEY)
+    safeStorage.removeItem(CORE_LIST_CACHE_KEY)
   }
 
   function reset() {
@@ -1514,6 +1609,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     deleteSpace,
     moveSessionToSpace,
     markSessionRead,
+    clearScopeCache,
     clearAllCache,
     reset,
   }

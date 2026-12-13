@@ -4,6 +4,8 @@ import { computed, ref } from 'vue'
 import { relTime, useAgentsStore, useConnectionStore } from './connection'
 import { useTodoStore } from './todo'
 import { useRelaysStore } from './relays'
+import { useCoreSessionsStore } from './coreSessions'
+import { safeStorage } from '../utils/storage'
 import { sessionTokenFor } from '../utils/relay'
 import { ws } from '../api/ws'
 
@@ -20,7 +22,7 @@ vi.mock('../api/ws', () => ({
 
 beforeEach(() => {
   setActivePinia(createPinia())
-  localStorage.clear()
+  safeStorage.clear()
   sessionStorage.clear()
 })
 
@@ -587,5 +589,86 @@ describe('useConnectionStore session tokens', () => {
 
     fetchMock.mockRestore()
     vi.useRealTimers()
+  })
+
+  it('preserves TUI and Core lists on transient WS disconnect while clearing git/live state', () => {
+    let statusCb: (s: string) => void = () => {}
+    vi.mocked(ws.onStatus).mockImplementation((cb) => {
+      statusCb = cb
+      return () => {}
+    })
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    const core = useCoreSessionsStore()
+
+    conn.connect('ws://relay-a.example/ws', 'tok-a')
+    conn.setHello('0.2.0', ['agents', 'core-sessions', 'workspace-git-summary'], 'boot-1')
+    agents.applyAgentsSnapshot(
+      [{ pane_id: '%1', host: 'local', workspace_id: 'w1', status: 'idle', prompt: 'Allow?' }],
+      {
+        rev: 1,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [{ host: 'local', workspace_id: 'w1', state: 'dirty' }],
+      },
+    )
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [{
+        session_id: 'core:local:local:t1',
+        source: 'core',
+        instance_id: 'local',
+        machine_id: 'local',
+        native_address: 't1',
+        cwd: '/srv/repo',
+        git_state: 'dirty',
+        terminal_state: 'live',
+        agent_state: 'idle',
+        turn: 1,
+        created_ms: 1000,
+        capabilities: { read: true, send: true, keys: true, files: true, git: true },
+      }],
+      spaces: [{ instance_id: 'local', machine_id: 'local', id: 'sp-1', label: 'Repo', source: 'herdrem' }],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    agents.toggleStatusFilter('uncommitted')
+    expect(agents.statusFilter.has('uncommitted')).toBe(true)
+
+    // Transient disconnect drops live features and uncommitted filter, but keeps lists visible.
+    statusCb('disconnected')
+    expect(conn.hasLiveHello).toBe(false)
+    expect(conn.features).toEqual([])
+    expect(agents.hasSnapshot).toBe(false)
+    expect(agents.statusFilter.has('uncommitted')).toBe(false)
+    expect(agents.agents.map((p) => p.pane_id)).toEqual(['%1'])
+    expect(core.hasSnapshot).toBe(false)
+    expect(core.sessions.map((s) => s.session_id)).toEqual(['core:local:local:t1'])
+    expect(core.spaces.map((sp) => sp.id)).toEqual(['sp-1'])
+
+    // Fresh Pinia instance (simulating page reload) hydrates persisted per-relay cache,
+    // strips ephemeral prompt/git_state, and stays isolated from another relay.
+    setActivePinia(createPinia())
+    const conn2 = useConnectionStore()
+    const agents2 = useAgentsStore()
+    const core2 = useCoreSessionsStore()
+    conn2.connect('ws://relay-a.example/ws', 'tok-a')
+    expect(agents2.agents.map((p) => p.pane_id)).toEqual(['%1'])
+    expect(agents2.agents[0].prompt).toBeUndefined()
+    expect(core2.sessions.map((s) => s.session_id)).toEqual(['core:local:local:t1'])
+    expect(core2.sessions[0].git_state).toBeUndefined()
+    expect(core2.spaces.map((sp) => sp.id)).toEqual(['sp-1'])
+
+    // Switching to another relay never leaks relay-a's cached list.
+    conn2.connect('ws://relay-b.example/ws', 'tok-b')
+    expect(agents2.agents).toEqual([])
+    expect(core2.sessions).toEqual([])
+
+    // Explicit logout clears that relay's persisted list cache.
+    conn2.connect('ws://relay-a.example/ws', 'tok-a')
+    expect(agents2.agents).toHaveLength(1)
+    void conn2.logout()
+    conn2.connect('ws://relay-a.example/ws', 'tok-a')
+    expect(agents2.agents).toEqual([])
+    expect(core2.sessions).toEqual([])
   })
 })

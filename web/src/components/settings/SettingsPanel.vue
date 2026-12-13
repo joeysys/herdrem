@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { useConnectionStore } from '../../stores/connection'
+import { useAgentsStore, useConnectionStore } from '../../stores/connection'
 import { useTerminalStore } from '../../stores/terminal'
 import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { useTheme } from '../../composables/useTheme'
@@ -15,6 +15,7 @@ import { useNotify } from '../../composables/useNotify'
 import { buildId } from 'virtual:build-id'
 
 const conn = useConnectionStore()
+const agents = useAgentsStore()
 const term = useTerminalStore()
 const coreSessions = useCoreSessionsStore()
 const { theme } = useTheme()
@@ -64,6 +65,7 @@ async function reloadPage() {
   // cached snapshot cannot survive the reload (global clear-cache action).
   term.clearAllCache()
   coreSessions.clearAllCache()
+  agents.clearAllCache()
   // Clear all SW caches and unregister, then hard reload
   try {
     if ('caches' in window) {

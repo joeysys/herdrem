@@ -11,6 +11,7 @@ import { setActivePinia, createPinia } from 'pinia';
 import { nextTick } from 'vue';
 import App from './App.vue';
 import { useConnectionStore } from './stores/connection';
+import { useCoreSessionsStore } from './stores/coreSessions';
 import { useRelaysStore } from './stores/relays';
 import { ws } from './api/ws';
 
@@ -273,5 +274,65 @@ describe('App boot splash', () => {
     expect(ws.connect).toHaveBeenCalledWith(remote.url, 'new-token');
     expect(wrapper.find('.relay-auth-form').exists()).toBe(false);
     wrapper.unmount();
+  });
+
+  it('shows cached Core list immediately on offline/slow boot and lets user open cached terminal output', async () => {
+    const scope = `ws://${location.host}`;
+    // Seed cached Core session list + cached terminal output as if from a prior online session.
+    const prevCore = useCoreSessionsStore();
+    prevCore.setRelayScope(scope);
+    prevCore.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [{
+        session_id: 'core:local:local:t2',
+        source: 'core',
+        instance_id: 'local',
+        machine_id: 'local',
+        native_address: 't2',
+        title: 'Offline Ready Agent',
+        cwd: '/srv/app',
+        terminal_state: 'live',
+        agent_state: 'idle',
+        turn: 2,
+        created_ms: 1000,
+        capabilities: { read: true, send: true, keys: true, attach: true, files: true, git: true },
+      }],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    });
+    prevCore.applyContent({
+      type: 'core_session_content',
+      session_id: 'core:local:local:t2',
+      text: 'Cached offline transcript line\n',
+      how: 'history',
+      complete: true,
+    });
+
+    // Fresh Pinia instance simulates reloading/reopening the page while offline (no hello arrives).
+    setActivePinia(createPinia());
+    vi.mocked(ws.send).mockReturnValue(false);
+    const wrapper = mount(App);
+    await nextTick();
+
+    // Must bypass boot splash immediately and render the cached Core card.
+    expect(wrapper.find('.boot-splash').exists()).toBe(false);
+    expect(wrapper.find('.app').exists()).toBe(true);
+    const card = wrapper.get('[data-core-session-id="core:local:local:t2"]');
+    expect(card.text()).toContain('Offline Ready Agent');
+
+    // Clicking the cached card opens CoreSessionView with cached text output even while disconnected.
+    await card.trigger('click');
+    await nextTick();
+    expect(wrapper.text()).toContain('Cached offline transcript line');
+
+    // If the relay later responds 401 (dead session cookie), still transitions cleanly to auth prompt.
+    wrapper.unmount();
+    setActivePinia(createPinia());
+    fetchMock.mockResolvedValue({ status: 401 } as Response);
+    const wrapper401 = mount(App);
+    await flush();
+    expect(wrapper401.find('.relay-auth-form').exists()).toBe(true);
+    expect(wrapper401.find('.app').exists()).toBe(false);
+    wrapper401.unmount();
   });
 });

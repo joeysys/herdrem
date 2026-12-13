@@ -3,7 +3,7 @@ import { ref, computed, watch } from 'vue';
 import { ws } from '../api/ws';
 import { useTodoStore } from './todo';
 import { useRelaysStore } from './relays';
-import { useCoreSessionsStore } from './coreSessions';
+import { normalizeRelayScope, useCoreSessionsStore } from './coreSessions';
 import type { ServerMessage, Pane, TodoBinding, WorkspaceGitSummary, SpaceRef } from '../api/types';
 import { safeStorage } from '../utils/storage';
 import { applyServerMessage, noteDisconnect, syncApprovalNotes } from './sendAck';
@@ -14,6 +14,7 @@ import { normalizeAgentName } from '../utils/agentName';
 export const useConnectionStore = defineStore('connection', () => {
   const status = ref<'disconnected' | 'connecting' | 'connected'>('disconnected');
   const features = ref<string[]>([]);
+  const hasLiveHello = ref(false);
   const bootId = ref('');
   const serverVersion = ref('');
   // True once the first WS hello has been received — gates the main UI
@@ -160,6 +161,8 @@ export const useConnectionStore = defineStore('connection', () => {
   function logout(): Promise<void> {
     useRelaysStore().forgetToken(url.value);
     token.value = '';
+    useAgentsStore().clearScopeCache(url.value);
+    useCoreSessionsStore().clearScopeCache(url.value);
     disconnect();
     return revokeSessionCookie();
   }
@@ -213,12 +216,15 @@ export const useConnectionStore = defineStore('connection', () => {
       if (!token.value) probeSessionAuth(mySeq);
     }
     if (token.value) saveSessionToken(url.value, token.value);
-    // Clear agent and core session state to prevent stale data from old relay bleeding through
+    // Scope agent and core session stores to this relay, hydrating any
+    // locally cached list for offline/weak-network browsing while clearing
+    // connection-ephemeral state (git dirty summary, approvals, pending ops).
     const agents = useAgentsStore();
-    agents.resetConnectionState();
+    agents.setRelayScope(url.value);
     syncApprovalNotes([]);
     useCoreSessionsStore().setRelayScope(url.value);
     features.value = [];
+    hasLiveHello.value = false;
     bootId.value = '';
     if (unsubStatus) unsubStatus();
     // Arm the boot timeout so a missing hello doesn't permanently
@@ -241,7 +247,8 @@ export const useConnectionStore = defineStore('connection', () => {
       if (s === 'disconnected') {
         bootId.value = '';
         features.value = [];
-        useAgentsStore().resetConnectionState();
+        hasLiveHello.value = false;
+        useAgentsStore().noteDisconnect();
         noteDisconnect();
         notePendingDisconnect();
         useCoreSessionsStore().noteDisconnect();
@@ -253,8 +260,10 @@ export const useConnectionStore = defineStore('connection', () => {
     connectSeq++; // invalidate in-flight auth probes from prior connects
     stopSessionSlide();
     features.value = [];
+    hasLiveHello.value = false;
     bootId.value = '';
     useAgentsStore().resetConnectionState();
+    useCoreSessionsStore().reset();
     ws.disconnect();
   }
 
@@ -263,17 +272,36 @@ export const useConnectionStore = defineStore('connection', () => {
       clearTimeout(bootTimer);
       bootTimer = null;
     }
+    const nextFeats = feats || [];
     serverVersion.value = version;
-    features.value = feats || [];
+    features.value = nextFeats;
+    hasLiveHello.value = true;
     bootId.value = boot || '';
     booted.value = true;
     bootTimedOut.value = false;
-    useCoreSessionsStore().noteHello();
+    const core = useCoreSessionsStore();
+    core.noteHello();
+    const hasCore = nextFeats.includes('core-sessions');
+    const hasTUI = !hasCore || nextFeats.includes('agents');
+    if (!hasCore) {
+      core.clearScopeCache(url.value);
+      if (core.sessions.length > 0 || core.spaces.length > 0) {
+        core.reset();
+      }
+    }
+    if (!hasTUI) {
+      const agents = useAgentsStore();
+      agents.clearScopeCache(url.value);
+      if (agents.agents.length > 0) {
+        agents.resetConnectionState();
+      }
+    }
   }
 
   return {
     status,
     features,
+    hasLiveHello,
     serverVersion,
     booted,
     bootTimedOut,
@@ -328,7 +356,85 @@ export interface UncommittedSummary {
   display: string;
 }
 
+const AGENTS_CACHE_KEY = 'herdrem_agents_cache';
+const MAX_AGENT_CACHE_RELAYS = 10;
+
+interface AgentsListCacheEntry {
+  panes: Pane[];
+  ts: number;
+}
+
+function sanitizePaneForCache(p: Pane): Pane {
+  const {
+    prompt: _prompt,
+    options: _options,
+    option_labels: _labels,
+    prompt_id: _promptId,
+    valid_paths: _validPaths,
+    stale: _stale,
+    ...rest
+  } = p;
+  return rest;
+}
+
+function loadAgentsCacheMap(): Record<string, AgentsListCacheEntry> {
+  try {
+    const raw = safeStorage.getItem(AGENTS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, AgentsListCacheEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAgentsCacheMap(map: Record<string, AgentsListCacheEntry>) {
+  try {
+    const entries = Object.entries(map)
+      .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
+      .slice(0, MAX_AGENT_CACHE_RELAYS);
+    if (entries.length === 0) {
+      safeStorage.removeItem(AGENTS_CACHE_KEY);
+      return;
+    }
+    safeStorage.setItem(AGENTS_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+function loadAgentsCacheEntry(scope: string): Pane[] | null {
+  const ent = loadAgentsCacheMap()[scope];
+  if (!ent || !Array.isArray(ent.panes)) return null;
+  return ent.panes;
+}
+
+function saveAgentsCacheEntry(scope: string, list: Pane[]) {
+  const map = loadAgentsCacheMap();
+  if (list.length === 0) {
+    if (scope in map) {
+      delete map[scope];
+      writeAgentsCacheMap(map);
+    }
+    return;
+  }
+  map[scope] = {
+    panes: list.map(sanitizePaneForCache),
+    ts: Date.now(),
+  };
+  writeAgentsCacheMap(map);
+}
+
+function removeAgentsCacheEntry(scope: string) {
+  const map = loadAgentsCacheMap();
+  if (scope in map) {
+    delete map[scope];
+    writeAgentsCacheMap(map);
+  }
+}
+
 export const useAgentsStore = defineStore('agents', () => {
+  const relayScope = ref('default');
   const agents = ref<Pane[]>([]);
   const hasSnapshot = ref(false);
   const workspaceGit = ref<WorkspaceGitSummary | null>(null);
@@ -381,12 +487,10 @@ export const useAgentsStore = defineStore('agents', () => {
       workspaceGitRev.value = parsed.rev;
     }
     hasSnapshot.value = true;
+    saveAgentsCacheEntry(relayScope.value, list);
   }
 
-  /** Clear connection-scoped snapshot and uncommitted state on disconnect/switch.
-   *  Drops only 'uncommitted' from statusFilter; other filters remain intact. */
-  function resetConnectionState() {
-    agents.value = [];
+  function clearEphemeralState() {
     lastSnapshotKey = '';
     lastWorkspaceGitKey = '';
     hasSnapshot.value = false;
@@ -397,6 +501,38 @@ export const useAgentsStore = defineStore('agents', () => {
       next.delete('uncommitted');
       statusFilter.value = next;
     }
+  }
+
+  /** Called on transient WS disconnect: clears connection-scoped snapshot and
+   *  git dirty state while preserving the rendered list so cached terminals
+   *  remain reachable offline and during reconnects. */
+  function noteDisconnect() {
+    clearEphemeralState();
+  }
+
+  /** Scope the agents store to a relay URL, hydrating any locally cached pane
+   *  list for offline/weak-network browsing and dropping ephemeral state. */
+  function setRelayScope(targetUrl: string) {
+    const normalized = normalizeRelayScope(targetUrl);
+    relayScope.value = normalized;
+    clearEphemeralState();
+    agents.value = loadAgentsCacheEntry(normalized) || [];
+  }
+
+  /** Clear in-memory list and connection-scoped snapshot state (explicit
+   *  disconnect, auth failure, relay switch, or logout).
+   *  Drops only 'uncommitted' from statusFilter; other filters remain intact. */
+  function resetConnectionState() {
+    agents.value = [];
+    clearEphemeralState();
+  }
+
+  function clearScopeCache(targetUrl?: string) {
+    removeAgentsCacheEntry(targetUrl ? normalizeRelayScope(targetUrl) : relayScope.value);
+  }
+
+  function clearAllCache() {
+    safeStorage.removeItem(AGENTS_CACHE_KEY);
   }
 
   /** Reset the snapshot dedup key (call on WS reconnect to force next update through). */
@@ -607,7 +743,11 @@ export const useAgentsStore = defineStore('agents', () => {
     search,
     setAgents,
     applyAgentsSnapshot,
+    noteDisconnect,
+    setRelayScope,
     resetConnectionState,
+    clearScopeCache,
+    clearAllCache,
     agentTypes,
     filtered,
     counts,
