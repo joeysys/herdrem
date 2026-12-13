@@ -523,6 +523,29 @@ func (s *Service) handleCoreSessionMoveSpace(ctx context.Context, conn *websocke
 	s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
 }
 
+func (s *Service) handleCoreSessionMarkRead(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSessionMarkRead
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_mark_read", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_mark_read", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	if !coreclient.IsCoreSessionID(msg.SessionID) {
+		s.sendErrorKeyReq(ctx, conn, "core_session_mark_read", "invalid core session_id", "invalid", msg.ReqID)
+		return
+	}
+	if !s.coreMgr.MarkRead(msg.SessionID) {
+		s.sendErrorKeyReq(ctx, conn, "core_session_mark_read", "session is not a completed agent", "invalid", msg.ReqID)
+		return
+	}
+	if msg.ReqID != "" {
+		s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
+	}
+}
+
 func coreErrKey(err error) string {
 	switch {
 	case errors.Is(err, coreclient.ErrUncertainOutcome):

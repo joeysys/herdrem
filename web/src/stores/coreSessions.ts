@@ -28,6 +28,30 @@ import type { TerminalFillKind, TerminalSendResult } from '../types/terminalTran
 
 export type CoreViewMode = 'observe' | 'interactive' | 'text'
 
+export interface CoreUncommittedSummary {
+  dirtyKeys: Set<string>
+  count: number
+  complete: boolean
+  canEnable: boolean
+  mode: 'exact' | 'partial' | 'unavailable'
+  display: string
+}
+
+/** Stable space grouping key for a Core session (scoped by instance + machine). */
+export function coreSpaceKeyForSession(s: CoreSession): string {
+  const instanceId = s.instance_id || 'local'
+  const machineId = s.machine_id || 'local'
+  if (s.space_id || s.space_label) {
+    return JSON.stringify(['space', instanceId, machineId, s.space_id || s.space_label || ''])
+  }
+  return JSON.stringify(['dir', instanceId, machineId, s.cwd || ''])
+}
+
+/** Stable space grouping key for a declared Core SpaceInfo. */
+export function coreSpaceKeyForInfo(sp: { instance_id?: string; machine_id?: string; id: string }): string {
+  return JSON.stringify(['space', sp.instance_id || 'local', sp.machine_id || 'local', sp.id])
+}
+
 type PendingCoreRequest = { sessionId: string; scope: string; epoch: number }
 
 export interface CoreAttachSessionState {
@@ -145,27 +169,33 @@ export function coreCwdBase(s: CoreSession): string {
 export function coreAgentStateMeta(s: CoreSession): { label: string; tone: string } {
   if (s.terminal_state === 'finished' || s.agent_state === 'finished') {
     const code = s.exit_code !== undefined && s.exit_code !== null ? ` (${s.exit_code})` : s.reason ? ` (${s.reason})` : ''
-    return { label: `Finished${code}`, tone: 'finished' }
+    return { label: `finished${code}`, tone: 'finished' }
   }
   switch (s.agent_state) {
     case 'blocked': {
-      const kind = s.raw_status?.kind ? ` · ${s.raw_status.kind}` : ''
-      return { label: `Action required${kind}`, tone: 'blocked' }
+      const kind = s.raw_status?.kind ? ` · ${s.raw_status.kind.trim().toLowerCase()}` : ''
+      return { label: `blocked${kind}`, tone: 'blocked' }
     }
     case 'working':
-      return { label: 'Running', tone: 'working' }
+      return { label: 'working', tone: 'working' }
     case 'done':
-      return { label: 'Turn complete', tone: 'done' }
+      return { label: 'done', tone: 'done' }
     case 'error':
-      return { label: 'Error', tone: 'error' }
+      return { label: 'error', tone: 'error' }
     case 'recovered_shell':
-      return { label: 'Restored to shell', tone: 'recovered' }
+      return { label: 'shell', tone: 'recovered' }
     case 'no_agent':
-      return { label: 'Terminal', tone: 'shell' }
+      return { label: 'shell', tone: 'shell' }
     case 'idle':
     default:
-      return { label: 'Idle', tone: 'idle' }
+      return { label: 'idle', tone: 'idle' }
   }
+}
+
+/** Reports whether a Core session can be acknowledged from `done` to `idle`. */
+export function canMarkCoreSessionRead(s: CoreSession | null | undefined, hasFeature: boolean): boolean {
+  if (!hasFeature || !s) return false
+  return s.terminal_state !== 'finished' && s.agent_state === 'done'
 }
 
 /**
@@ -321,6 +351,92 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   const blockedCount = computed(
     () => sessions.value.filter((s) => s.terminal_state !== 'finished' && s.agent_state === 'blocked').length,
   )
+
+  const uncommittedSummary = computed<CoreUncommittedSummary>(() => {
+    if (!hasSnapshot.value || sources.value.length === 0) {
+      return {
+        dirtyKeys: new Set<string>(),
+        count: 0,
+        complete: false,
+        canEnable: false,
+        mode: 'unavailable',
+        display: '—',
+      }
+    }
+    const sourceReady = new Map<string, boolean>()
+    for (const src of sources.value) {
+      sourceReady.set(src.instance_id || 'local', src.health === 'ready')
+    }
+    let complete = sources.value.every((src) => src.health === 'ready')
+
+    // Group sessions by their Core Space key so multiple terminals in the same
+    // space count once (matching TUI workspace-level uncommitted aggregation).
+    const groups = new Map<string, { instanceId: string; sessions: CoreSession[] }>()
+    for (const s of sessions.value) {
+      const key = coreSpaceKeyForSession(s)
+      const instanceId = s.instance_id || 'local'
+      let g = groups.get(key)
+      if (!g) {
+        g = { instanceId, sessions: [] }
+        groups.set(key, g)
+      }
+      g.sessions.push(s)
+    }
+
+    const dirtyKeys = new Set<string>()
+    for (const [key, group] of groups) {
+      if (!sourceReady.get(group.instanceId)) {
+        complete = false
+        continue
+      }
+      let hasDirty = false
+      let hasUnknown = false
+      for (const s of group.sessions) {
+        if (s.git_state === 'dirty') {
+          hasDirty = true
+          break
+        }
+        if (s.git_state !== 'clean' && s.git_state !== 'non_git') {
+          hasUnknown = true
+        }
+      }
+      if (hasDirty) {
+        dirtyKeys.add(key)
+      } else if (hasUnknown) {
+        complete = false
+      }
+    }
+
+    const count = dirtyKeys.size
+    if (complete) {
+      return {
+        dirtyKeys,
+        count,
+        complete: true,
+        canEnable: true,
+        mode: 'exact',
+        display: String(count),
+      }
+    }
+    if (count > 0) {
+      return {
+        dirtyKeys,
+        count,
+        complete: false,
+        canEnable: true,
+        mode: 'partial',
+        display: `${count}+`,
+      }
+    }
+    return {
+      dirtyKeys,
+      count: 0,
+      complete: false,
+      canEnable: false,
+      mode: 'unavailable',
+      display: '—',
+    }
+  })
 
   function getDraft(sessionId: string): string {
     if (!sessionId) return ''
@@ -1274,6 +1390,14 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   }
 
   /** Clears all cached Core outputs and unsent drafts (relay switch / clear cache & reload). */
+  function markSessionRead(sessionId: string): boolean {
+    if (!sessionId) return false
+    const s = sessions.value.find((x) => x.session_id === sessionId)
+    if (!s || s.terminal_state === 'finished' || s.agent_state !== 'done') return false
+    ws.send({ type: 'core_session_mark_read', session_id: sessionId })
+    return true
+  }
+
   function clearAllCache() {
     contentCache.value = {}
     drafts.value = {}
@@ -1329,6 +1453,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     degradedSources,
     liveCount,
     blockedCount,
+    uncommittedSummary,
     loading,
     drafts,
     fillSignal,
@@ -1388,6 +1513,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     reorderSpace,
     deleteSpace,
     moveSessionToSpace,
+    markSessionRead,
     clearAllCache,
     reset,
   }

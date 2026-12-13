@@ -138,6 +138,14 @@ type CoreSessionApprove struct {
 	ReqID       string `json:"req_id,omitempty"`
 }
 
+// CoreSessionMarkRead marks a completed ("done") Core agent session as read
+// so it projects as "idle" until the agent starts new activity.
+type CoreSessionMarkRead struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	ReqID     string `json:"req_id,omitempty"`
+}
+
 // --- M3: Core framed terminal.attach streams (feature "core-attach") ---
 
 // CoreAttachOpen requests opening a framed `terminal.attach` VT stream.

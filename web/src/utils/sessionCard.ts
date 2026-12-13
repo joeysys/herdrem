@@ -1,4 +1,4 @@
-import type { CoreSession, Pane } from '../api/types'
+import type { CoreSession, CoreSpaceInfo, Pane, TodoBinding } from '../api/types'
 import {
   bucket,
   cwdBase,
@@ -14,6 +14,8 @@ import {
   coreSessionAgentName,
   coreSessionKind,
   coreSessionTitle,
+  coreSpaceKeyForInfo,
+  coreSpaceKeyForSession,
 } from '../stores/coreSessions'
 
 export interface SessionCardItem {
@@ -118,24 +120,37 @@ export function tuiPaneToCard(
   }
 }
 
-/** Stable space grouping key for a Core session (scoped by instance + machine). */
-export function coreSpaceKeyForSession(s: CoreSession): string {
-  const instanceId = s.instance_id || 'local'
-  const machineId = s.machine_id || 'local'
-  if (s.space_id || s.space_label) {
-    return JSON.stringify(['space', instanceId, machineId, s.space_id || s.space_label || ''])
-  }
-  return JSON.stringify(['dir', instanceId, machineId, s.cwd || ''])
-}
-
-/** Stable space grouping key for a declared Core SpaceInfo. */
-export function coreSpaceKeyForInfo(sp: { instance_id?: string; machine_id?: string; id: string }): string {
-  return JSON.stringify(['space', sp.instance_id || 'local', sp.machine_id || 'local', sp.id])
-}
+export { coreSpaceKeyForInfo, coreSpaceKeyForSession }
 
 /** Best available activity timestamp for a Core session in epoch milliseconds. */
 export function coreSessionActivityMs(session: CoreSession): number {
   return Math.max(session.status_ms || 0, session.created_ms || 0)
+}
+
+/** Consistent TodoBinding for a Core session (shared by CoreSessionView, TodoManager, and App). */
+export function coreSessionTodoBinding(session: CoreSession | null | undefined): TodoBinding {
+  const label = session?.space_label || (session ? coreCwdBase(session) : '') || session?.native_address || 'default'
+  return {
+    host: session?.file_host || session?.machine_id || 'local',
+    workspace_id: session?.space_id || (session?.cwd ? `core:${session.cwd}` : session?.session_id || 'default'),
+    workspace_label: label,
+  }
+}
+
+/** Consistent TodoBinding for a declared Core SpaceInfo. */
+export function coreSpaceTodoBinding(space: CoreSpaceInfo, sessions?: CoreSession[]): TodoBinding {
+  const matched = sessions?.find(
+    (s) =>
+      s.instance_id === space.instance_id &&
+      (s.machine_id || 'local') === (space.machine_id || 'local') &&
+      s.space_id === space.id &&
+      s.file_host,
+  )
+  return {
+    host: matched?.file_host || space.machine_id || 'local',
+    workspace_id: space.id,
+    workspace_label: space.label || space.id,
+  }
 }
 
 /** Projects a herdr-core session into the unified 3-line SessionCard model. */

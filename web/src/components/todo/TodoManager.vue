@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useAgentsStore } from '../../stores/connection'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { useTodoStore, sameBinding, addScope, itemScope } from '../../stores/todo'
+import { coreSessionTodoBinding, coreSpaceTodoBinding } from '../../utils/sessionCard'
 import type { Todo, TodoBinding } from '../../api/types'
 
 const props = defineProps<{ initialBinding?: TodoBinding }>()
 const emit = defineEmits<{ close: [] }>()
 const agents = useAgentsStore()
+const coreSessions = useCoreSessionsStore()
 const todo = useTodoStore()
 const newText = ref('')
 const newBindingKey = ref('')
@@ -22,6 +25,16 @@ const workspaces = computed(() => {
       workspace_label: pane.workspace_label,
     }
     byKey.set(bindingKey(binding), binding)
+  }
+  for (const sp of coreSessions.spaces) {
+    const binding = coreSpaceTodoBinding(sp, coreSessions.sessions)
+    byKey.set(bindingKey(binding), binding)
+  }
+  for (const s of coreSessions.sessions) {
+    const binding = coreSessionTodoBinding(s)
+    if (!byKey.has(bindingKey(binding))) {
+      byKey.set(bindingKey(binding), binding)
+    }
   }
   return [...byKey.values()].sort((a, b) => bindingLabel(a).localeCompare(bindingLabel(b)))
 })

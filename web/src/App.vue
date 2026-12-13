@@ -22,6 +22,7 @@ import { usePrefsStore } from './stores/prefs';
 import { useCmdHistoryStore } from './stores/cmdHistory';
 import { useTunnelsStore } from './stores/tunnels';
 import {
+  canMarkCoreSessionRead,
   coreSessionAgentName,
   coreSessionBucket,
   coreSessionKind,
@@ -58,8 +59,10 @@ import SessionCard from './components/agent/SessionCard.vue';
 import {
   coreSessionActivityMs,
   coreSessionToCard,
+  coreSessionTodoBinding,
   coreSpaceKeyForInfo,
   coreSpaceKeyForSession,
+  coreSpaceTodoBinding,
   tuiPaneToCard,
 } from './utils/sessionCard';
 import ContextMenu, { type ContextMenuItem } from './components/agent/ContextMenu.vue';
@@ -152,13 +155,22 @@ let paletteNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 // workspace's ⋯ menu, then reports back via menu-opened.
 const spaceMenuRequest = ref<SpaceRef | null>(null);
 const showTodoManager = ref(false);
-// When the todo manager is opened while inside a space, scope it to that
-// exact (host, workspace_id) card if it is still visible in `filtered`.
+// When the todo manager is opened while inside a space (TUI or Core), scope it
+// to that exact (host, workspace_id) binding if still visible.
 const todoScope = computed(() => {
-  if (viewMode.value !== 'spaces' || !activeSpace.value) return undefined;
-  const wantKey = spaceKey(activeSpace.value);
-  const pane = agents.filtered.find((a) => paneSpaceKey(a) === wantKey);
-  return pane ? todoKey(pane) : undefined;
+  if (viewMode.value !== 'spaces') return undefined;
+  if (activeSpace.value) {
+    const wantKey = spaceKey(activeSpace.value);
+    const pane = agents.filtered.find((a) => paneSpaceKey(a) === wantKey);
+    return pane ? todoKey(pane) : undefined;
+  }
+  if (activeCoreSpaceKey.value) {
+    const sp = coreSessions.spaces.find((x) => coreSpaceKeyForInfo(x) === activeCoreSpaceKey.value);
+    if (sp) return coreSpaceTodoBinding(sp, coreSessions.sessions);
+    const s = filteredCoreSessions.value.find((x) => coreSpaceKeyForSession(x) === activeCoreSpaceKey.value);
+    return s ? coreSessionTodoBinding(s) : undefined;
+  }
+  return undefined;
 });
 const uncommittedUnavailableActive = computed(
   () => agents.statusFilter.has('uncommitted') && agents.uncommittedSummary.mode === 'unavailable',
@@ -168,13 +180,13 @@ const uncommittedOnlyUnavailable = computed(
 );
 const uncommittedListNotice = computed(() => {
   if (uncommittedUnavailableActive.value && agents.statusFilter.size > 1) {
-    return 'Git uncommitted status is temporarily unavailable; showing results for the other active filters. Click uncommitted again to clear it.';
+    return 'Git uncommitted status is temporarily unavailable; showing results for the other active filters. Click changed again to clear it.';
   }
   return '';
 });
 const uncommittedEmptyText = computed(() =>
   uncommittedOnlyUnavailable.value
-    ? 'Git status temporarily unavailable. Click uncommitted again to clear this filter.'
+    ? 'Git status temporarily unavailable. Click changed again to clear this filter.'
     : '',
 );
 function showPaletteFilterNotice(msg: string) {
@@ -517,6 +529,11 @@ function closeCreateCoreSpace() {
 function onPushMessage(ev: MessageEvent) {
   const id = pushOpenPaneId(ev.data);
   if (!id) return;
+  if (id.startsWith('core:')) {
+    if (coreSessions.sessions.some((s) => s.session_id === id)) openCoreSession(id);
+    else pendingOpenCoreSession = id;
+    return;
+  }
   if (agents.agents.some((a) => a.pane_id === id)) openTerminal(id);
   else pendingOpenPane = id;
 }
@@ -677,7 +694,13 @@ const filteredCoreSessions = computed<CoreSession[]>(() => {
   const list = coreSessions.sessions.filter((s) => {
     if (agents.kindFilter !== 'all' && coreSessionKind(s) !== agents.kindFilter) return false;
     if (agents.typeFilter !== 'all' && coreSessionAgentName(s) !== agents.typeFilter) return false;
-    if (agents.statusFilter.size > 0 && !agents.statusFilter.has(coreSessionBucket(s))) return false;
+    if (agents.statusFilter.size > 0) {
+      const matchStatus = agents.statusFilter.has(coreSessionBucket(s));
+      const matchUncommitted =
+        agents.statusFilter.has('uncommitted') &&
+        agents.uncommittedSummary.dirtyKeys.has(coreSpaceKeyForSession(s));
+      if (!matchStatus && !matchUncommitted) return false;
+    }
     if (!q) return true;
     const hay = [
       coreSessionTitle(s),
@@ -1171,9 +1194,27 @@ function qaShort(label: string): string {
   return (label.split(/[,(]/)[0].trim() || label).slice(0, 14);
 }
 
+function coreApprovalFor(sessionId: string) {
+  if (!conn.hasFeature('core-approval')) return null;
+  const ap = coreSessions.getApproval(sessionId);
+  return ap && ap.options?.length ? ap : null;
+}
+
+function coreQuickApprove(sessionId: string, optionIndex: number) {
+  haptic(18);
+  const ap = coreApprovalFor(sessionId);
+  if (!ap) return;
+  coreSessions.approveSession(sessionId, ap.prompt_id, optionIndex);
+}
+
 function markRead(paneId: string) {
   haptic(12);
   ws.send({ type: 'mark_pane_read', pane_id: paneId });
+}
+
+function markCoreRead(sessionId: string) {
+  haptic(12);
+  coreSessions.markSessionRead(sessionId);
 }
 
 // --- context menu ---
@@ -1223,6 +1264,9 @@ const ctxMenuItems = computed<ContextMenuItem[]>(() => {
   }
   if (s.capabilities.keys && s.terminal_state !== 'finished') {
     items.push({ id: 'interrupt', label: 'interrupt (^C)', icon: '⊘' });
+  }
+  if (canMarkCoreSessionRead(s, conn.hasFeature('core-mark-read'))) {
+    items.push({ id: 'mark-read', label: 'mark as read', icon: '✓' });
   }
   const src = coreSessions.sources.find((x) => x.instance_id === s.instance_id);
   const hasSameMachineSpaces = coreSessions.spaces.some(
@@ -1328,6 +1372,11 @@ function onCtxAction(action: string) {
         coreSessions.sendKeys(s.session_id, ['ctrl+c']);
       }
       break;
+    case 'mark-read':
+      if (canMarkCoreSessionRead(s, conn.hasFeature('core-mark-read'))) {
+        markCoreRead(s.session_id);
+      }
+      break;
     case 'move-space':
       moveCoreSession.value = s;
       break;
@@ -1373,9 +1422,27 @@ function onPaletteOpenSpace(ref: SpaceRef) {
   activeCoreSpaceKey.value = null;
   activeSpace.value = ref;
 }
+function onPaletteOpenCoreSpace(key: string) {
+  const hasVisibleSession = filteredCoreSessions.value.some((s) => coreSpaceKeyForSession(s) === key);
+  const hasDeclaredSpace = !hasActiveFilters.value && coreSessions.spaces.some((sp) => coreSpaceKeyForInfo(sp) === key);
+  if (!hasVisibleSession && !hasDeclaredSpace) {
+    showPaletteFilterNotice('Core space is hidden by the current home filters. Clear or adjust filters to open it.');
+    return;
+  }
+  paletteNotice.value = '';
+  if (view.value === 'term' && !splitMode.value) closeTerminal();
+  setViewMode('spaces');
+  activeSpace.value = null;
+  activeCoreSpaceKey.value = key;
+}
 function onPaletteCommand(id: string) {
   if (id === 'new-workspace') createPane('workspace');
   else if (id === 'new-shell') newTUISession();
+  else if (id === 'new-core-space') showCreateCoreSpace.value = true;
+  else if (id === 'new-core-session') {
+    newCoreModalOpts.value = null;
+    showNewCoreModal.value = true;
+  }
 }
 function onPaletteWorkspaceMenu(ref: SpaceRef) {
   const wantKey = spaceKey(ref);
@@ -1456,6 +1523,20 @@ function onOpenFile(p: { path: string; line: number | null; paneId: string }) {
     full = (pane.cwd.replace(/\/+$/, '') + '/' + full).replace(/\/+/g, '/');
   }
   files.openPath(full, pane?.cwd || '/', pane?.host || 'local', p.line, p.paneId);
+}
+
+function onOpenCoreFile(p: { path: string; line: number | null; sessionId: string }) {
+  if (!conn.hasFeature('files')) {
+    notify.push({ message: `file preview needs relay "files" (M3): ${p.path.split('/').pop()}`, type: 'info' });
+    return;
+  }
+  const s = coreSessions.sessions.find((x) => x.session_id === p.sessionId);
+  if (!s || !s.capabilities.files || !s.cwd) return;
+  let full = p.path;
+  if (!full.startsWith('/')) {
+    full = (s.cwd.replace(/\/+$/, '') + '/' + full).replace(/\/+/g, '/');
+  }
+  files.openPath(full, s.cwd, s.file_host || 'local', p.line, s.session_id);
 }
 
 // Opening the directory from the preview (path node or toggle) raises it above
@@ -1573,7 +1654,7 @@ onMounted(() => {
     if (msg.type === 'error' && msg.op === 'git_log') diff.setLogError(msg.req_id);
     if (msg.type === 'error' && msg.op === 'git_log_view') diff.setLogViewError(msg.req_id);
     if (msg.type === 'error' && msg.op === 'git_blame') files.setBlameError(msg.req_id, msg.message);
-    if (msg.type === 'error' && msg.op === 'mark_pane_read') {
+    if (msg.type === 'error' && (msg.op === 'mark_pane_read' || msg.op === 'core_session_mark_read')) {
       notify.push({ message: `failed to mark idle: ${msg.message}`, type: 'info' });
     }
     if (msg.type === 'pane_created') {
@@ -1602,6 +1683,7 @@ onMounted(() => {
     }
     if (msg.type === 'core_sessions') {
       coreSessions.applySnapshot(msg);
+      notify.processCoreSnapshot(msg.sessions || []);
       if (pendingOpenCoreSession && msg.sessions?.some((s) => s.session_id === pendingOpenCoreSession)) {
         openCoreSession(pendingOpenCoreSession);
         pendingOpenCoreSession = null;
@@ -1925,9 +2007,11 @@ onUnmounted(() => {
           v-if="activeCoreSessionId"
           :key="activeCoreSessionId"
           :session-id="activeCoreSessionId"
+          :underlay-els="termUnderlayEls"
           @back="goBackFromTerm"
           @open-files="openCoreFiles"
           @open-git="openCoreGit"
+          @open-file="onOpenCoreFile"
           @edit-commands="onEditCommands"
           @open-settings="showSettings = true"
         />
@@ -2018,6 +2102,9 @@ onUnmounted(() => {
               :can-worktree="showTUISessions && conn.hasFeature('worktree')"
               :include-empty-core-spaces="showCoreSessions && !hasActiveFilters"
               :can-manage-core-spaces="showCoreSessions && canManageCoreSpaces"
+              :can-core-approve="conn.hasFeature('core-approval')"
+              :can-core-mark-read="conn.hasFeature('core-mark-read')"
+              :just-done-ids="justDonePanes"
               :menu-space="spaceMenuRequest"
               :uncommitted-notice="uncommittedListNotice"
               :uncommitted-empty-message="uncommittedEmptyText"
@@ -2031,7 +2118,7 @@ onUnmounted(() => {
             />
 
             <div v-else class="agent-list">
-              <div v-if="uncommittedListNotice && showTUISessions && agents.filtered.length > 0" class="filter-notice" role="status">
+              <div v-if="uncommittedListNotice && unifiedListEntries.length > 0" class="filter-notice" role="status">
                 {{ uncommittedListNotice }}
               </div>
               <div
@@ -2041,7 +2128,7 @@ onUnmounted(() => {
               >
                 <div class="glyph" aria-hidden="true">⌀</div>
                 <div class="title">{{ uncommittedOnlyUnavailable ? 'Git status temporarily unavailable' : 'No agents match' }}</div>
-                <div class="hint">{{ uncommittedOnlyUnavailable ? 'Click uncommitted again to clear this filter.' : 'Adjust filters, start herdr, or install a notification plugin.' }}</div>
+                <div class="hint">{{ uncommittedOnlyUnavailable ? 'Click changed again to clear this filter.' : 'Adjust filters, start herdr, or install a notification plugin.' }}</div>
               </div>
 
               <template v-for="entry in unifiedListEntries" :key="entry.key">
@@ -2049,6 +2136,7 @@ onUnmounted(() => {
                   v-if="entry.backend === 'core'"
                   :item="coreSessionToCard(entry.session)"
                   :active="splitMode && entry.session.session_id === activeCoreSessionId"
+                  :just-done="justDonePanes.has(entry.session.session_id)"
                   :now="now"
                   :aria-label="`Open Core session ${coreSessionTitle(entry.session)}`"
                   @open="openCoreSession(entry.session.session_id)"
@@ -2057,9 +2145,39 @@ onUnmounted(() => {
                     <p v-if="entry.session.agent_state === 'blocked' && entry.session.raw_status?.msg" class="qa-note">
                       {{ entry.session.raw_status.msg }}
                     </p>
+                    <template v-if="entry.session.terminal_state !== 'finished' && entry.session.agent_state === 'blocked' && coreApprovalFor(entry.session.session_id)">
+                      <span class="qa-checked">Verified</span>
+                      <p v-if="coreSessions.approvalNote(entry.session.session_id)" class="qa-note" role="status">
+                        {{ coreSessions.approvalNote(entry.session.session_id) }}
+                      </p>
+                      <div class="quick-approve" @click.stop>
+                        <button
+                          v-for="opt in coreApprovalFor(entry.session.session_id)!.options.slice(0, 3)"
+                          :key="opt.index"
+                          type="button"
+                          class="qa-btn"
+                          :class="opt.tone === 'yes' || opt.tone === 'no' ? opt.tone : 'neutral'"
+                          :disabled="coreSessions.isApproving(entry.session.session_id)"
+                          :title="opt.full || opt.label"
+                          @click="coreQuickApprove(entry.session.session_id, opt.index)"
+                        >
+                          {{ qaShort(opt.label) }}
+                        </button>
+                      </div>
+                    </template>
                   </template>
                   <template #right>
                     <button
+                      v-if="canMarkCoreSessionRead(entry.session, conn.hasFeature('core-mark-read'))"
+                      class="mark-read"
+                      aria-label="Mark as read"
+                      title="Mark as read"
+                      @click.stop="markCoreRead(entry.session.session_id)"
+                    >
+                      ✓
+                    </button>
+                    <button
+                      v-else
                       class="ctx-trigger"
                       aria-label="More actions"
                       title="More actions"
@@ -2146,9 +2264,11 @@ onUnmounted(() => {
           v-if="activeCoreSessionId"
           :key="activeCoreSessionId"
           :session-id="activeCoreSessionId"
+          :underlay-els="termUnderlayEls"
           @back="closeTerminal"
           @open-files="openCoreFiles"
           @open-git="openCoreGit"
+          @open-file="onOpenCoreFile"
           @edit-commands="onEditCommands"
           @open-settings="showSettings = true"
         />
@@ -2234,12 +2354,16 @@ onUnmounted(() => {
       v-if="showPalette"
       :panes="showTUISessions ? agents.agents : []"
       :core-sessions="showCoreSessions ? coreSessions.sessions : []"
+      :core-spaces="showCoreSessions ? coreSessions.spaces : []"
       :can-create="showTUISessions && conn.hasFeature('pane-create')"
+      :can-create-core="hasCoreCreate"
+      :can-create-core-space="canManageCoreSpaces"
       :can-worktree="conn.hasFeature('worktree')"
       @close="showPalette = false"
       @open-pane="openTerminal"
       @open-core="openCoreSession"
       @open-space="onPaletteOpenSpace"
+      @open-core-space="onPaletteOpenCoreSpace"
       @command="onPaletteCommand"
       @workspace-menu="onPaletteWorkspaceMenu"
     />

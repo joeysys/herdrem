@@ -17,9 +17,12 @@ const props = withDefaults(
     mode: CoreAttachMode
     initialCols?: number
     initialRows?: number
+    /** When omitted/undefined, AnsiStream uses built-in path extension matching; pass `[]` to disable links. */
+    validPaths?: string[]
     highlight?: string
     zoom?: number
     fullscreen?: boolean
+    underlayOverlap?: boolean
   }>(),
   {
     initialCols: 80,
@@ -27,6 +30,7 @@ const props = withDefaults(
     highlight: '',
     zoom: 1,
     fullscreen: false,
+    underlayOverlap: false,
   },
 )
 
@@ -39,6 +43,7 @@ const emit = defineEmits<{
     appCursorKeys: boolean
   }]
   closed: [payload: { reason: string; exitCode?: number | null }]
+  openFile: [payload: { path: string; line: number | null }]
   hits: [count: number]
 }>()
 
@@ -50,6 +55,7 @@ const wrapEl = ref<HTMLElement | null>(null)
 const ansiRef = ref<InstanceType<typeof AnsiStream> | null>(null)
 const focused = ref(false)
 const renderedSgr = ref('')
+const hasNewOutput = ref(false)
 const gridCols = ref(props.initialCols || 80)
 const gridRows = ref(props.initialRows || 24)
 const bracketedPaste = ref(false)
@@ -70,6 +76,24 @@ let lastWrapHeight = 0
 const attachState = computed(() => coreStore.getAttach(props.sessionId))
 const isOpen = computed(() => attachState.value?.status === 'open')
 const isInteractive = computed(() => props.mode === 'interactive')
+const showStatusBar = computed(() => {
+  const st = attachState.value?.status
+  return st === 'opening' || st === 'closed' || st === 'error'
+})
+
+function onViewportScroll() {
+  const el = viewportEl.value
+  if (!el) return
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 32) {
+    hasNewOutput.value = false
+  }
+}
+
+function jumpToBottom() {
+  hasNewOutput.value = false
+  const el = viewportEl.value
+  if (el) el.scrollTop = el.scrollHeight
+}
 
 function publishScreen() {
   emit('screenChange', {
@@ -93,17 +117,24 @@ function flushPaint() {
   // Sticky scroll: only pin to bottom when the viewport is already at (or near)
   // the bottom so reading scrollback isn't yanked away by incoming output.
   const el = viewportEl.value
-  const stick = el ? el.scrollHeight - el.scrollTop - el.clientHeight <= 16 : false
-  renderedSgr.value = emulator.renderSgrText({
+  const stick = el ? el.scrollHeight - el.scrollTop - el.clientHeight <= 32 : true
+  const prevSgr = renderedSgr.value
+  const nextSgr = emulator.renderSgrText({
     includeScrollback: !emulator.altScreen,
     maxScrollback: 300,
     showCursor: isInteractive.value && focused.value,
   })
+  renderedSgr.value = nextSgr
   gridCols.value = emulator.cols
   gridRows.value = emulator.rows
   bracketedPaste.value = emulator.bracketedPaste
   appCursorKeys.value = emulator.appCursorKeys
   publishScreen()
+  if (!stick && !emulator.altScreen && prevSgr && nextSgr !== prevSgr) {
+    hasNewOutput.value = true
+  } else if (stick) {
+    hasNewOutput.value = false
+  }
   void nextTick(() => {
     const cur = viewportEl.value
     if (cur && cur === el && stick && !emulator.altScreen) {
@@ -176,6 +207,7 @@ function startAttach(resumed = false) {
   gridRows.value = rows
   bracketedPaste.value = false
   renderedSgr.value = ''
+  hasNewOutput.value = false
 
   unsubEvents = coreStore.onAttachEvent(sid, (ev) => {
     if (ev.kind === 'opened') {
@@ -348,19 +380,17 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="wrapEl" class="core-live-wrap">
-    <div class="core-live-status" role="status">
+  <div
+    ref="wrapEl"
+    class="core-live-wrap"
+    :data-grid="`${gridCols}×${gridRows}`"
+    :data-bracketed-paste="bracketedPaste ? 'true' : 'false'"
+  >
+    <div v-if="showStatusBar" class="core-live-status" role="status">
       <span class="live-mode-pill" :class="mode">
-        {{ mode === 'interactive' ? 'Live Interactive' : 'Live Observe (read-only)' }}
+        {{ mode === 'interactive' ? 'Live' : 'Observe' }}
       </span>
-      <span class="live-grid-pill">{{ gridCols }}×{{ gridRows }}</span>
-      <span v-if="mode === 'observe' && attachState?.resizeNotifications" class="live-meta-pill">
-        grid-synced
-      </span>
-      <span v-if="mode === 'interactive' && bracketedPaste" class="live-meta-pill">
-        bracketed-paste
-      </span>
-      <span v-if="attachState?.status === 'opening'" class="live-state-text">Connecting stream…</span>
+      <span v-if="attachState?.status === 'opening'" class="live-state-text">Connecting…</span>
       <span v-else-if="attachState?.status === 'closed'" class="live-state-text warn">
         Stream ended ({{ attachState.closeReason || 'closed' }})
       </span>
@@ -384,30 +414,44 @@ onUnmounted(() => {
       :tabindex="isInteractive ? 0 : -1"
       :role="isInteractive ? 'application' : 'region'"
       :aria-label="isInteractive ? 'Live interactive Core terminal' : 'Live read-only Core terminal'"
+      @scroll.passive="onViewportScroll"
       @focus="onFocus"
       @blur="onBlur"
       @keydown="onKeydown"
       @paste="onPaste"
     >
-      <div v-if="attachState?.status === 'opening' && !renderedSgr" class="live-empty">
-        Opening framed VT stream…
+      <div v-if="attachState?.status === 'opening' && !renderedSgr" class="term-loading" aria-live="polite">
+        <span class="bar"></span>
+        <span class="bar"></span>
+        <span class="bar"></span>
       </div>
       <AnsiStream
         v-else
         ref="ansiRef"
         :raw="renderedSgr || '(Waiting for terminal paint…)'"
-        :valid-paths="[]"
+        :valid-paths="validPaths"
         :highlight="highlight"
         :zoom="zoom"
         :fullscreen="fullscreen"
+        :underlay-overlap="underlayOverlap"
+        @open-file="emit('openFile', $event)"
         @hits="emit('hits', $event)"
       />
     </div>
+    <button
+      v-if="hasNewOutput"
+      type="button"
+      class="new-output"
+      aria-label="Jump to new output"
+      title="Jump to new output"
+      @click="jumpToBottom"
+    >↓ new output</button>
   </div>
 </template>
 
 <style scoped>
 .core-live-wrap {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -476,10 +520,30 @@ onUnmounted(() => {
 .core-live-viewport.focused {
   box-shadow: inset 0 0 0 1px var(--blue);
 }
-.live-empty {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  padding: 12px 0;
+.term-loading { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
+.term-loading .bar {
+  height: 10px; border-radius: 5px;
+  background: var(--surface-2);
+  animation: pulse 1.2s ease-in-out infinite;
 }
+.term-loading .bar:nth-child(1) { width: 70%; }
+.term-loading .bar:nth-child(2) { width: 90%; animation-delay: 0.15s; }
+.term-loading .bar:nth-child(3) { width: 55%; animation-delay: 0.3s; }
+.new-output {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 5;
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--blue);
+  background: var(--surface);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, 0.5));
+  border-radius: 999px;
+  box-shadow: var(--shadow-2);
+  cursor: pointer;
+}
+.new-output:hover { background: var(--blue-soft); }
 </style>

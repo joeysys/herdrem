@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -206,6 +207,9 @@ func main() {
 	var coreMgr *coreclient.Manager
 	if coreEnabled {
 		coreMgr = buildCoreManager(cfg, logger)
+		if cfg.DataDir != "" {
+			coreMgr.SetStatePath(filepath.Join(cfg.DataDir, "core_read_state.json"))
+		}
 		coreMgr.SetOnChange(func() {
 			sessions, sources, spaces, rev := coreMgr.SnapshotWithRev()
 			h.BroadcastJSON(protocol.CoreSessionsSnapshot{
@@ -277,8 +281,17 @@ func main() {
 		return out
 	})
 	fileSvc.SetAllowedHosts(fileAllowedHosts)
+	if poller != nil || coreMgr != nil {
+		fileSvc.SetGitWriteHook(func(host, dir string) {
+			if poller != nil {
+				poller.InvalidateGitPath(host, dir)
+			}
+			if coreMgr != nil {
+				coreMgr.InvalidateGitPath(host, dir)
+			}
+		})
+	}
 	if poller != nil {
-		fileSvc.SetGitWriteHook(poller.InvalidateGitPath)
 		poller.SetFileService(fileSvc)
 	}
 

@@ -430,6 +430,39 @@ function onSecretEnter(e: KeyboardEvent) {
   submitOrEnter()
 }
 
+function focusInput() {
+  if (!showInput.value) showInput.value = true
+  nextTick(() => {
+    const el = effectiveSecret.value ? secretBoxEl.value : boxInputEl.value
+    el?.focus()
+  })
+}
+
+function insertText(snippet: string) {
+  if (!snippet || effectiveSecret.value || isReadonly.value) return
+  if (!showInput.value) showInput.value = true
+  if (selfManaged.value) {
+    nextTick(() => {
+      const el = boxInputEl.value
+      const value = localText.value
+      const start = el && document.activeElement === el ? (el.selectionStart ?? value.length) : value.length
+      const end = el && document.activeElement === el ? (el.selectionEnd ?? start) : start
+      localText.value = value.slice(0, start) + snippet + value.slice(end)
+      nextTick(() => {
+        const target = boxInputEl.value
+        if (!target) return
+        target.focus()
+        const at = start + snippet.length
+        target.setSelectionRange(at, at)
+      })
+    })
+  }
+}
+
+function clearInput() {
+  if (selfManaged.value) localText.value = ''
+}
+
 // The element the parent should treat as the shell's active text input:
 // the box when shown, otherwise null (TermView falls back to the inline one).
 defineExpose({
@@ -437,6 +470,10 @@ defineExpose({
     if (!showInput.value) return null
     return effectiveSecret.value ? secretBoxEl.value : boxInputEl.value
   },
+  isFocused: () => boxFocused.value,
+  focusInput,
+  insertText,
+  clearInput,
   sendKey,
 })
 

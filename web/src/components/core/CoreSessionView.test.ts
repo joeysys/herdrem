@@ -600,11 +600,13 @@ describe('CoreSessionView', () => {
     core.applySnapshot({
       type: 'core_sessions',
       sessions: [mkSession({
+        space_label: 'herdrem-v2',
         branch: 'feat/tasks-v2',
-        capabilities: { read: true, send: true, keys: true, files: true, git: true },
+        capabilities: { read: true, send: true, keys: true, attach: true, files: true, git: true },
       })],
       sources: [{ instance_id: 'local', health: 'ready' }],
     })
+    conn.setHello('0.2.0', ['core-sessions', 'core-attach', 'files', 'git-diff'])
     core.applyContent({
       type: 'core_session_content',
       session_id: 'core:local:local:t1',
@@ -629,7 +631,12 @@ describe('CoreSessionView', () => {
       ])
       // Desktop mode must NEVER render the Settings button in the terminal header.
       expect(w.find('button[aria-label="Open settings"]').exists()).toBe(false)
-      expect(w.find('.branch-tag').text()).toBe('⎇ feat/tasks-v2')
+      // Header mirrors TermView: single-line title + subtitle + status-badge; mode switch lives inside .desktop-only.
+      expect(w.find('.term-title .name').text()).toBeTruthy()
+      expect(w.find('.term-title .pane-id').text()).toBe('herdrem-v2 · ⎇ feat/tasks-v2 · t1')
+      expect(w.find('.status-badge').text().toLowerCase()).toContain('idle')
+      expect(w.find('.head-actions.desktop-only .core-mode-switch').exists()).toBe(true)
+      expect(w.find('.term-head > .core-mode-switch').exists()).toBe(false)
 
       // Todo panel opens from header.
       await w.get('.desktop-only button[aria-label="Todo notes"]').trigger('click')
@@ -648,11 +655,23 @@ describe('CoreSessionView', () => {
       expect(w.get('.core-view').classes()).toContain('fullscreen')
       term.toggleFullscreen(false)
 
-      // Mobile mode restores Settings in the dropdown menu (since App topbar is hidden).
+      // Mobile mode collapses mode switching + Settings into the More dropdown menu.
       layout.setPreference('mobile')
       await nextTick()
       await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
       await nextTick()
+      const mobileModes = w.findAll('.head-menu .menu-mode-btn')
+      expect(mobileModes.map((b) => b.text())).toEqual(['Observe', 'Live', 'Text'])
+      expect(mobileModes[0].classes()).toContain('active')
+      await mobileModes[2].trigger('click')
+      await nextTick()
+      expect(w.find('.head-menu').exists()).toBe(false)
+      expect(w.find('.core-reader-wrap').exists()).toBe(true)
+
+      // Re-open menu and verify Settings action works.
+      await w.get('.mobile-only button[aria-label="More actions"]').trigger('click')
+      await nextTick()
+      expect(w.findAll('.head-menu .menu-mode-btn')[2].classes()).toContain('active')
       const mobileSettings = w.find('.head-menu button[aria-label="Open settings"]')
       expect(mobileSettings.exists()).toBe(true)
       await mobileSettings.trigger('click')
@@ -660,6 +679,84 @@ describe('CoreSessionView', () => {
     } finally {
       layout.setPreference('auto')
       w.unmount()
+    }
+  })
+
+  it('linkifies file paths and emits openFile when authorized, and disables links when unauthorized', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('0.2.0', ['core-sessions', 'files'])
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ capabilities: { read: true, send: true, keys: true, files: true, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    core.applyContent({
+      type: 'core_session_content',
+      session_id: 'core:local:local:t1',
+      text: 'Failed at web/src/App.vue:42\n',
+      how: 'history',
+      complete: true,
+    })
+
+    const w = mount(CoreSessionView, { props: { sessionId: 'core:local:local:t1' } })
+    await nextTick()
+    const link = w.find('a.term-file-link')
+    expect(link.exists()).toBe(true)
+    await link.trigger('click')
+    expect(w.emitted('openFile')).toEqual([[{ path: 'web/src/App.vue', line: 42, sessionId: 'core:local:local:t1' }]])
+
+    // Revoking files capability removes clickable file links immediately.
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ capabilities: { read: true, send: true, keys: true, files: false, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+    expect(w.find('a.term-file-link').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('shows done badge aligned with TUI, marks idle on click, and auto-marks after autoMarkReadMs', async () => {
+    vi.useFakeTimers()
+    try {
+      const conn = useConnectionStore()
+      conn.setHello('0.2.0', ['core-sessions', 'core-mark-read'])
+      const core = useCoreSessionsStore()
+      core.applySnapshot({
+        type: 'core_sessions',
+        sessions: [mkSession({ agent_state: 'done', raw_status: { state: 'done', app: 'antigravity' } })],
+        sources: [{ instance_id: 'local', health: 'ready' }],
+      })
+
+      const w = mount(CoreSessionView, { props: { sessionId: 'core:local:local:t1' } })
+      await nextTick()
+
+      const badge = w.get('.status-badge')
+      expect(badge.text().trim()).toBe('done')
+      expect(badge.classes()).toContain('clickable')
+      expect(badge.attributes('title')).toBe('Click to mark as idle')
+
+      // Manual click on done badge sends core_session_mark_read
+      vi.mocked(ws.send).mockClear()
+      await badge.trigger('click')
+      expect(ws.send).toHaveBeenCalledWith({
+        type: 'core_session_mark_read',
+        session_id: 'core:local:local:t1',
+      })
+
+      // Auto-mark fires after default 10s when still viewing a done session
+      vi.mocked(ws.send).mockClear()
+      vi.advanceTimersByTime(10_000)
+      await nextTick()
+      expect(ws.send).toHaveBeenCalledWith({
+        type: 'core_session_mark_read',
+        session_id: 'core:local:local:t1',
+      })
+
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

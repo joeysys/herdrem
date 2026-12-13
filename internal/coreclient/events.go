@@ -1,11 +1,13 @@
 package coreclient
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -39,6 +41,16 @@ type RemoteRootChecker func(ctx context.Context, host, path string, roots []stri
 // cwd is not inside a git worktree or the lookup fails.
 type BranchResolver func(ctx context.Context, host, cwd string) string
 
+// GitInfo holds the current git branch and working-tree status for a directory.
+// State is one of GitStateDirty, GitStateClean, GitStateNonGit, GitStateUnknown, or "".
+type GitInfo struct {
+	Branch string
+	State  string
+}
+
+// GitResolver returns the current git branch and uncommitted status for (host, cwd).
+type GitResolver func(ctx context.Context, host, cwd string) GitInfo
+
 // InstanceOptions configures one managed Core instance.
 type InstanceOptions struct {
 	ID                string
@@ -47,6 +59,7 @@ type InstanceOptions struct {
 	MachineHostMap    map[string]string // Optional machine alias -> relay host mapping for remote File/Git
 	RemoteRootChecker RemoteRootChecker // Optional override for testing remote root resolution
 	BranchResolver    BranchResolver    // Optional override for testing git branch resolution
+	GitResolver       GitResolver       // Optional override for testing git branch + status resolution
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
 	Logger            *slog.Logger
@@ -59,7 +72,41 @@ type remoteAuthEntry struct {
 
 type branchCacheEntry struct {
 	branch    string
+	gitState  string
 	expiresAt time.Time
+}
+
+// readDoneMark records the specific "done" turn/status timestamp acknowledged
+// by a user so the session projects as "idle" until the agent starts new
+// activity (leaves "done", advances Turn, or reports a newer StatusMS).
+type readDoneMark struct {
+	Turn        uint64 `json:"turn"`
+	StatusMS    uint64 `json:"status_ms,omitempty"`
+	HasStatusMS bool   `json:"has_status_ms,omitempty"`
+}
+
+func (m readDoneMark) covers(t Terminal) bool {
+	if DeriveAgentState(t) != "done" {
+		return false
+	}
+	if t.Turn > m.Turn {
+		return false
+	}
+	if t.StatusMS != nil {
+		if !m.HasStatusMS || *t.StatusMS > m.StatusMS {
+			return false
+		}
+	}
+	return true
+}
+
+func makeReadDoneMark(t Terminal) readDoneMark {
+	m := readDoneMark{Turn: t.Turn}
+	if t.StatusMS != nil {
+		m.StatusMS = *t.StatusMS
+		m.HasStatusMS = true
+	}
+	return m
 }
 
 type machineLayout struct {
@@ -87,7 +134,7 @@ type Instance struct {
 	allowedRoots      []string
 	machineHostMap    map[string]string
 	remoteRootChecker RemoteRootChecker
-	branchResolver    BranchResolver
+	gitResolver       GitResolver
 	initialBackoff    time.Duration
 	maxBackoff        time.Duration
 	logger            *slog.Logger
@@ -110,7 +157,8 @@ type Instance struct {
 	layouts        map[string]machineLayout // machineID -> parsed herdr-app layout
 	managedLayouts map[string]managedLayout // machineID -> parsed herdrem-spaces doc
 	spaces         []SpaceInfo
-	addrTab        map[string]tabMeta // qualified nativeAddress -> tabMeta across all machines
+	addrTab        map[string]tabMeta      // qualified nativeAddress -> tabMeta across all machines
+	readDone       map[string]readDoneMark // nativeAddress -> acknowledged done turn/timestamp
 
 	remoteMu       sync.Mutex
 	remoteAuth     map[string]remoteAuthEntry // "host\x00cwd" -> UI capability verdict
@@ -118,10 +166,13 @@ type Instance struct {
 	probeCtx       context.Context
 
 	branchMu       sync.Mutex
-	branchCache    map[string]branchCacheEntry // "host\x00cwd" -> cached git branch
-	branchInFlight map[string]bool             // "host\x00cwd" -> async branch lookup running
+	branchCache    map[string]branchCacheEntry // "host\x00cwd" -> cached git branch + status
+	branchInFlight map[string]bool             // "host\x00cwd" -> async git lookup running
+	branchGen      map[string]uint64           // "host\x00cwd" -> invalidation generation
+	branchReprobe  map[string]bool             // "host\x00cwd" -> re-run probe after in-flight finishes
 
-	onChange func()
+	onChange          func()
+	onReadStateChange func()
 }
 
 type spaceMeta struct {
@@ -158,9 +209,16 @@ func NewInstance(opts InstanceOptions) *Instance {
 	if checker == nil {
 		checker = checkRemotePathWithinRoots
 	}
-	branchRes := opts.BranchResolver
-	if branchRes == nil {
-		branchRes = resolveGitBranch
+	gitRes := opts.GitResolver
+	if gitRes == nil {
+		if opts.BranchResolver != nil {
+			br := opts.BranchResolver
+			gitRes = func(ctx context.Context, host, cwd string) GitInfo {
+				return GitInfo{Branch: br(ctx, host, cwd)}
+			}
+		} else {
+			gitRes = resolveGitInfo
+		}
 	}
 	return &Instance{
 		id:                id,
@@ -168,7 +226,7 @@ func NewInstance(opts InstanceOptions) *Instance {
 		allowedRoots:      cleanRoots(opts.AllowedRoots),
 		machineHostMap:    cloneStringMap(opts.MachineHostMap),
 		remoteRootChecker: checker,
-		branchResolver:    branchRes,
+		gitResolver:       gitRes,
 		initialBackoff:    initBackoff,
 		maxBackoff:        maxBackoff,
 		logger:            logger,
@@ -183,10 +241,13 @@ func NewInstance(opts InstanceOptions) *Instance {
 		layouts:        make(map[string]machineLayout),
 		managedLayouts: make(map[string]managedLayout),
 		addrTab:        make(map[string]tabMeta),
+		readDone:       make(map[string]readDoneMark),
 		remoteAuth:     make(map[string]remoteAuthEntry),
 		remoteInFlight: make(map[string]bool),
 		branchCache:    make(map[string]branchCacheEntry),
 		branchInFlight: make(map[string]bool),
+		branchGen:      make(map[string]uint64),
+		branchReprobe:  make(map[string]bool),
 		probeCtx:       context.Background(),
 	}
 }
@@ -225,6 +286,81 @@ func (inst *Instance) SetOnChange(fn func()) {
 	inst.mu.Lock()
 	inst.onChange = fn
 	inst.mu.Unlock()
+}
+
+func (inst *Instance) setOnReadStateChange(fn func()) {
+	inst.mu.Lock()
+	inst.onReadStateChange = fn
+	inst.mu.Unlock()
+}
+
+func (inst *Instance) notifyReadStateChange() {
+	inst.mu.RLock()
+	fn := inst.onReadStateChange
+	inst.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (inst *Instance) loadReadDone(entries map[string]readDoneMark) {
+	if len(entries) == 0 {
+		return
+	}
+	inst.mu.Lock()
+	for addr, mark := range entries {
+		if addr != "" {
+			inst.readDone[addr] = mark
+		}
+	}
+	inst.mu.Unlock()
+}
+
+func (inst *Instance) snapshotReadDone() map[string]readDoneMark {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	if len(inst.readDone) == 0 {
+		return nil
+	}
+	out := make(map[string]readDoneMark, len(inst.readDone))
+	for k, v := range inst.readDone {
+		out[k] = v
+	}
+	return out
+}
+
+func (inst *Instance) reconcileReadDoneLocked(addr string, t Terminal) bool {
+	mark, ok := inst.readDone[addr]
+	if !ok {
+		return false
+	}
+	if !mark.covers(t) {
+		delete(inst.readDone, addr)
+		return true
+	}
+	return false
+}
+
+// MarkRead acknowledges a live Core terminal currently in agent_state "done"
+// so it projects as "idle" until new agent activity occurs. Returns false when
+// the terminal does not exist, is not in "done", or was already acknowledged.
+func (inst *Instance) MarkRead(nativeAddr string) bool {
+	inst.mu.Lock()
+	t, ok := inst.terminals[nativeAddr]
+	if !ok || DeriveAgentState(t) != "done" {
+		inst.mu.Unlock()
+		return false
+	}
+	if prev, has := inst.readDone[nativeAddr]; has && prev.covers(t) {
+		inst.mu.Unlock()
+		return false
+	}
+	inst.readDone[nativeAddr] = makeReadDoneMark(t)
+	inst.mu.Unlock()
+
+	inst.notifyReadStateChange()
+	inst.notifyChange()
+	return true
 }
 
 func (inst *Instance) notifyChange() {
@@ -456,7 +592,6 @@ func (inst *Instance) setHealth(health SourceHealth, detail string, hello *Hello
 
 func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []Terminal) {
 	inst.mu.Lock()
-	defer inst.mu.Unlock()
 	inst.status = SourceStatus{
 		InstanceID: inst.id,
 		CoreID:     hello.Core.ID,
@@ -482,7 +617,11 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 		inst.spaces = nil
 		inst.addrTab = make(map[string]tabMeta)
 	}
-	inst.applyTerminalsLocked(seq, terminals)
+	readChanged := inst.applyTerminalsLocked(seq, terminals)
+	inst.mu.Unlock()
+	if readChanged {
+		inst.notifyReadStateChange()
+	}
 }
 
 // applyTerminalsLocked installs an authoritative terminal snapshot (subscribe
@@ -490,7 +629,7 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 // rebuilt from the snapshot; removed terminals leave a removedGen tombstone
 // only while a terminal.run RPC is in flight so RunTerminalWithRev can still
 // detect create-then-remove-before-return races.
-func (inst *Instance) applyTerminalsLocked(seq uint64, terminals []Terminal) {
+func (inst *Instance) applyTerminalsLocked(seq uint64, terminals []Terminal) bool {
 	inst.lastSeq = seq
 	inst.subGen++
 	inst.snapGen = inst.subGen
@@ -509,6 +648,15 @@ func (inst *Instance) applyTerminalsLocked(seq uint64, terminals []Terminal) {
 		}
 	}
 	inst.terminals = next
+	readChanged := false
+	for addr, mark := range inst.readDone {
+		t, present := next[addr]
+		if !present || !mark.covers(t) {
+			delete(inst.readDone, addr)
+			readChanged = true
+		}
+	}
+	return readChanged
 }
 
 // handleMissedNotification applies Core 0.1.21's top-level JSON-RPC `missed`
@@ -541,8 +689,11 @@ func (inst *Instance) handleMissedNotification(ctx context.Context, rawParams js
 	}
 
 	inst.mu.Lock()
-	inst.applyTerminalsLocked(payload.Seq, snapTerms)
+	readChanged := inst.applyTerminalsLocked(payload.Seq, snapTerms)
 	inst.mu.Unlock()
+	if readChanged {
+		inst.notifyReadStateChange()
+	}
 	return true, nil
 }
 
@@ -579,8 +730,12 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 		var t Terminal
 		if json.Unmarshal(ev.Data, &t) == nil && t.Address != "" {
 			inst.terminals[t.Address] = t
+			readChanged := inst.reconcileReadDoneLocked(t.Address, t)
 			inst.markTermUpdatedLocked(t.Address)
 			inst.mu.Unlock()
+			if readChanged {
+				inst.notifyReadStateChange()
+			}
 			return true
 		}
 		inst.mu.Unlock()
@@ -590,6 +745,8 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 		addr := ev.Terminal
 		if addr != "" {
 			delete(inst.terminals, addr)
+			_, hadRead := inst.readDone[addr]
+			delete(inst.readDone, addr)
 			inst.subGen++
 			delete(inst.termGen, addr)
 			// Tombstone only matters while a terminal.run RPC could still
@@ -598,6 +755,9 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 				inst.removedGen[addr] = inst.subGen
 			}
 			inst.mu.Unlock()
+			if hadRead {
+				inst.notifyReadStateChange()
+			}
 			return true
 		}
 		inst.mu.Unlock()
@@ -626,8 +786,12 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 			t.Status = nil
 			t.StatusMS = nil
 			inst.terminals[ev.Terminal] = t
+			readChanged := inst.reconcileReadDoneLocked(ev.Terminal, t)
 			inst.markTermUpdatedLocked(ev.Terminal)
 			inst.mu.Unlock()
+			if readChanged {
+				inst.notifyReadStateChange()
+			}
 			return true
 		}
 		inst.mu.Unlock()
@@ -696,8 +860,12 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 			t.Status = nil
 			t.Foreground = nil
 			inst.terminals[ev.Terminal] = t
+			readChanged := inst.reconcileReadDoneLocked(ev.Terminal, t)
 			inst.markTermUpdatedLocked(ev.Terminal)
 			inst.mu.Unlock()
+			if readChanged {
+				inst.notifyReadStateChange()
+			}
 			return true
 		}
 		inst.mu.Unlock()
@@ -713,8 +881,12 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 		if bytes.Equal(trimmed, []byte("null")) {
 			t.Status = nil
 			inst.terminals[ev.Terminal] = t
+			readChanged := inst.reconcileReadDoneLocked(ev.Terminal, t)
 			inst.markTermUpdatedLocked(ev.Terminal)
 			inst.mu.Unlock()
+			if readChanged {
+				inst.notifyReadStateChange()
+			}
 			return true
 		}
 		// Core 0.1.21 status event payload: {"status": Status|null, "records": {...}, "reported": bool}
@@ -763,8 +935,12 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 			}
 		}
 		inst.terminals[ev.Terminal] = t
+		readChanged := inst.reconcileReadDoneLocked(ev.Terminal, t)
 		inst.markTermUpdatedLocked(ev.Terminal)
 		inst.mu.Unlock()
+		if readChanged {
+			inst.notifyReadStateChange()
+		}
 		return true
 
 	case "turn":
@@ -779,8 +955,12 @@ func (inst *Instance) handleEvent(_ context.Context, ev EventParams) bool {
 		if json.Unmarshal(ev.Data, &d) == nil {
 			t.Turn = d.Turn
 			inst.terminals[ev.Terminal] = t
+			readChanged := inst.reconcileReadDoneLocked(ev.Terminal, t)
 			inst.markTermUpdatedLocked(ev.Terminal)
 			inst.mu.Unlock()
+			if readChanged {
+				inst.notifyReadStateChange()
+			}
 			return true
 		}
 		inst.mu.Unlock()
@@ -1239,7 +1419,7 @@ func (inst *Instance) authorizeFileHostNonBlocking(machineID, cwd string) (strin
 	if strings.TrimSpace(cwd) == "" {
 		return "", false
 	}
-	if machineID == "local" && inst.client.Transport().IsLocal() {
+	if machineID == "local" && inst.client != nil && inst.client.Transport() != nil && inst.client.Transport().IsLocal() {
 		if len(inst.allowedRoots) > 0 && !pathWithinAllowedRoots(cwd, inst.allowedRoots) {
 			return "", false
 		}
@@ -1359,12 +1539,18 @@ func (inst *Instance) getProbeCtx() context.Context {
 }
 
 // lookupBranchNonBlocking returns the cached git branch for an authorized
-// (host, cwd) pair without ever blocking on git or SSH I/O. Missing or expired
-// entries trigger a coalesced background lookup that notifies listeners only
-// when the resolved branch actually changes.
+// (host, cwd) pair without ever blocking on git or SSH I/O.
 func (inst *Instance) lookupBranchNonBlocking(host, cwd string) string {
+	return inst.lookupGitNonBlocking(host, cwd).Branch
+}
+
+// lookupGitNonBlocking returns the cached git branch and working-tree status
+// for an authorized (host, cwd) pair without ever blocking on git or SSH I/O.
+// Missing or expired entries trigger a coalesced background lookup that
+// notifies listeners only when the resolved branch or git state actually changes.
+func (inst *Instance) lookupGitNonBlocking(host, cwd string) GitInfo {
 	if host == "" || strings.TrimSpace(cwd) == "" {
-		return ""
+		return GitInfo{}
 	}
 	key := host + "\x00" + cwd
 	now := time.Now()
@@ -1374,54 +1560,165 @@ func (inst *Instance) lookupBranchNonBlocking(host, cwd string) string {
 	fresh := hasEntry && now.Before(ent.expiresAt)
 	if fresh {
 		inst.branchMu.Unlock()
-		return ent.branch
+		return GitInfo{Branch: ent.branch, State: ent.gitState}
 	}
 	if !inst.branchInFlight[key] {
 		inst.branchInFlight[key] = true
-		go inst.runBranchProbe(parentCtx, key, host, cwd)
+		gen := inst.branchGen[key]
+		go inst.runBranchProbe(parentCtx, key, host, cwd, gen)
 	}
 	inst.branchMu.Unlock()
-	// Keep the last known branch while a background refresh is in flight so
-	// cards never flicker blank on cache expiry.
-	return ent.branch
+	// Keep the last known branch/state while a background refresh is in flight
+	// so cards never flicker blank on cache expiry.
+	return GitInfo{Branch: ent.branch, State: ent.gitState}
 }
 
-func (inst *Instance) runBranchProbe(parentCtx context.Context, key, host, cwd string) {
-	probeCtx, cancel := context.WithTimeout(parentCtx, branchCheckTimeout)
-	branch := inst.branchResolver(probeCtx, host, cwd)
-	cancel()
+func (inst *Instance) runBranchProbe(parentCtx context.Context, key, host, cwd string, startGen uint64) {
+	gen := startGen
+	for {
+		probeCtx, cancel := context.WithTimeout(parentCtx, branchCheckTimeout)
+		info := inst.gitResolver(probeCtx, host, cwd)
+		cancel()
 
-	changed := false
-	inst.branchMu.Lock()
-	if parentCtx.Err() == nil {
-		prev := inst.branchCache[key].branch
-		now := time.Now()
-		if len(inst.branchCache) >= maxBranchEntries {
-			var oldestKey string
-			var oldest time.Time
-			for k, e := range inst.branchCache {
-				if !now.Before(e.expiresAt) {
-					delete(inst.branchCache, k)
-					continue
+		changed := false
+		reprobe := false
+		inst.branchMu.Lock()
+		if parentCtx.Err() != nil {
+			delete(inst.branchInFlight, key)
+			delete(inst.branchReprobe, key)
+			inst.branchMu.Unlock()
+			return
+		}
+		if inst.branchGen[key] != gen || inst.branchReprobe[key] {
+			// Invalidated while probe was in flight: discard stale result and
+			// immediately run one fresh probe under the latest generation.
+			delete(inst.branchReprobe, key)
+			gen = inst.branchGen[key]
+			reprobe = true
+		} else {
+			prev := inst.branchCache[key]
+			now := time.Now()
+			if len(inst.branchCache) >= maxBranchEntries {
+				var oldestKey string
+				var oldest time.Time
+				for k, e := range inst.branchCache {
+					if !now.Before(e.expiresAt) {
+						delete(inst.branchCache, k)
+						continue
+					}
+					if oldest.IsZero() || e.expiresAt.Before(oldest) {
+						oldestKey = k
+						oldest = e.expiresAt
+					}
 				}
-				if oldest.IsZero() || e.expiresAt.Before(oldest) {
-					oldestKey = k
-					oldest = e.expiresAt
+				if len(inst.branchCache) >= maxBranchEntries && oldestKey != "" {
+					delete(inst.branchCache, oldestKey)
 				}
 			}
-			if len(inst.branchCache) >= maxBranchEntries && oldestKey != "" {
-				delete(inst.branchCache, oldestKey)
+			inst.branchCache[key] = branchCacheEntry{
+				branch:    info.Branch,
+				gitState:  info.State,
+				expiresAt: now.Add(branchCacheTTL),
+			}
+			changed = info.Branch != prev.branch || info.State != prev.gitState
+			delete(inst.branchInFlight, key)
+		}
+		inst.branchMu.Unlock()
+
+		if reprobe {
+			continue
+		}
+		if changed {
+			inst.notifyChange()
+		}
+		return
+	}
+}
+
+// InvalidateGitPath expires cached git branch/status entries matching (host, dir)
+// and immediately triggers non-blocking background re-probes so commits, staging,
+// discards, pulls, and uploads reflect promptly in Core sessions.
+func (inst *Instance) InvalidateGitPath(host, dir string) {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		h = "local"
+	}
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	var matchPaths []string
+	if clean != "" && clean != "." {
+		matchPaths = append(matchPaths, clean)
+		if h == "local" {
+			if real, err := filepath.EvalSymlinks(clean); err == nil {
+				real = filepath.Clean(real)
+				if real != clean {
+					matchPaths = append(matchPaths, real)
+				}
 			}
 		}
-		inst.branchCache[key] = branchCacheEntry{branch: branch, expiresAt: now.Add(branchCacheTTL)}
-		changed = branch != prev
 	}
-	delete(inst.branchInFlight, key)
+	overlaps := func(target string) bool {
+		if target == "" || len(matchPaths) == 0 {
+			return false
+		}
+		cands := []string{filepath.Clean(target)}
+		if h == "local" {
+			if real, err := filepath.EvalSymlinks(cands[0]); err == nil {
+				real = filepath.Clean(real)
+				if real != cands[0] {
+					cands = append(cands, real)
+				}
+			}
+		}
+		for _, mp := range matchPaths {
+			for _, cand := range cands {
+				if scopedpath.Contains(mp, cand) || scopedpath.Contains(cand, mp) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	prefix := h + "\x00"
+	inst.branchMu.Lock()
+	matched := make(map[string]struct{})
+	allHost := make(map[string]struct{})
+	for k := range inst.branchCache {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		allHost[k] = struct{}{}
+		if overlaps(strings.TrimPrefix(k, prefix)) {
+			matched[k] = struct{}{}
+		}
+	}
+	for k := range inst.branchInFlight {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		allHost[k] = struct{}{}
+		if overlaps(strings.TrimPrefix(k, prefix)) {
+			matched[k] = struct{}{}
+		}
+	}
+	// If no cached entry matched directly (e.g. symlinked worktree or write in
+	// a sibling subdirectory), conservatively invalidate all entries on host.
+	if len(matched) == 0 {
+		matched = allHost
+	}
+	for k := range matched {
+		inst.branchGen[k]++
+		if ent, ok := inst.branchCache[k]; ok {
+			ent.expiresAt = time.Time{}
+			inst.branchCache[k] = ent
+		}
+		if inst.branchInFlight[k] {
+			inst.branchReprobe[k] = true
+		}
+	}
 	inst.branchMu.Unlock()
 
-	if parentCtx.Err() == nil && changed {
-		inst.notifyChange()
-	}
+	inst.scheduleBranchRefreshes()
 }
 
 func (inst *Instance) scheduleBranchRefreshes() {
@@ -1445,42 +1742,123 @@ func (inst *Instance) scheduleBranchRefreshes() {
 			continue
 		}
 		seen[key] = struct{}{}
-		inst.lookupBranchNonBlocking(fileHost, cwd)
+		inst.lookupGitNonBlocking(fileHost, cwd)
 	}
 }
 
-func resolveGitBranch(ctx context.Context, host, cwd string) string {
+const maxGitStderrBytes = 4096
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
+// scanGitStatusPorcelainV2 streams `git status --porcelain=v2 --branch` output
+// in O(1) memory, extracting the branch head name and whether any tracked,
+// untracked, or submodule change is present, then drains remaining stdout cleanly.
+func scanGitStatusPorcelainV2(r io.Reader) (branch string, dirty bool) {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadString('\n')
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "# ") {
+				if strings.HasPrefix(trimmed, "# branch.head ") {
+					head := strings.TrimSpace(strings.TrimPrefix(trimmed, "# branch.head "))
+					if head != "" && head != "(detached)" {
+						branch = head
+					}
+				}
+			} else {
+				dirty = true
+				_, _ = io.Copy(io.Discard, br)
+				return branch, true
+			}
+		}
+		if err != nil {
+			return branch, dirty
+		}
+	}
+}
+
+func classifyGitStatusResult(branch string, dirty bool, stderr string, runErr error) GitInfo {
+	if runErr != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not a git repository") || strings.Contains(lower, "must be run in a work tree") {
+			return GitInfo{State: GitStateNonGit}
+		}
+		return GitInfo{State: GitStateUnknown}
+	}
+	if dirty {
+		return GitInfo{Branch: branch, State: GitStateDirty}
+	}
+	return GitInfo{Branch: branch, State: GitStateClean}
+}
+
+func runGitStatusCmd(cmd *exec.Cmd) GitInfo {
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return GitInfo{State: GitStateUnknown}
+	}
+	stderr := &limitedBuffer{limit: maxGitStderrBytes}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return GitInfo{State: GitStateUnknown}
+	}
+	branch, dirty := scanGitStatusPorcelainV2(stdoutPipe)
+	waitErr := cmd.Wait()
+	return classifyGitStatusResult(branch, dirty, stderr.String(), waitErr)
+}
+
+func resolveGitInfo(ctx context.Context, host, cwd string) GitInfo {
 	cwd = strings.TrimSpace(cwd)
 	if host == "" || cwd == "" || strings.HasPrefix(host, "-") {
-		return ""
+		return GitInfo{State: GitStateUnknown}
 	}
 	if host == "local" {
 		abs, err := filepath.Abs(cwd)
 		if err != nil {
-			return ""
+			return GitInfo{State: GitStateUnknown}
 		}
 		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
-			return ""
+			return GitInfo{State: GitStateUnknown}
 		}
-		cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", abs, "branch", "--show-current")
+		cmd := exec.CommandContext(
+			ctx,
+			"git",
+			"--no-optional-locks",
+			"-c", "status.submoduleSummary=false",
+			"-C", abs,
+			"status", "--porcelain=v2", "--branch", "--untracked-files=normal",
+		)
+		cmd.Env = append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
 		cmd.Cancel = func() error { return cmd.Process.Kill() }
-		out, err := cmd.Output()
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(out))
+		return runGitStatusCmd(cmd)
 	}
 	if !filepath.IsAbs(cwd) {
-		return ""
+		return GitInfo{State: GitStateUnknown}
 	}
-	remoteCmd := "git --no-optional-locks -C " + shellQuote(cwd) + " branch --show-current"
-	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, remoteCmd)
+	remoteCmd := "env LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git --no-optional-locks -c status.submoduleSummary=false -C " +
+		shellQuote(cwd) + " status --porcelain=v2 --branch --untracked-files=normal"
+	cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", host, remoteCmd)
 	cmd.Cancel = func() error { return cmd.Process.Kill() }
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+	return runGitStatusCmd(cmd)
 }
 
 // AllowedCwdForRun performs a fresh verification at launch time of whether cwd
@@ -1571,6 +1949,7 @@ type instanceSnapshot struct {
 	layouts        map[string]machineLayout
 	managedLayouts map[string]managedLayout
 	addrTab        map[string]tabMeta
+	readDone       map[string]readDoneMark
 }
 
 func (inst *Instance) captureSnapshot() instanceSnapshot {
@@ -1604,6 +1983,10 @@ func (inst *Instance) captureSnapshot() instanceSnapshot {
 	for k, v := range inst.addrTab {
 		at[k] = v
 	}
+	rd := make(map[string]readDoneMark, len(inst.readDone))
+	for k, v := range inst.readDone {
+		rd[k] = v
+	}
 	return instanceSnapshot{
 		status:         inst.status,
 		hasAttach:      inst.hasAttach,
@@ -1611,6 +1994,7 @@ func (inst *Instance) captureSnapshot() instanceSnapshot {
 		layouts:        layouts,
 		managedLayouts: managedLayouts,
 		addrTab:        at,
+		readDone:       rd,
 	}
 }
 
@@ -1620,7 +2004,7 @@ func (inst *Instance) Sessions() []SessionView {
 	snap := inst.captureSnapshot()
 	out := make([]SessionView, 0, len(snap.terminals))
 	for _, t := range snap.terminals {
-		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.layouts, snap.managedLayouts, snap.addrTab))
+		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.layouts, snap.managedLayouts, snap.addrTab, snap.readDone))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedMS != out[j].CreatedMS {
@@ -1638,6 +2022,7 @@ func (inst *Instance) buildSessionView(
 	layouts map[string]machineLayout,
 	managedLayouts map[string]managedLayout,
 	addrTab map[string]tabMeta,
+	readDone map[string]readDoneMark,
 ) SessionView {
 	machineID, nativeID := SplitMachineAddress(t.Address)
 	sessionID := EncodeSessionID(inst.id, machineID, nativeID)
@@ -1653,9 +2038,9 @@ func (inst *Instance) buildSessionView(
 	}
 
 	fileHost, fileOK := inst.authorizeFileHostNonBlocking(machineID, cwd)
-	branch := ""
+	var gitInfo GitInfo
 	if fileOK {
-		branch = inst.lookupBranchNonBlocking(fileHost, cwd)
+		gitInfo = inst.lookupGitNonBlocking(fileHost, cwd)
 	}
 
 	// Resolve Space/Tab attribution without duplicating sessions:
@@ -1724,6 +2109,11 @@ func (inst *Instance) buildSessionView(
 		rawStatusCopy = &cp
 	}
 
+	agentState := DeriveAgentState(t)
+	if mark, ok := readDone[t.Address]; ok && mark.covers(t) {
+		agentState = "idle"
+	}
+
 	return SessionView{
 		SessionID:      sessionID,
 		Source:         "core",
@@ -1735,12 +2125,13 @@ func (inst *Instance) buildSessionView(
 		Name:           t.Name,
 		Title:          t.Title,
 		Cwd:            cwd,
-		Branch:         branch,
+		Branch:         gitInfo.Branch,
+		GitState:       gitInfo.State,
 		Argv:           append([]string(nil), t.Argv...),
 		Template:       t.Template,
 		Labels:         labelsCopy,
 		TerminalState:  t.State,
-		AgentState:     DeriveAgentState(t),
+		AgentState:     agentState,
 		RawStatus:      rawStatusCopy,
 		Reported:       t.Reported,
 		Keep:           t.Keep,
@@ -1781,10 +2172,16 @@ type SessionRoute struct {
 	View          SessionView
 }
 
+type persistedCoreReadState struct {
+	Instances map[string]map[string]readDoneMark `json:"instances,omitempty"`
+}
+
 // Manager aggregates all configured Core instances, maintains the server-side
 // session routing table, and dispatches Core session operations.
 type Manager struct {
 	rebuildMu sync.Mutex // serializes rebuildRoutes so stale snapshots never overwrite newer routes
+	stateMu   sync.Mutex // serializes persisted read-done state file I/O
+	statePath string
 	mu        sync.RWMutex
 	instances []*Instance
 	byID      map[string]*Instance
@@ -1807,9 +2204,70 @@ func NewManager(instances []*Instance) *Manager {
 		m.instances = append(m.instances, inst)
 		m.byID[inst.ID()] = inst
 		inst.SetOnChange(m.handleInstanceChange)
+		inst.setOnReadStateChange(m.saveReadState)
 	}
 	m.rebuildRoutes()
 	return m
+}
+
+// SetStatePath configures a JSON file for persisting acknowledged Core "done"
+// marks across relay restarts and immediately loads any saved state.
+func (m *Manager) SetStatePath(path string) {
+	m.stateMu.Lock()
+	m.statePath = path
+	if path != "" {
+		if data, err := os.ReadFile(path); err == nil {
+			var st persistedCoreReadState
+			if json.Unmarshal(data, &st) == nil {
+				for instID, entries := range st.Instances {
+					if inst, ok := m.byID[instID]; ok {
+						inst.loadReadDone(entries)
+					}
+				}
+			}
+		}
+	}
+	m.stateMu.Unlock()
+	m.rebuildRoutes()
+}
+
+func (m *Manager) saveReadState() {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if m.statePath == "" {
+		return
+	}
+	st := persistedCoreReadState{
+		Instances: make(map[string]map[string]readDoneMark),
+	}
+	for _, inst := range m.instances {
+		if entries := inst.snapshotReadDone(); len(entries) > 0 {
+			st.Instances[inst.ID()] = entries
+		}
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(m.statePath)
+	if dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	tmp := m.statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, m.statePath)
+}
+
+// MarkRead acknowledges a completed ("done") Core agent session so it projects
+// as "idle" across all clients until new agent activity occurs.
+func (m *Manager) MarkRead(sessionID string) bool {
+	route, ok := m.Resolve(sessionID)
+	if !ok || route.Instance == nil {
+		return false
+	}
+	return route.Instance.MarkRead(route.NativeAddress)
 }
 
 // SetOnChange registers a callback invoked whenever any Core instance updates
@@ -1964,6 +2422,14 @@ func (m *Manager) ScopedCwdRoots(host string) []ScopedCwdRoot {
 	return out
 }
 
+// InvalidateGitPath invalidates cached git branch/status entries matching
+// (host, dir) across all managed Core instances and triggers immediate re-probes.
+func (m *Manager) InvalidateGitPath(host, dir string) {
+	for _, inst := range m.instances {
+		inst.InvalidateGitPath(host, dir)
+	}
+}
+
 // AllowedHosts returns all relay hosts authorized by Core machine host mappings
 // (plus "local" when any local Core instance exists).
 func (m *Manager) AllowedHosts() []string {
@@ -2042,6 +2508,7 @@ func (m *Manager) GetWithRev(ctx context.Context, sessionID string) (SessionView
 	}
 
 	updated := false
+	readChanged := false
 	inst.mu.Lock()
 	_, exists := inst.terminals[route.NativeAddress]
 	if inst.effectiveTermGenLocked(route.NativeAddress) == genBefore {
@@ -2050,12 +2517,17 @@ func (m *Manager) GetWithRev(ctx context.Context, sessionID string) (SessionView
 			return SessionView{}, 0, fmt.Errorf("unknown core session %q", sessionID)
 		}
 		inst.terminals[route.NativeAddress] = term
+		readChanged = inst.reconcileReadDoneLocked(route.NativeAddress, term)
 		updated = true
 	} else if !exists {
 		inst.mu.Unlock()
 		return SessionView{}, 0, fmt.Errorf("unknown core session %q", sessionID)
 	}
 	inst.mu.Unlock()
+
+	if readChanged {
+		inst.notifyReadStateChange()
+	}
 
 	if updated {
 		m.handleInstanceChange()

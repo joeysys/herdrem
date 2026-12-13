@@ -28,7 +28,7 @@ const STATUSES = [
   { v: 'blocked', label: 'blocked', cls: 'blocked' },
   { v: 'working', label: 'working', cls: 'working' },
   { v: 'done', label: 'done', cls: 'done' },
-  { v: 'uncommitted', label: 'uncommitted', cls: 'uncommitted' },
+  { v: 'uncommitted', label: 'changed', cls: 'uncommitted' },
 ] as const
 
 const uncommittedSelected = computed(() => agents.statusFilter.has('uncommitted'))
@@ -51,7 +51,7 @@ const uncommittedReason = computed(() => {
   const s = agents.uncommittedSummary
   if (s.mode === 'unavailable') {
     return uncommittedSelected.value
-      ? 'Git status temporarily unavailable. Activate uncommitted again to clear the filter.'
+      ? 'Git status temporarily unavailable. Activate changed again to clear the filter.'
       : 'Git status is currently unavailable for this relay or waiting for a snapshot.'
   }
   if (s.mode === 'partial') {
@@ -187,7 +187,9 @@ function onStatClick(v: (typeof STATUSES)[number]['v']) {
   letter-spacing: 0.04em;
   line-height: 1.15;
   text-align: center;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 @media (max-width: 400px) {
   .filters { padding: 10px 12px 0; }

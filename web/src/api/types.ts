@@ -810,6 +810,7 @@ export interface CoreSession {
   title?: string
   cwd?: string
   branch?: string
+  git_state?: 'dirty' | 'clean' | 'non_git' | 'unknown'
   argv?: string[]
   template?: string
   labels?: Record<string, string>
@@ -1031,6 +1032,12 @@ export interface CoreSessionApproveReq {
   req_id?: string
 }
 
+export interface CoreSessionMarkReadReq {
+  type: 'core_session_mark_read'
+  session_id: string
+  req_id?: string
+}
+
 export interface CoreAttachOpenReq {
   type: 'core_attach_open'
   session_id: string
@@ -1163,6 +1170,7 @@ export type ClientMessage =
   | CoreSessionSendReq
   | CoreSessionKeysReq
   | CoreSessionApproveReq
+  | CoreSessionMarkReadReq
   | CoreAttachOpenReq
   | CoreAttachCloseReq
   | CoreAttachInputReq

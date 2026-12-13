@@ -32,7 +32,7 @@ describe('AgentFilters uncommitted stat button', () => {
     expect(stats).toHaveLength(4)
 
     const uncommittedBtn = stats[3]
-    expect(uncommittedBtn.find('.l').text()).toBe('uncommitted')
+    expect(uncommittedBtn.find('.l').text()).toBe('changed')
     expect(uncommittedBtn.find('.n').text()).toBe('—')
     expect(uncommittedBtn.attributes('disabled')).toBeUndefined()
     expect(uncommittedBtn.attributes('aria-disabled')).toBe('true')

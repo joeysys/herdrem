@@ -8,7 +8,14 @@ import { useHaptic } from '../../composables/useHaptic'
 import { safeStorage } from '../../utils/storage'
 import { insertIndex } from '../../utils/session'
 import type { CoreSession, CoreSourceStatus, CoreSpaceInfo, Pane, SpaceRef } from '../../api/types'
-import { coreCwdBase, coreSessionBucket, coreSessionKind, coreSessionTitle } from '../../stores/coreSessions'
+import {
+  canMarkCoreSessionRead,
+  coreCwdBase,
+  coreSessionBucket,
+  coreSessionKind,
+  coreSessionTitle,
+  useCoreSessionsStore,
+} from '../../stores/coreSessions'
 import SessionCard from '../agent/SessionCard.vue'
 import {
   coreSessionActivityMs,
@@ -40,6 +47,9 @@ const props = defineProps<{
   coreSpace?: string | null
   includeEmptyCoreSpaces?: boolean
   canManageCoreSpaces?: boolean
+  canCoreApprove?: boolean
+  canCoreMarkRead?: boolean
+  justDoneIds?: Set<string>
 }>()
 const emit = defineEmits<{
   openTerminal: [paneId: string]
@@ -524,6 +534,20 @@ function goBack() {
 }
 
 const { haptic } = useHaptic()
+const coreStore = useCoreSessionsStore()
+
+function coreApprovalFor(sessionId: string) {
+  if (!props.canCoreApprove) return null
+  const ap = coreStore.getApproval(sessionId)
+  return ap && ap.options?.length ? ap : null
+}
+
+function coreQuickApprove(sessionId: string, optionIndex: number) {
+  haptic(18)
+  const ap = coreApprovalFor(sessionId)
+  if (!ap) return
+  coreStore.approveSession(sessionId, ap.prompt_id, optionIndex)
+}
 
 function quickApprove(paneId: string, answer: string) {
   haptic(18)
@@ -546,6 +570,11 @@ function qaShort(label: string): string {
 function markRead(paneId: string) {
   haptic(12)
   ws.send({ type: 'mark_pane_read', pane_id: paneId })
+}
+
+function markCoreRead(sessionId: string) {
+  haptic(12)
+  coreStore.markSessionRead(sessionId)
 }
 
 /** Create a shell pane in the current space. Herdr opens it as a tab; the list stays flat. */
@@ -765,7 +794,7 @@ function detectFinePointer(): boolean {
     <div class="space-topbar">
       <button class="space-back" title="Back to all spaces" @click="goBack">‹ all spaces</button>
       <div v-if="props.canCreatePane" class="space-actions">
-        <button class="split-btn" title="New pane" @click="newTab">+ pane</button>
+        <button class="split-btn" title="New session" @click="newTab">+ session</button>
       </div>
     </div>
     <div class="space-title">
@@ -799,6 +828,7 @@ function detectFinePointer(): boolean {
           :key="p.pane_id"
           :item="tuiPaneToCard(p, { hideBranch: groupByBranch, hideWorkspace: true })"
           :active="Boolean(props.activePaneId && p.pane_id === props.activePaneId)"
+          :just-done="Boolean(props.justDoneIds?.has(p.pane_id))"
           :now="props.now"
           :aria-label="`Open terminal for ${paneTitle(p)}`"
           @open="emit('openTerminal', p.pane_id)"
@@ -889,15 +919,40 @@ function detectFinePointer(): boolean {
           :key="s.session_id"
           :item="coreSessionToCard(s, { hideSpace: true, hideBranch: groupByBranch })"
           :active="Boolean(props.activeCoreSessionId && s.session_id === props.activeCoreSessionId)"
+          :just-done="Boolean(props.justDoneIds?.has(s.session_id))"
           :now="props.now"
           :aria-label="`Open Core session ${coreSessionTitle(s)}`"
           @open="emit('openCore', s.session_id)"
         >
           <template #extra>
             <p v-if="s.agent_state === 'blocked' && s.raw_status?.msg" class="qa-note">{{ s.raw_status.msg }}</p>
+            <template v-if="s.terminal_state !== 'finished' && s.agent_state === 'blocked' && coreApprovalFor(s.session_id)">
+              <span class="qa-checked">Verified</span>
+              <p v-if="coreStore.approvalNote(s.session_id)" class="qa-note" role="status">{{ coreStore.approvalNote(s.session_id) }}</p>
+              <div class="quick-approve" @click.stop>
+                <button
+                  v-for="opt in coreApprovalFor(s.session_id)!.options.slice(0, 3)"
+                  :key="opt.index"
+                  type="button"
+                  class="qa-btn"
+                  :class="opt.tone === 'yes' || opt.tone === 'no' ? opt.tone : 'neutral'"
+                  :disabled="coreStore.isApproving(s.session_id)"
+                  :title="opt.full || opt.label"
+                  @click="coreQuickApprove(s.session_id, opt.index)"
+                >{{ qaShort(opt.label) }}</button>
+              </div>
+            </template>
           </template>
           <template #right>
             <button
+              v-if="canMarkCoreSessionRead(s, Boolean(props.canCoreMarkRead))"
+              class="mark-read"
+              aria-label="Mark as read"
+              title="Mark as read"
+              @click.stop="markCoreRead(s.session_id)"
+            >✓</button>
+            <button
+              v-else
               type="button"
               class="pane-menu"
               aria-label="More actions"
@@ -937,7 +992,7 @@ function detectFinePointer(): boolean {
         @click="manualOrder = true"
       >Manual</button>
     </div>
-    <div v-if="props.uncommittedNotice && spaces.length > 0" class="space-notice" role="status">
+    <div v-if="props.uncommittedNotice && unifiedSpaceGrid.length > 0" class="space-notice" role="status">
       {{ props.uncommittedNotice }}
     </div>
     <div class="space-grid">
@@ -1020,7 +1075,7 @@ function detectFinePointer(): boolean {
     </article>
     </template>
     <div v-if="unifiedSpaceGrid.length === 0" class="space-empty" role="status">
-      {{ props.uncommittedEmptyMessage || 'No workspaces yet.' }}
+      {{ props.uncommittedEmptyMessage || 'No spaces yet.' }}
     </div>
     </div>
   </div>

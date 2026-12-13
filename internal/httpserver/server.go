@@ -1140,7 +1140,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if s.svc != nil {
 		hello.BootID = s.svc.BootID()
 	}
-	if _, ok := s.poller.(agentsFrameSnapshotter); ok {
+	_, hasPollerGit := s.poller.(agentsFrameSnapshotter)
+	if hasPollerGit || (s.svc != nil && s.svc.HasCore()) {
 		hello.Features = append(hello.Features, "workspace-git-summary")
 	}
 	if s.tunnels != nil && s.tunnels.DirectAllowed() {
@@ -1153,7 +1154,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		hello.Features = append(hello.Features, "input-history")
 	}
 	if s.svc != nil && s.svc.HasCore() {
-		hello.Features = append(hello.Features, "core-sessions", "core-attach", "core-approval", "core-spaces")
+		hello.Features = append(hello.Features, "core-sessions", "core-attach", "core-approval", "core-spaces", "core-mark-read")
 	}
 	if data, err := json.Marshal(hello); err == nil {
 		_ = conn.Write(ctx, websocket.MessageText, data)

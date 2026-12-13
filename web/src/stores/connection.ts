@@ -405,55 +405,7 @@ export const useAgentsStore = defineStore('agents', () => {
     lastWorkspaceGitKey = '';
   }
 
-  const uncommittedSummary = computed<UncommittedSummary>(() => {
-    const conn = useConnectionStore();
-    const summary = workspaceGit.value;
-    if (!conn.hasFeature('workspace-git-summary') || !hasSnapshot.value || !summary) {
-      return {
-        dirtyKeys: new Set<string>(),
-        count: 0,
-        complete: false,
-        canEnable: false,
-        mode: 'unavailable',
-        display: '—',
-      };
-    }
-    const hostCov = new Map<string, 'ready' | 'unknown'>();
-    for (const h of summary.hosts) {
-      hostCov.set(h.host || 'local', h.coverage);
-    }
-    let complete = summary.hosts.length > 0 && summary.hosts.every((h) => h.coverage === 'ready');
-
-    const wsStateByKey = new Map<string, WorkspaceGitSummary['workspaces'][number]['state']>();
-    for (const w of summary.workspaces) {
-      wsStateByKey.set(spaceKey({ host: w.host || 'local', workspace_id: w.workspace_id || 'default' }), w.state);
-    }
-
-    const activeWorkspaces = new Map<string, string>(); // spaceKey -> host
-    for (const a of agents.value) {
-      if (a.stale) {
-        complete = false;
-        continue;
-      }
-      const ref = spaceRefOfPane(a);
-      const k = spaceKey(ref);
-      if (!activeWorkspaces.has(k)) activeWorkspaces.set(k, ref.host);
-    }
-
-    const dirtyKeys = new Set<string>();
-    for (const [k, host] of activeWorkspaces) {
-      if (hostCov.get(host) !== 'ready') {
-        complete = false;
-        continue;
-      }
-      const st = wsStateByKey.get(k);
-      if (st === 'dirty') {
-        dirtyKeys.add(k);
-      } else if (st !== 'clean' && st !== 'non_git') {
-        complete = false;
-      }
-    }
-
+  function buildUncommittedSummary(dirtyKeys: Set<string>, complete: boolean): UncommittedSummary {
     const count = dirtyKeys.size;
     if (complete) {
       return {
@@ -483,6 +435,73 @@ export const useAgentsStore = defineStore('agents', () => {
       mode: 'unavailable',
       display: '—',
     };
+  }
+
+  const uncommittedSummary = computed<UncommittedSummary>(() => {
+    const conn = useConnectionStore();
+    if (!conn.hasFeature('workspace-git-summary')) {
+      return buildUncommittedSummary(new Set<string>(), false);
+    }
+
+    const hasCore = conn.hasFeature('core-sessions');
+    const hasTUI = !hasCore || conn.hasFeature('agents');
+
+    const tuiDirty = new Set<string>();
+    let tuiComplete = false;
+    if (hasTUI) {
+      const summary = workspaceGit.value;
+      if (hasSnapshot.value && summary) {
+        const hostCov = new Map<string, 'ready' | 'unknown'>();
+        for (const h of summary.hosts) {
+          hostCov.set(h.host || 'local', h.coverage);
+        }
+        tuiComplete = summary.hosts.length > 0 && summary.hosts.every((h) => h.coverage === 'ready');
+
+        const wsStateByKey = new Map<string, WorkspaceGitSummary['workspaces'][number]['state']>();
+        for (const w of summary.workspaces) {
+          wsStateByKey.set(spaceKey({ host: w.host || 'local', workspace_id: w.workspace_id || 'default' }), w.state);
+        }
+
+        const activeWorkspaces = new Map<string, string>(); // spaceKey -> host
+        for (const a of agents.value) {
+          if (a.stale) {
+            tuiComplete = false;
+            continue;
+          }
+          const ref = spaceRefOfPane(a);
+          const k = spaceKey(ref);
+          if (!activeWorkspaces.has(k)) activeWorkspaces.set(k, ref.host);
+        }
+
+        for (const [k, host] of activeWorkspaces) {
+          if (hostCov.get(host) !== 'ready') {
+            tuiComplete = false;
+            continue;
+          }
+          const st = wsStateByKey.get(k);
+          if (st === 'dirty') {
+            tuiDirty.add(k);
+          } else if (st !== 'clean' && st !== 'non_git') {
+            tuiComplete = false;
+          }
+        }
+      }
+    }
+
+    if (!hasCore) {
+      return buildUncommittedSummary(tuiDirty, tuiComplete);
+    }
+
+    const coreSum = useCoreSessionsStore().uncommittedSummary;
+    if (!hasTUI) {
+      return coreSum;
+    }
+
+    const mergedDirty = new Set<string>(tuiDirty);
+    for (const k of coreSum.dirtyKeys) {
+      mergedDirty.add(k);
+    }
+    return buildUncommittedSummary(mergedDirty, tuiComplete && coreSum.complete);
   });
 
   /** distinct agent type names for the type filter dropdown */

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  canMarkCoreSessionRead,
   coreAgentStateMeta,
   coreCwdBase,
   coreSessionTitle,
@@ -12,14 +13,27 @@ import {
 } from '../../stores/coreSessions'
 import { useConnectionStore } from '../../stores/connection'
 import { useFilesStore } from '../../stores/files'
+import { usePrefsStore } from '../../stores/prefs'
 import { useTerminalStore } from '../../stores/terminal'
 import { useTodoStore } from '../../stores/todo'
 import { createCoreTerminalTransport } from '../../composables/coreTerminalTransport'
+import { useDoneAutoMark } from '../../composables/useDoneAutoMark'
+import { useHaptic } from '../../composables/useHaptic'
 import { useLayoutMode } from '../../composables/useLayoutMode'
 import { useTermZoom } from '../../composables/useTermZoom'
-import { isShortcutActive, isTextInput, register, shortcutChord, shortcutVersion } from '../../composables/useShortcuts'
+import { useWakeLockSession } from '../../composables/useWakeLock'
+import {
+  ensureShellShortcuts,
+  isShortcutActive,
+  isTextInput,
+  register,
+  shellActions,
+  shortcutChord,
+  shortcutVersion,
+} from '../../composables/useShortcuts'
 import { MAX_HITS } from '../../utils/domHighlight'
 import { isSecretPrompt, lastNonEmptyLine } from '../../utils/secret'
+import { coreSessionTodoBinding } from '../../utils/sessionCard'
 import AnsiStream from '../term/AnsiStream.vue'
 import CoreLiveTerminal from '../term/CoreLiveTerminal.vue'
 import FindBar from '../common/FindBar.vue'
@@ -32,12 +46,15 @@ import type { CoreSession, TodoBinding } from '../../api/types'
 
 const props = defineProps<{
   sessionId: string
+  /** Elements sitting behind the fullscreen terminal (split list, update bar) for contrast checks. */
+  underlayEls?: HTMLElement[]
 }>()
 
 const emit = defineEmits<{
   back: []
   openFiles: [session: CoreSession]
   openGit: [session: CoreSession]
+  openFile: [payload: { path: string; line: number | null; sessionId: string }]
   editCommands: [section: 'shell_cmds' | 'skills' | 'agent_cmds']
   openSettings: []
 }>()
@@ -45,8 +62,10 @@ const emit = defineEmits<{
 const coreStore = useCoreSessionsStore()
 const conn = useConnectionStore()
 const files = useFilesStore()
+const prefs = usePrefsStore()
 const term = useTerminalStore()
 const todo = useTodoStore()
+const { haptic } = useHaptic()
 const { isDesktop } = useLayoutMode()
 
 const rootEl = ref<HTMLElement | null>(null)
@@ -56,6 +75,8 @@ const zoom = useTermZoom(activeZoomEl)
 const liveTermRef = ref<InstanceType<typeof CoreLiveTerminal> | null>(null)
 const textAnsiRef = ref<InstanceType<typeof AnsiStream> | null>(null)
 const searchRef = ref<InstanceType<typeof FindBar> | null>(null)
+const termInputEl = ref<InstanceType<typeof TermInput> | null>(null)
+const shellKeysEl = ref<InstanceType<typeof ShellKeys> | null>(null)
 
 const preferredViewMode = ref<CoreViewMode>(loadCoreViewMode())
 const viewMode = ref<CoreViewMode>('text')
@@ -64,6 +85,9 @@ const liveBracketedPaste = ref(false)
 const showHistory = ref(false)
 const showTodo = ref(false)
 const showMenu = ref(false)
+const textHasNewOutput = ref(false)
+const measuredUnderlayOverlap = ref(false)
+let underlayResizeObserver: ResizeObserver | null = null
 
 // --- output search (shared across Observe / Live / Text modes) ---
 const SEARCH_LINES = 3000
@@ -95,6 +119,17 @@ const stateMeta = computed(() =>
 const isFinished = computed(() => session.value?.terminal_state === 'finished')
 const isRemoved = computed(() => coreStore.hasSnapshot && !session.value)
 const isBlocked = computed(() => !isFinished.value && session.value?.agent_state === 'blocked')
+const canMarkDone = computed(() =>
+  canMarkCoreSessionRead(session.value, conn.hasFeature('core-mark-read')),
+)
+const sessionIdentity = computed(() => props.sessionId)
+const autoMarkReadMs = computed(() => prefs.autoMarkReadMs)
+function markDone() {
+  if (!canMarkDone.value) return
+  haptic(12)
+  coreStore.markSessionRead(props.sessionId)
+}
+useDoneAutoMark(canMarkDone, autoMarkReadMs, sessionIdentity, markDone)
 const verifiedApproval = computed(() =>
   conn.hasFeature('core-approval') && isBlocked.value ? coreStore.getApproval(props.sessionId) : null,
 )
@@ -113,17 +148,50 @@ const canOpenGit = computed(
   () => !!session.value?.capabilities.git && !!session.value?.cwd && conn.hasFeature('git-diff'),
 )
 
-const todoBinding = computed<TodoBinding>(() => {
-  const s = session.value
-  const label = s?.space_label || (s ? coreCwdBase(s) : '') || s?.native_address || 'default'
-  return {
-    host: s?.file_host || s?.machine_id || 'local',
-    workspace_id: s?.space_id || (s?.cwd ? `core:${s.cwd}` : s?.session_id || 'default'),
-    workspace_label: label,
-  }
-})
+const todoBinding = computed<TodoBinding>(() => coreSessionTodoBinding(session.value))
 const hasTodo = computed(() => todo.hasItems(todoBinding.value))
 const zoomed = computed(() => zoom.percent.value !== 100)
+const effectiveUnderlayOverlap = computed(() => term.fullscreen && measuredUnderlayOverlap.value)
+
+function rectsOverlap(a: DOMRect, b: DOMRect): boolean {
+  return (
+    Math.min(a.right, b.right) > Math.max(a.left, b.left) &&
+    Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top)
+  )
+}
+
+function updateUnderlayOverlap() {
+  const target = viewMode.value === 'text' ? scrollEl.value : liveTermRef.value?.getViewportEl?.()
+  const els = props.underlayEls
+  if (!term.fullscreen || !target || !els || els.length === 0) {
+    measuredUnderlayOverlap.value = false
+    return
+  }
+  const rect = target.getBoundingClientRect()
+  measuredUnderlayOverlap.value = els.some((el) => el.isConnected && rectsOverlap(rect, el.getBoundingClientRect()))
+}
+
+function syncUnderlayObserver() {
+  underlayResizeObserver?.disconnect()
+  if (!term.fullscreen || typeof ResizeObserver === 'undefined') {
+    updateUnderlayOverlap()
+    return
+  }
+  underlayResizeObserver = new ResizeObserver(updateUnderlayOverlap)
+  const target = viewMode.value === 'text' ? scrollEl.value : liveTermRef.value?.getViewportEl?.()
+  if (target) underlayResizeObserver.observe(target)
+  for (const el of props.underlayEls ?? []) {
+    if (el.isConnected) underlayResizeObserver.observe(el)
+  }
+  updateUnderlayOverlap()
+}
+
+watch([() => term.fullscreen, () => props.underlayEls, viewMode], () => {
+  void nextTick(syncUnderlayObserver)
+})
+
+// Keep screen awake while viewing a Core terminal (respects device wake lock setting).
+useWakeLockSession()
 
 const activeScreenSource = computed(() => {
   if (viewMode.value !== 'text' && liveScreenText.value) return liveScreenText.value
@@ -139,11 +207,19 @@ const secretPromptLine = computed(() => {
 
 const passwordPromptDetected = computed(() => secretPromptLine.value !== '')
 
-const readModeLabel = computed(() => {
-  if (!contentEntry.value) return ''
-  const how = contentEntry.value.how || 'history'
-  const comp = contentEntry.value.complete ? 'Complete' : 'Partial output'
-  return `${how} · ${comp}`
+const title = computed(() => (session.value ? coreSessionTitle(session.value) : props.sessionId))
+const subTitle = computed(() => {
+  const s = session.value
+  if (!s) return props.sessionId
+  const parts: string[] = []
+  const loc = s.space_label
+    ? (s.tab_label ? `${s.space_label} / ${s.tab_label}` : s.space_label)
+    : coreCwdBase(s)
+  if (loc) parts.push(loc)
+  if (s.branch) parts.push(`⎇ ${s.branch}`)
+  if (s.native_address) parts.push(s.native_address)
+  if (s.machine_id && s.machine_id !== 'local') parts.push(s.machine_id)
+  return parts.join(' · ') || props.sessionId
 })
 
 const coreTransport = createCoreTerminalTransport({
@@ -155,6 +231,7 @@ const coreTransport = createCoreTerminalTransport({
 })
 
 const isAgentMode = computed(() => coreTransport.meta.value.kind === 'agent')
+const showStatusBadge = computed(() => isAgentMode.value || isFinished.value || isBlocked.value)
 
 function liveChord(id: string, name: string) {
   void shortcutVersion.value
@@ -277,10 +354,51 @@ function termFindOk(): boolean {
   return !active || active === document.body || !!rootEl.value?.contains(active)
 }
 
+function inputHasSelection(e: KeyboardEvent): boolean {
+  const t = e.target
+  if ((t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) && t.selectionStart !== t.selectionEnd) return true
+  const sel = window.getSelection()
+  return !!sel && !sel.isCollapsed && sel.toString().length > 0
+}
+
+function focusPrompt() {
+  if (isAgentMode.value) termInputEl.value?.focusInput()
+  else shellKeysEl.value?.focusInput()
+}
+
+function insertSlash() {
+  if (isAgentMode.value) termInputEl.value?.insertText('/')
+  else shellKeysEl.value?.insertText('/')
+}
+
+function onOpenFile(payload: { path: string; line: number | null }) {
+  emit('openFile', { ...payload, sessionId: props.sessionId })
+}
+
 function bindCoreShortcuts() {
+  ensureShellShortcuts()
+  shellActions.active = () => !isAgentMode.value && Boolean(shellKeysEl.value?.isFocused?.())
+  shellActions.interrupt = (e) => {
+    if (inputHasSelection(e)) return false
+    coreTransport.sendKey('Ctrl+c')
+    shellKeysEl.value?.clearInput?.()
+    return true
+  }
+  shellActions.eof = (e) => {
+    if (inputHasSelection(e)) return false
+    coreTransport.sendKey('Ctrl+d')
+    return true
+  }
+  shellActions.clear = (e) => {
+    if (inputHasSelection(e)) return false
+    coreTransport.sendKey('Ctrl+l')
+    return true
+  }
   const add = (def: Parameters<typeof register>[0]) => offShortcuts.push(register(def))
   add({ id: 'term.find', label: 'Search output', scope: 'global', key: 'f', mod: true, browserTab: 'blocked', blockedNote: 'In a normal browser tab, Ctrl/⌘+F is the browser find. Use the ⌕ search button', when: termFindOk, run: () => openSearch() })
   add({ id: 'term.history', label: 'Input history', scope: 'terminal', key: 'r', mod: true, browserTab: 'blocked', blockedNote: 'In a normal browser tab, Ctrl/⌘+R reloads the page. Use the history button', when: () => termFindOk() && !isTextInput(document.activeElement) && !isFinished.value, run: () => openHistory() })
+  add({ id: 'term.insert', label: 'Focus the input', scope: 'terminal', key: 'i', when: () => !isFinished.value, run: () => focusPrompt() })
+  add({ id: 'term.slash', label: 'Focus the input and type /', scope: 'terminal', key: '/', when: () => !isFinished.value, run: () => insertSlash() })
   add({ id: 'term.files', label: 'File tree', scope: 'terminal', key: 'e', when: () => canOpenFiles.value && !!session.value, run: () => { if (session.value) emit('openFiles', session.value) } })
   add({ id: 'term.diff', label: 'Git Diff', scope: 'terminal', key: 'g', when: () => canOpenGit.value && !!session.value, run: () => { if (session.value) emit('openGit', session.value) } })
   add({ id: 'term.todo', label: 'Todo', scope: 'terminal', key: 't', run: () => toggleTodo() })
@@ -328,9 +446,28 @@ watch(
 
 // Scroll to bottom when new text arrives — only when the reader was already
 // near the bottom, so reviewing earlier output isn't yanked away.
-watch(formattedText, async () => {
+function onTextScroll() {
   const el = scrollEl.value
-  const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+  if (!el) return
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 32) {
+    textHasNewOutput.value = false
+  }
+}
+
+function jumpTextToBottom() {
+  textHasNewOutput.value = false
+  const el = scrollEl.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+watch(formattedText, async (nextVal, prevVal) => {
+  const el = scrollEl.value
+  const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight <= 32
+  if (!nearBottom && prevVal && nextVal !== prevVal) {
+    textHasNewOutput.value = true
+    return
+  }
+  textHasNewOutput.value = false
   await nextTick()
   const cur = scrollEl.value
   if (cur && (cur === el || !el) && nearBottom) {
@@ -338,11 +475,8 @@ watch(formattedText, async () => {
   }
 })
 
-onMounted(() => {
-  syncZoomBinding()
-  bindCoreShortcuts()
-  document.addEventListener('click', closeMenu)
-  document.addEventListener('close-todo-panel', onCloseTodoPanel)
+function startPoll() {
+  if (pollTimer) return
   pollTimer = setInterval(() => {
     if (props.sessionId && session.value && !isFinished.value && conn.status === 'connected') {
       // While attached, still poll occasionally if blocked so verified approval
@@ -352,22 +486,61 @@ onMounted(() => {
       }
     }
   }, 4000)
-})
+}
 
-onUnmounted(() => {
+function stopPoll() {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
   }
+}
+
+function onVisibility() {
+  if (document.hidden) {
+    stopPoll()
+    return
+  }
+  if (props.sessionId && session.value && !isFinished.value && conn.status === 'connected') {
+    if (viewMode.value !== 'text') {
+      const st = attachState.value?.status
+      if (st === 'closed' || st === 'error') liveTermRef.value?.reconnect?.()
+    } else {
+      coreStore.requestRead(props.sessionId)
+    }
+  }
+  startPoll()
+}
+
+onMounted(() => {
+  syncZoomBinding()
+  syncUnderlayObserver()
+  bindCoreShortcuts()
+  document.addEventListener('click', closeMenu)
+  document.addEventListener('close-todo-panel', onCloseTodoPanel)
+  document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('resize', updateUnderlayOverlap)
+  startPoll()
+})
+
+onUnmounted(() => {
+  stopPoll()
   if (searchDebounce) clearTimeout(searchDebounce)
   if (boundZoomEl) {
     zoom.unbind(boundZoomEl)
     boundZoomEl = null
   }
+  underlayResizeObserver?.disconnect()
+  underlayResizeObserver = null
   document.removeEventListener('click', closeMenu)
   document.removeEventListener('close-todo-panel', onCloseTodoPanel)
+  document.removeEventListener('visibilitychange', onVisibility)
+  window.removeEventListener('resize', updateUnderlayOverlap)
   offShortcuts.forEach((fn) => fn())
   offShortcuts = []
+  shellActions.active = () => false
+  shellActions.interrupt = () => false
+  shellActions.eof = () => false
+  shellActions.clear = () => false
 })
 
 function setViewMode(mode: CoreViewMode) {
@@ -413,27 +586,25 @@ function pickHistory(cmd: string) {
 
 <template>
   <section ref="rootEl" class="core-view" :class="{ fullscreen: term.fullscreen }" aria-label="Core session">
-    <header class="term-head core-head">
+    <header class="term-head">
       <button type="button" class="icon-btn" aria-label="Back to list" title="Back" @click="emit('back')">‹</button>
-      <div class="core-head-main">
-        <div class="core-title-row">
-          <span class="core-badge">CORE</span>
-          <h2 class="core-title">{{ session ? coreSessionTitle(session) : sessionId }}</h2>
-          <span class="state-pill" :class="stateMeta.tone">{{ stateMeta.label }}</span>
-        </div>
-        <div class="core-sub">
-          <span v-if="session?.machine_id">{{ session.machine_id }}</span>
-          <span v-if="session?.native_address">{{ session.native_address }}</span>
-          <span v-if="session?.space_label" class="space-tag">
-            {{ session.space_label }}<template v-if="session.tab_label"> / {{ session.tab_label }}</template>
-          </span>
-          <span v-else-if="session && coreCwdBase(session)" class="cwd-tag" :title="session.cwd">
-            {{ coreCwdBase(session) }}
-          </span>
-          <span v-if="session?.branch" class="branch-tag">⎇ {{ session.branch }}</span>
-          <span v-if="viewMode === 'text' && readModeLabel" class="read-mode-tag">{{ readModeLabel }}</span>
-        </div>
+      <div class="term-title">
+        <span class="name" :class="[conn.status, { loading: coreStore.loading }]">{{ title }}</span>
+        <span class="pane-id" :title="subTitle">{{ subTitle }}</span>
       </div>
+      <span
+        v-if="showStatusBadge"
+        class="status-badge"
+        :class="[stateMeta.tone, { clickable: canMarkDone }]"
+        :role="canMarkDone ? 'button' : undefined"
+        :tabindex="canMarkDone ? 0 : undefined"
+        :title="canMarkDone ? 'Click to mark as idle' : undefined"
+        @click="canMarkDone && markDone()"
+        @keydown.enter.prevent="canMarkDone && markDone()"
+        @keydown.space.prevent="canMarkDone && markDone()"
+      >
+        <i class="dot"></i>{{ stateMeta.label }}
+      </span>
 
       <button
         v-if="zoomed"
@@ -444,43 +615,42 @@ function pickHistory(cmd: string) {
         @click="zoom.setZoom(1)"
       >{{ zoom.percent.value }}%</button>
 
-      <div
-        v-if="canAttach"
-        class="core-mode-switch"
-        role="group"
-        aria-label="Core terminal view mode"
-      >
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: viewMode === 'observe' }"
-          :aria-pressed="viewMode === 'observe'"
-          @click="setViewMode('observe')"
-        >
-          Observe
-        </button>
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: viewMode === 'interactive' }"
-          :aria-pressed="viewMode === 'interactive'"
-          @click="setViewMode('interactive')"
-        >
-          Live
-        </button>
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: viewMode === 'text' }"
-          :aria-pressed="viewMode === 'text'"
-          @click="setViewMode('text')"
-        >
-          Text
-        </button>
-      </div>
-
-      <!-- Desktop / wide: show all action icons inline (aligned with TermView) -->
+      <!-- Desktop / wide: show mode switch + action icons inline (aligned with TermView) -->
       <div class="head-actions desktop-only">
+        <div
+          v-if="canAttach"
+          class="core-mode-switch"
+          role="group"
+          aria-label="Core terminal view mode"
+        >
+          <button
+            type="button"
+            class="mode-btn"
+            :class="{ active: viewMode === 'observe' }"
+            :aria-pressed="viewMode === 'observe'"
+            @click="setViewMode('observe')"
+          >
+            Observe
+          </button>
+          <button
+            type="button"
+            class="mode-btn"
+            :class="{ active: viewMode === 'interactive' }"
+            :aria-pressed="viewMode === 'interactive'"
+            @click="setViewMode('interactive')"
+          >
+            Live
+          </button>
+          <button
+            type="button"
+            class="mode-btn"
+            :class="{ active: viewMode === 'text' }"
+            :aria-pressed="viewMode === 'text'"
+            @click="setViewMode('text')"
+          >
+            Text
+          </button>
+        </div>
         <button
           v-if="canOpenFiles && session"
           type="button"
@@ -551,7 +721,7 @@ function pickHistory(cmd: string) {
         ><TermIcon name="settings" /></button>
       </div>
 
-      <!-- Mobile: collapse into dropdown menu (aligned with TermView) -->
+      <!-- Mobile: collapse mode switch + actions into dropdown menu (aligned with TermView) -->
       <div class="head-actions mobile-only">
         <button
           type="button"
@@ -564,6 +734,35 @@ function pickHistory(cmd: string) {
           @click.stop="showMenu = !showMenu"
         ><TermIcon name="more" /></button>
         <div v-if="showMenu" class="head-menu" role="menu" aria-label="Terminal actions" @click.stop>
+          <template v-if="canAttach">
+            <div class="head-menu-mode" role="group" aria-label="Core terminal view mode">
+              <button
+                type="button"
+                role="menuitemradio"
+                class="menu-mode-btn"
+                :class="{ active: viewMode === 'observe' }"
+                :aria-checked="viewMode === 'observe'"
+                @click="setViewMode('observe'); showMenu = false"
+              >Observe</button>
+              <button
+                type="button"
+                role="menuitemradio"
+                class="menu-mode-btn"
+                :class="{ active: viewMode === 'interactive' }"
+                :aria-checked="viewMode === 'interactive'"
+                @click="setViewMode('interactive'); showMenu = false"
+              >Live</button>
+              <button
+                type="button"
+                role="menuitemradio"
+                class="menu-mode-btn"
+                :class="{ active: viewMode === 'text' }"
+                :aria-checked="viewMode === 'text'"
+                @click="setViewMode('text'); showMenu = false"
+              >Text</button>
+            </div>
+            <div class="head-menu-sep" role="separator"></div>
+          </template>
           <button
             v-if="canOpenFiles && session"
             type="button"
@@ -691,27 +890,45 @@ function pickHistory(cmd: string) {
         :mode="viewMode"
         :initial-cols="session?.cols || 80"
         :initial-rows="session?.rows || 24"
+        :valid-paths="canOpenFiles ? undefined : []"
         :highlight="searchOpen ? appliedQuery : ''"
         :zoom="zoom.zoom.value"
         :fullscreen="term.fullscreen"
+        :underlay-overlap="effectiveUnderlayOverlap"
         @screen-change="onLiveScreenChange"
+        @open-file="onOpenFile"
         @hits="onHits"
       />
 
-      <div v-else ref="scrollEl" class="core-reader-wrap">
-        <div v-if="coreStore.loading && !formattedText && !isRemoved" class="core-empty">Reading Core terminal output...</div>
+      <div v-else ref="scrollEl" class="core-reader-wrap" @scroll.passive="onTextScroll">
+        <div v-if="coreStore.loading && !formattedText && !isRemoved" class="term-loading" aria-live="polite">
+          <span class="bar"></span>
+          <span class="bar"></span>
+          <span class="bar"></span>
+        </div>
         <AnsiStream
           v-else
           ref="textAnsiRef"
           class="core-reader"
           :raw="formattedText || '(No output yet)'"
-          :valid-paths="[]"
+          :valid-paths="canOpenFiles ? undefined : []"
           :highlight="searchOpen ? appliedQuery : ''"
           :zoom="zoom.zoom.value"
           :fullscreen="term.fullscreen"
+          :underlay-overlap="effectiveUnderlayOverlap"
+          @open-file="onOpenFile"
           @hits="onHits"
         />
       </div>
+
+      <button
+        v-if="viewMode === 'text' && textHasNewOutput"
+        type="button"
+        class="new-output"
+        aria-label="Jump to new output"
+        title="Jump to new output"
+        @click="jumpTextToBottom"
+      >↓ new output</button>
 
       <FindBar
         v-if="searchOpen"
@@ -729,12 +946,14 @@ function pickHistory(cmd: string) {
 
     <TermInput
       v-if="isAgentMode"
+      ref="termInputEl"
       :transport="coreTransport"
       @edit="emit('editCommands', 'skills')"
       @history="openHistory"
     />
     <ShellKeys
       v-else
+      ref="shellKeysEl"
       :transport="coreTransport"
       @edit="emit('editCommands', 'shell_cmds')"
       @history="openHistory"
@@ -772,7 +991,7 @@ function pickHistory(cmd: string) {
   z-index: 60;
   background: var(--term-bg);
 }
-.core-head {
+.term-head {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -783,64 +1002,61 @@ function pickHistory(cmd: string) {
   position: relative;
   z-index: 10;
 }
-.core-head-main {
+.term-title {
   flex: 1;
   min-width: 0;
 }
-.core-title-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-.core-title {
-  margin: 0;
+.term-title .name {
+  display: block;
+  font-weight: 700;
   font-size: var(--text-md);
-  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.core-badge {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--blue-soft, rgba(96, 165, 250, 0.16));
-  color: var(--blue);
-  border: 1px solid var(--blue-border, rgba(96, 165, 250, 0.35));
-  flex-shrink: 0;
-}
-.state-pill {
+.term-title .name.connected { color: var(--green); }
+.term-title .name.connecting { color: var(--orange); animation: pulse 1.6s ease-in-out infinite; }
+.term-title .name.disconnected { color: var(--red); }
+.term-title .name.loading { color: var(--green); animation: pulse 1.6s ease-in-out infinite; }
+.term-title .pane-id {
+  display: block;
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--muted);
-  border: 1px solid var(--border);
-  flex-shrink: 0;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
 }
-.state-pill.working { color: var(--orange); border-color: var(--orange); }
-.state-pill.blocked, .state-pill.error { color: var(--red); border-color: var(--red); }
-.state-pill.done { color: var(--green); border-color: var(--green); }
-.state-pill.finished { color: var(--muted); opacity: 0.85; }
-.state-pill.recovered { color: var(--blue); border-color: var(--blue); }
 
-.core-sub {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 3px;
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: var(--ui-bw, 1px) solid var(--border);
   color: var(--muted);
+  flex-shrink: 0;
 }
-.branch-tag {
-  color: var(--blue);
-}
+.status-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.status-badge.working { color: var(--orange); border-color: var(--orange-border, rgba(251, 146, 60, 0.4)); background: var(--orange-soft); }
+.status-badge.working .dot { background: var(--orange); animation: pulse 1.6s ease-in-out infinite; }
+.status-badge.blocked,
+.status-badge.error { color: var(--red); border-color: var(--red-border, rgba(248, 113, 113, 0.4)); background: var(--red-soft); }
+.status-badge.blocked .dot,
+.status-badge.error .dot { background: var(--red); animation: pulse 0.85s ease-in-out infinite; }
+.status-badge.done { color: var(--green); border-color: var(--green-border, rgba(52, 211, 153, 0.4)); background: var(--green-soft); }
+.status-badge.done .dot { background: var(--green); }
+.status-badge.clickable { cursor: pointer; transition: filter 0.15s; }
+.status-badge.clickable:hover { filter: brightness(1.15); }
+.status-badge.recovered { color: var(--blue); border-color: var(--blue-border, rgba(96, 165, 250, 0.4)); background: var(--blue-soft); }
+.status-badge.recovered .dot { background: var(--blue); }
+.status-badge.finished { color: var(--muted); opacity: 0.85; }
 
 .icon-btn {
   font-family: var(--font-mono);
@@ -862,7 +1078,7 @@ function pickHistory(cmd: string) {
 .icon-btn.active { color: var(--blue); border-color: var(--blue-border, rgba(96, 165, 250, 0.5)); background: var(--blue-soft); }
 .icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
-.head-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.head-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .desktop-only { display: flex; }
 .mobile-only { display: none; position: relative; }
 .head-menu {
@@ -878,10 +1094,10 @@ function pickHistory(cmd: string) {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-2);
-  min-width: 140px;
+  min-width: 176px;
   animation: view-in 0.15s ease both;
 }
-.head-menu button {
+.head-menu > button {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -895,11 +1111,47 @@ function pickHistory(cmd: string) {
   text-align: left;
   white-space: nowrap;
 }
-.head-menu button:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
-.head-menu button.active { color: var(--blue); }
-.head-menu button:disabled { opacity: 0.45; cursor: not-allowed; }
+.head-menu > button:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.head-menu > button.active { color: var(--blue); }
+.head-menu > button:disabled { opacity: 0.45; cursor: not-allowed; }
 .menu-val { margin-left: auto; padding-left: 12px; font-size: var(--text-2xs); color: var(--muted); }
-.head-menu button.active .menu-val { color: var(--blue); }
+.head-menu > button.active .menu-val { color: var(--blue); }
+
+.head-menu-mode {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 2px;
+  margin: 2px 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.menu-mode-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 6px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: calc(var(--radius) - 2px);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.menu-mode-btn:hover { color: var(--text); }
+.menu-mode-btn.active {
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-weight: 700;
+}
+.head-menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 3px 4px;
+}
 
 .zoom-chip {
   flex-shrink: 0;
@@ -946,22 +1198,45 @@ function pickHistory(cmd: string) {
   background: var(--term-bg, var(--bg));
   font-size: calc(var(--text-sm) * var(--term-zoom, 1));
 }
-.core-empty {
-  color: var(--muted);
-  font-size: var(--text-sm);
-  padding: 20px 0;
+.term-loading { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
+.term-loading .bar {
+  height: 10px; border-radius: 5px;
+  background: var(--surface-2);
+  animation: pulse 1.2s ease-in-out infinite;
 }
+.term-loading .bar:nth-child(1) { width: 70%; }
+.term-loading .bar:nth-child(2) { width: 90%; animation-delay: 0.15s; }
+.term-loading .bar:nth-child(3) { width: 55%; animation-delay: 0.3s; }
+.new-output {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 5;
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--blue);
+  background: var(--surface);
+  border: var(--ui-bw, 1px) solid var(--blue-border, rgba(96, 165, 250, 0.5));
+  border-radius: 999px;
+  box-shadow: var(--shadow-2);
+  cursor: pointer;
+}
+.new-output:hover { background: var(--blue-soft); }
 
 .core-mode-switch {
   display: inline-flex;
+  align-items: stretch;
+  height: 32px;
   flex-shrink: 0;
-  border: 1px solid var(--border);
+  border: var(--ui-bw, 1px) solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--surface-2);
 }
 .mode-btn {
-  padding: 4px 8px;
+  padding: 0 8px;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -969,10 +1244,11 @@ function pickHistory(cmd: string) {
   font-size: var(--text-2xs);
   cursor: pointer;
 }
+.mode-btn:hover { color: var(--text); }
 .mode-btn.active {
-  background: var(--blue);
-  color: #fff;
-  font-weight: 600;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-weight: 700;
 }
 .secret-switch-btn {
   margin-left: 8px;

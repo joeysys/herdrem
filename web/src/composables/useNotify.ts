@@ -1,8 +1,9 @@
 // useNotify.ts — system notifications for blocked panes (and done panes while
 // the app is in the background), plus done-transition toasts/flash.
 import { ref } from 'vue'
-import type { Pane } from '../api/types'
+import type { CoreSession, Pane } from '../api/types'
 import { bucket } from '../stores/connection'
+import { coreSessionBucket, coreSessionKind, coreSessionTitle } from '../stores/coreSessions'
 
 export interface Toast {
   id: number
@@ -62,6 +63,8 @@ export function useNotify() {
   const justDonePanes = ref<Set<string>>(new Set())
   const statusMemory = new Map<string, string>()
   const seenBlocked = new Set<string>()
+  const coreStatusMemory = new Map<string, string>()
+  const coreSeenBlocked = new Set<string>()
 
   // --- browser notification permission ---
   // Asked on the first tap/key press: mobile browsers and installed PWAs
@@ -131,7 +134,55 @@ export function useNotify() {
     }
     // prune memory for vanished panes
     for (const id of [...statusMemory.keys()]) {
-      if (!seen.has(id)) statusMemory.delete(id)
+      if (!seen.has(id)) {
+        statusMemory.delete(id)
+        seenBlocked.delete(id)
+      }
+    }
+  }
+
+  /**
+   * processCoreSnapshot mirrors processSnapshot for herdr-core agent sessions,
+   * keeping separate transition memory so TUI and Core snapshots never clobber
+   * each other's notification state.
+   */
+  function processCoreSnapshot(sessions: CoreSession[]) {
+    const seen = new Set<string>()
+    for (const s of sessions) {
+      if (coreSessionKind(s) !== 'agent') continue
+      const id = s.session_id
+      seen.add(id)
+      const b = coreSessionBucket(s)
+      const prev = coreStatusMemory.get(id)
+      const label = coreSessionTitle(s) || id
+
+      if (b === 'blocked' && prev !== 'blocked' && !coreSeenBlocked.has(id)) {
+        coreSeenBlocked.add(id)
+        if (prev !== undefined) {
+          const body = s.raw_status?.msg ? s.raw_status.msg.slice(0, 120) : 'Waiting for approval'
+          void showSystemNotification(`🔒 ${label}`, { body, tag: id, renotify: true, data: { paneId: id } })
+          vibrate(200)
+          pushToast({ message: `${label} blocked`, type: 'blocked', paneId: id })
+        }
+      }
+      if (b !== 'blocked') coreSeenBlocked.delete(id)
+
+      if (prev && (prev === 'working' || prev === 'blocked') && (b === 'done' || b === 'idle')) {
+        if (document.hidden) {
+          void showSystemNotification(`✅ ${label}`, { body: 'Finished', tag: id, renotify: true, data: { paneId: id } })
+        }
+        pushToast({ message: `✅ ${label} done`, type: 'done', paneId: id })
+        vibrate(100)
+        justDonePanes.value.add(id)
+        setTimeout(() => justDonePanes.value.delete(id), 2000)
+      }
+      coreStatusMemory.set(id, b)
+    }
+    for (const id of [...coreStatusMemory.keys()]) {
+      if (!seen.has(id)) {
+        coreStatusMemory.delete(id)
+        coreSeenBlocked.delete(id)
+      }
     }
   }
 
@@ -140,6 +191,7 @@ export function useNotify() {
     justDonePanes,
     ensurePermission,
     processSnapshot,
+    processCoreSnapshot,
     dismissToast,
     notifyBlocked,
     push: pushToast,

@@ -172,11 +172,12 @@ describe('useCoreSessionsStore', () => {
   })
 
   it('distinguishes finished, blocked, done, recovered_shell, and no_agent states', () => {
-    expect(coreAgentStateMeta(sampleSession({ terminal_state: 'finished', exit_code: 0 })).label).toContain('Finished (0)')
-    expect(coreAgentStateMeta(sampleSession({ agent_state: 'blocked', raw_status: { state: 'blocked', kind: 'permission' } })).label).toContain('Action required')
-    expect(coreAgentStateMeta(sampleSession({ agent_state: 'done' })).label).toBe('Turn complete')
-    expect(coreAgentStateMeta(sampleSession({ agent_state: 'recovered_shell' })).label).toBe('Restored to shell')
-    expect(coreAgentStateMeta(sampleSession({ agent_state: 'no_agent' })).label).toBe('Terminal')
+    expect(coreAgentStateMeta(sampleSession({ terminal_state: 'finished', exit_code: 0 })).label).toContain('finished (0)')
+    expect(coreAgentStateMeta(sampleSession({ agent_state: 'blocked', raw_status: { state: 'blocked', kind: 'permission' } })).label).toBe('blocked · permission')
+    expect(coreAgentStateMeta(sampleSession({ agent_state: 'done' })).label).toBe('done')
+    expect(coreAgentStateMeta(sampleSession({ agent_state: 'working' })).label).toBe('working')
+    expect(coreAgentStateMeta(sampleSession({ agent_state: 'recovered_shell' })).label).toBe('shell')
+    expect(coreAgentStateMeta(sampleSession({ agent_state: 'no_agent' })).label).toBe('shell')
   })
 
   it('drops stale core_session_detail and core_session_started superseded by a newer snapshot', () => {
@@ -748,5 +749,93 @@ describe('useCoreSessionsStore', () => {
     expect(moveSent.space_id).toBe('sp-2')
     store.noteDisconnect()
     expect(await moveP).toEqual({ ok: false, error: 'Connection dropped.' })
+  })
+
+  it('computes Core uncommittedSummary per space across exact, partial, and unavailable states', () => {
+    const store = useCoreSessionsStore()
+    // Before any snapshot -> unavailable
+    expect(store.uncommittedSummary.mode).toBe('unavailable')
+    expect(store.uncommittedSummary.display).toBe('—')
+    expect(store.uncommittedSummary.canEnable).toBe(false)
+
+    // Ready source with 0 sessions -> exact 0
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    expect(store.uncommittedSummary.mode).toBe('exact')
+    expect(store.uncommittedSummary.display).toBe('0')
+    expect(store.uncommittedSummary.canEnable).toBe(true)
+
+    // Multiple dirty terminals in the same Space count once; clean and non_git spaces count 0.
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      sessions: [
+        sampleSession({ session_id: 'core:local:local:t1', native_address: 't1', space_id: 'sp-a', git_state: 'dirty' }),
+        sampleSession({ session_id: 'core:local:local:t2', native_address: 't2', space_id: 'sp-a', git_state: 'dirty' }),
+        sampleSession({ session_id: 'core:local:local:t3', native_address: 't3', space_id: 'sp-b', git_state: 'clean' }),
+        sampleSession({ session_id: 'core:local:local:t4', native_address: 't4', space_id: 'sp-c', git_state: 'non_git' }),
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    expect(store.uncommittedSummary.mode).toBe('exact')
+    expect(store.uncommittedSummary.count).toBe(1)
+    expect(store.uncommittedSummary.display).toBe('1')
+    expect(store.uncommittedSummary.canEnable).toBe(true)
+
+    // One dirty space + one unknown/unprobed space -> partial ("1+")
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 3,
+      sessions: [
+        sampleSession({ session_id: 'core:local:local:t1', native_address: 't1', space_id: 'sp-a', git_state: 'dirty' }),
+        sampleSession({ session_id: 'core:local:local:t2', native_address: 't2', space_id: 'sp-b', git_state: undefined }),
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    expect(store.uncommittedSummary.mode).toBe('partial')
+    expect(store.uncommittedSummary.display).toBe('1+')
+    expect(store.uncommittedSummary.canEnable).toBe(true)
+
+    // Offline source never contributes dirtyKeys and degrades to unavailable
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 4,
+      sessions: [
+        sampleSession({ session_id: 'core:local:local:t1', native_address: 't1', space_id: 'sp-a', git_state: 'dirty' }),
+      ],
+      sources: [{ instance_id: 'local', health: 'offline' }],
+    })
+    expect(store.uncommittedSummary.mode).toBe('unavailable')
+    expect(store.uncommittedSummary.display).toBe('—')
+    expect(store.uncommittedSummary.dirtyKeys.size).toBe(0)
+  })
+
+  it('sends core_session_mark_read only for live done sessions', () => {
+    const store = useCoreSessionsStore()
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [
+        sampleSession({ session_id: 'core:local:local:t-done', native_address: 't-done', agent_state: 'done' }),
+        sampleSession({ session_id: 'core:local:local:t-work', native_address: 't-work', agent_state: 'working' }),
+        sampleSession({ session_id: 'core:local:local:t-fin', native_address: 't-fin', terminal_state: 'finished', agent_state: 'done' }),
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    vi.mocked(ws.send).mockClear()
+
+    expect(store.markSessionRead('core:local:local:t-work')).toBe(false)
+    expect(store.markSessionRead('core:local:local:t-fin')).toBe(false)
+    expect(ws.send).not.toHaveBeenCalled()
+
+    expect(store.markSessionRead('core:local:local:t-done')).toBe(true)
+    expect(ws.send).toHaveBeenCalledWith({
+      type: 'core_session_mark_read',
+      session_id: 'core:local:local:t-done',
+    })
   })
 })

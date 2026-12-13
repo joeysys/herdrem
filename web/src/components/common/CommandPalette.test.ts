@@ -176,4 +176,54 @@ describe('CommandPalette', () => {
     expect(wrapper.emitted('close')).toHaveLength(1)
     wrapper.unmount()
   })
+
+  it('groups Core sessions under Core Spaces and emits openCoreSpace and Core create commands', async () => {
+    const wrapper = mount(CommandPalette, {
+      props: {
+        panes: [],
+        coreSpaces: [
+          { instance_id: 'local', machine_id: 'local', id: 'sp-1', label: 'Core Alpha', source: 'herdrem' },
+        ],
+        coreSessions: [
+          {
+            session_id: 'core:local:local:t1',
+            source: 'core',
+            instance_id: 'local',
+            machine_id: 'local',
+            native_address: 't1',
+            title: 'agy',
+            cwd: '/srv/alpha',
+            space_id: 'sp-1',
+            space_label: 'Core Alpha',
+            space_source: 'herdrem',
+            terminal_state: 'live',
+            agent_state: 'working',
+            turn: 1,
+            created_ms: 1000,
+            capabilities: { read: true, send: true, keys: true, files: true, git: true },
+          },
+        ],
+        canCreate: false,
+        canCreateCore: true,
+        canCreateCoreSpace: true,
+      },
+    })
+
+    const groups = wrapper.findAll('.pal-group').map((g) => g.text())
+    expect(groups).toEqual(['Commands', 'Core Alpha'])
+
+    const cmds = wrapper.findAll('.pal-item.command')
+    expect(cmds.map((c) => c.find('.pal-label').text())).toEqual(['New space', 'New session'])
+    await cmds[0].trigger('click')
+    expect(wrapper.emitted('command')).toEqual([['new-core-space']])
+
+    const wsRow = wrapper.get('.pal-item.workspace')
+    expect(wsRow.text()).toContain('Core Alpha')
+    await wsRow.trigger('click')
+    expect(wrapper.emitted('openCoreSpace')?.[0]?.[0]).toBeTruthy()
+
+    await wrapper.get('.pal-item.pane').trigger('click')
+    expect(wrapper.emitted('openCore')).toEqual([['core:local:local:t1']])
+    wrapper.unmount()
+  })
 })

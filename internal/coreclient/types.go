@@ -405,6 +405,14 @@ type SessionCapabilities struct {
 	Git     bool `json:"git"`
 }
 
+// Git status constants reported on SessionView.GitState.
+const (
+	GitStateDirty   = "dirty"
+	GitStateClean   = "clean"
+	GitStateNonGit  = "non_git"
+	GitStateUnknown = "unknown"
+)
+
 // SessionView is the normalized Core session exposed by the relay to the PWA.
 type SessionView struct {
 	SessionID      string              `json:"session_id"`
@@ -418,6 +426,7 @@ type SessionView struct {
 	Title          string              `json:"title,omitempty"`
 	Cwd            string              `json:"cwd,omitempty"`
 	Branch         string              `json:"branch,omitempty"`
+	GitState       string              `json:"git_state,omitempty"` // "dirty" | "clean" | "non_git" | "unknown"
 	Argv           []string            `json:"argv,omitempty"`
 	Template       string              `json:"template,omitempty"`
 	Labels         map[string]string   `json:"labels,omitempty"`

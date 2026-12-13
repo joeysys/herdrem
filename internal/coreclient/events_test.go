@@ -3,9 +3,11 @@ package coreclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1055,5 +1057,327 @@ func TestCoreSessionBranch_RefreshesExpiredEntryWithoutFlicker(t *testing.T) {
 	}
 	if got := inst.lookupBranchNonBlocking("local", "/srv/repo"); got != "feat/next" {
 		t.Fatalf("refreshed branch = %q, want feat/next", got)
+	}
+}
+
+func TestScanAndClassifyGitStatusPorcelainV2(t *testing.T) {
+	tests := []struct {
+		name   string
+		stdout string
+		stderr string
+		err    error
+		want   GitInfo
+	}{
+		{
+			name:   "clean branch",
+			stdout: "# branch.oid 123456\n# branch.head main\n# branch.upstream origin/main\n",
+			want:   GitInfo{Branch: "main", State: GitStateClean},
+		},
+		{
+			name:   "dirty tracked",
+			stdout: "# branch.oid 123456\n# branch.head feat/git\n1 .M N... 100644 100644 100644 abc def main.go\n",
+			want:   GitInfo{Branch: "feat/git", State: GitStateDirty},
+		},
+		{
+			name:   "dirty untracked on initial branch",
+			stdout: "# branch.oid (initial)\n# branch.head main\n? notes.txt\n",
+			want:   GitInfo{Branch: "main", State: GitStateDirty},
+		},
+		{
+			name:   "detached head clean",
+			stdout: "# branch.oid 123456\n# branch.head (detached)\n",
+			want:   GitInfo{Branch: "", State: GitStateClean},
+		},
+		{
+			name:   "detached head dirty",
+			stdout: "# branch.oid 123456\n# branch.head (detached)\n? dirty.txt\n",
+			want:   GitInfo{Branch: "", State: GitStateDirty},
+		},
+		{
+			name:   "not a git repository",
+			stderr: "fatal: not a git repository (or any of the parent directories): .git\n",
+			err:    errors.New("exit status 128"),
+			want:   GitInfo{State: GitStateNonGit},
+		},
+		{
+			name:   "bare repo",
+			stderr: "fatal: this operation must be run in a work tree\n",
+			err:    errors.New("exit status 128"),
+			want:   GitInfo{State: GitStateNonGit},
+		},
+		{
+			name:   "generic error",
+			stderr: "fatal: detected dubious ownership in repository\n",
+			err:    errors.New("exit status 128"),
+			want:   GitInfo{State: GitStateUnknown},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			branch, dirty := scanGitStatusPorcelainV2(strings.NewReader(tc.stdout))
+			got := classifyGitStatusResult(branch, dirty, tc.stderr, tc.err)
+			if got != tc.want {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCoreSessionGitState_TracksDirtyCleanNonGitAndInvalidation(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	srv := newFakeCoreServer(t)
+	root := t.TempDir()
+	cleanRepo := filepath.Join(root, "clean-repo")
+	dirtyRepo := filepath.Join(root, "dirty-repo")
+	plainDir := filepath.Join(root, "plain-dir")
+	outsideRepo := filepath.Join(t.TempDir(), "outside-repo")
+
+	for _, dir := range []string{cleanRepo, dirtyRepo, plainDir, outsideRepo} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, repo := range []string{cleanRepo, dirtyRepo, outsideRepo} {
+		if out, err := exec.Command("git", "init", "-q", "-b", "main", repo).CombinedOutput(); err != nil {
+			t.Fatalf("git init %s: %v (%s)", repo, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dirtyRepo, "untracked.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideRepo, "secret.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.terminals["t-clean"] = Terminal{Address: "t-clean", Cwd: cleanRepo, State: "live", CreatedMS: 10}
+	srv.terminals["t-dirty"] = Terminal{Address: "t-dirty", Cwd: dirtyRepo, State: "live", CreatedMS: 20}
+	srv.terminals["t-plain"] = Terminal{Address: "t-plain", Cwd: plainDir, State: "live", CreatedMS: 30}
+	srv.terminals["t-unauth"] = Terminal{Address: "t-unauth", Cwd: outsideRepo, State: "live", CreatedMS: 40}
+
+	cli := NewClient(NewUnixTransport(srv.sockPath))
+	inst := NewInstance(InstanceOptions{
+		ID:           "local",
+		Client:       cli,
+		AllowedRoots: []string{root},
+	})
+	mgr := NewManager([]*Instance{inst})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	snapshotByAddr := func() map[string]SessionView {
+		sessions, _, _ := mgr.Snapshot()
+		m := make(map[string]SessionView, len(sessions))
+		for _, s := range sessions {
+			m[s.NativeAddress] = s
+		}
+		return m
+	}
+
+	waitUntil(t, 5*time.Second, func() bool {
+		m := snapshotByAddr()
+		return m["t-clean"].GitState == GitStateClean &&
+			m["t-dirty"].GitState == GitStateDirty &&
+			m["t-plain"].GitState == GitStateNonGit
+	})
+
+	m := snapshotByAddr()
+	if m["t-clean"].Branch != "main" || m["t-clean"].GitState != GitStateClean {
+		t.Fatalf("t-clean = (%q, %q), want (main, clean)", m["t-clean"].Branch, m["t-clean"].GitState)
+	}
+	if m["t-dirty"].Branch != "main" || m["t-dirty"].GitState != GitStateDirty {
+		t.Fatalf("t-dirty = (%q, %q), want (main, dirty)", m["t-dirty"].Branch, m["t-dirty"].GitState)
+	}
+	if m["t-plain"].Branch != "" || m["t-plain"].GitState != GitStateNonGit {
+		t.Fatalf("t-plain = (%q, %q), want ('', non_git)", m["t-plain"].Branch, m["t-plain"].GitState)
+	}
+	if m["t-unauth"].GitState != "" || m["t-unauth"].Branch != "" {
+		t.Fatalf("unauthorized t-unauth = (%q, %q), want empty", m["t-unauth"].Branch, m["t-unauth"].GitState)
+	}
+
+	// Dirty the clean repo and trigger git-write invalidation: it must refresh immediately without waiting for TTL.
+	if err := os.WriteFile(filepath.Join(cleanRepo, "new.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr.InvalidateGitPath("local", filepath.Join(cleanRepo, "subdir"))
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return snapshotByAddr()["t-clean"].GitState == GitStateDirty
+	})
+}
+
+func TestCoreSessionGitInvalidation_ReprobesWhenInFlight(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+
+	inst := NewInstance(InstanceOptions{
+		ID:     "local",
+		Client: NewClient(NewUnixTransport("/nonexistent.sock")),
+		GitResolver: func(ctx context.Context, host, cwd string) GitInfo {
+			n := calls.Add(1)
+			if n == 1 {
+				close(firstStarted)
+				select {
+				case <-releaseFirst:
+				case <-ctx.Done():
+				}
+				return GitInfo{Branch: "main", State: GitStateDirty}
+			}
+			return GitInfo{Branch: "main", State: GitStateClean}
+		},
+	})
+	notified := make(chan struct{}, 4)
+	inst.SetOnChange(func() { notified <- struct{}{} })
+
+	// Seed a terminal so scheduleBranchRefreshes knows about it if needed.
+	inst.mu.Lock()
+	inst.terminals["t1"] = Terminal{Address: "t1", Cwd: "/srv/repo", State: "live"}
+	inst.mu.Unlock()
+
+	// Kick off first probe (blocks on releaseFirst).
+	_ = inst.lookupGitNonBlocking("local", "/srv/repo")
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first probe did not start")
+	}
+
+	// Invalidate while first probe is still in flight; then allow first probe to return stale "dirty".
+	inst.InvalidateGitPath("local", "/srv/repo")
+	close(releaseFirst)
+
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
+		t.Fatal("re-probe did not trigger notification")
+	}
+
+	got := inst.lookupGitNonBlocking("local", "/srv/repo")
+	if got.State != GitStateClean {
+		t.Fatalf("git state after in-flight invalidation = %q, want %q (calls=%d)", got.State, GitStateClean, calls.Load())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("git resolver calls = %d, want 2", calls.Load())
+	}
+}
+
+func TestCoreSessionMarkRead_PersistsAndClearsOnNextActivity(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "core_read_state.json")
+	ms1 := uint64(1000)
+	ms2 := uint64(2000)
+	sid := EncodeSessionID("local", "local", "t1")
+
+	makeMgr := func(term Terminal) (*Instance, *Manager) {
+		inst := NewInstance(InstanceOptions{
+			ID:     "local",
+			Client: NewClient(NewUnixTransport("/nonexistent.sock")),
+		})
+		inst.mu.Lock()
+		inst.applyTerminalsLocked(1, []Terminal{term})
+		inst.mu.Unlock()
+		mgr := NewManager([]*Instance{inst})
+		mgr.SetStatePath(statePath)
+		return inst, mgr
+	}
+
+	// 1. Working session cannot be marked read.
+	_, mgr1 := makeMgr(Terminal{
+		Address:  "t1",
+		State:    "live",
+		Turn:     3,
+		StatusMS: &ms1,
+		Status:   &Status{State: "working", App: "antigravity"},
+	})
+	if mgr1.MarkRead(sid) {
+		t.Fatal("MarkRead accepted working session")
+	}
+
+	// 2. Done session marks read -> projects "idle" while preserving raw_status.app.
+	inst2, mgr2 := makeMgr(Terminal{
+		Address:  "t1",
+		State:    "live",
+		Turn:     3,
+		StatusMS: &ms1,
+		Status:   &Status{State: "done", App: "antigravity"},
+	})
+	if !mgr2.MarkRead(sid) {
+		t.Fatal("MarkRead rejected done session")
+	}
+	sessions, _, _ := mgr2.Snapshot()
+	if len(sessions) != 1 || sessions[0].AgentState != "idle" {
+		t.Fatalf("after MarkRead: agent_state = %q, want idle", sessions[0].AgentState)
+	}
+	if sessions[0].RawStatus == nil || sessions[0].RawStatus.App != "antigravity" {
+		t.Fatalf("raw_status.app lost after MarkRead: %+v", sessions[0].RawStatus)
+	}
+	// Duplicate MarkRead while already idle returns false.
+	if mgr2.MarkRead(sid) {
+		t.Fatal("duplicate MarkRead while already idle should return false")
+	}
+
+	// 3. Reloading persisted state into a fresh Manager keeps the same done turn idle.
+	inst3 := NewInstance(InstanceOptions{
+		ID:     "local",
+		Client: NewClient(NewUnixTransport("/nonexistent.sock")),
+	})
+	mgr3 := NewManager([]*Instance{inst3})
+	mgr3.SetStatePath(statePath)
+	inst3.mu.Lock()
+	inst3.applyTerminalsLocked(2, []Terminal{{
+		Address:  "t1",
+		State:    "live",
+		Turn:     3,
+		StatusMS: &ms1,
+		Status:   &Status{State: "done", App: "antigravity"},
+	}})
+	inst3.mu.Unlock()
+	sessions, _, _ = mgr3.Snapshot()
+	if len(sessions) != 1 || sessions[0].AgentState != "idle" {
+		t.Fatalf("reloaded manager agent_state = %q, want idle", sessions[0].AgentState)
+	}
+
+	// 4. Newer turn (or working -> done cycle) clears readDone and lights up "done" again.
+	inst2.handleEvent(context.Background(), EventParams{
+		Seq:      2,
+		Type:     "status",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"status":{"state":"working","app":"antigravity"},"turn":4}`),
+	})
+	inst2.handleEvent(context.Background(), EventParams{
+		Seq:      3,
+		Type:     "status",
+		Terminal: "t1",
+		Data:     json.RawMessage(`{"status":{"state":"done","app":"antigravity"},"turn":4,"status_ms":2000}`),
+	})
+	sessions, _, _ = mgr2.Snapshot()
+	if sessions[0].AgentState != "done" {
+		t.Fatalf("after next turn done: agent_state = %q, want done", sessions[0].AgentState)
+	}
+
+	// 5. Even without an intermediate working event, a newer turn or status_ms on reconnect clears stale readDone.
+	_ = ms2
+	inst4 := NewInstance(InstanceOptions{
+		ID:     "local",
+		Client: NewClient(NewUnixTransport("/nonexistent.sock")),
+	})
+	mgr4 := NewManager([]*Instance{inst4})
+	mgr4.SetStatePath(statePath)
+	inst4.mu.Lock()
+	inst4.applyTerminalsLocked(4, []Terminal{{
+		Address:  "t1",
+		State:    "live",
+		Turn:     3,
+		StatusMS: &ms2,
+		Status:   &Status{State: "done", App: "antigravity"},
+	}})
+	inst4.mu.Unlock()
+	sessions, _, _ = mgr4.Snapshot()
+	if sessions[0].AgentState != "done" {
+		t.Fatalf("newer status_ms on reload agent_state = %q, want done", sessions[0].AgentState)
 	}
 }

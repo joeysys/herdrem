@@ -693,4 +693,233 @@ describe('App Core sessions in Spaces view & header create menu', () => {
 
     wrapper.unmount()
   })
+
+  it('shows server-verified quick-approve buttons on blocked Core cards in List view and scopes TodoManager to an opened Core Space', async () => {
+    vi.mocked(ws.send).mockClear()
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const core = useCoreSessionsStore()
+
+    conn.setHello('0.2.0', ['core-sessions', 'core-spaces', 'core-approval', 'files'], 'boot-1')
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [
+        mkCoreSession({
+          session_id: 'core:local:local:t-blk',
+          native_address: 't-blk',
+          space_id: 'sp-hr',
+          space_label: 'Herdrem Space',
+          space_source: 'herdrem',
+          agent_state: 'blocked',
+          turn: 2,
+        }),
+      ],
+      spaces: [
+        { instance_id: 'local', machine_id: 'local', id: 'sp-hr', label: 'Herdrem Space', source: 'herdrem' },
+      ],
+      sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
+    })
+    core.applyContent({
+      type: 'core_session_content',
+      session_id: 'core:local:local:t-blk',
+      text: '1. Allow\n2. Deny\n',
+      how: 'screen',
+      complete: false,
+      why: 'blocked',
+      approval: {
+        prompt_id: 'p-verified-1',
+        turn: 2,
+        kind: 'numbered',
+        options: [
+          { index: 0, label: 'Allow', full: 'Allow', tone: 'yes', action: 'keys' },
+          { index: 1, label: 'Deny', full: 'Deny', tone: 'no', action: 'keys' },
+        ],
+      },
+    })
+    await nextTick()
+
+    const card = wrapper.get('[data-core-session-id="core:local:local:t-blk"]')
+    expect(card.find('.qa-checked').text()).toBe('Verified')
+    const qaBtns = card.findAll('.quick-approve .qa-btn')
+    expect(qaBtns.map((b) => b.text())).toEqual(['Allow', 'Deny'])
+    await qaBtns[0].trigger('click')
+    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'core_session_approve',
+      session_id: 'core:local:local:t-blk',
+      prompt_id: 'p-verified-1',
+      option_index: 0,
+    }))
+
+    // Switch to Spaces, enter the Core Space, and open TodoManager -> auto-scoped to sp-hr!
+    await wrapper.get('[aria-label="Spaces view"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-core-space-id="sp-hr"] .sc-open').trigger('click')
+    await nextTick()
+    await wrapper.get('[aria-label="Manage todos"]').trigger('click')
+    await nextTick()
+    const scopeSelect = wrapper.get('select[aria-label="Workspace scope: filters list, binds new todos"]')
+    expect((scopeSelect.element as HTMLSelectElement).value).toBe('local\u0000sp-hr')
+
+    wrapper.unmount()
+  })
+
+  it('tracks and filters uncommitted Core spaces in Core-only and dual-backend modes', async () => {
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const agents = useAgentsStore()
+    const core = useCoreSessionsStore()
+
+    // 1. Core-only mode with workspace-git-summary enabled
+    conn.setHello('0.2.0', ['core-sessions', 'core-spaces', 'workspace-git-summary'], 'boot-1')
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [
+        mkCoreSession({
+          session_id: 'core:local:local:t-dirty-1',
+          native_address: 't-dirty-1',
+          space_id: 'sp-dirty',
+          space_label: 'Dirty Space',
+          space_source: 'herdrem',
+          cwd: '/srv/dirty',
+          git_state: 'dirty',
+          agent_state: 'idle',
+        }),
+        mkCoreSession({
+          session_id: 'core:local:local:t-dirty-2',
+          native_address: 't-dirty-2',
+          space_id: 'sp-dirty',
+          space_label: 'Dirty Space',
+          space_source: 'herdrem',
+          cwd: '/srv/dirty',
+          git_state: 'clean',
+          agent_state: 'working',
+        }),
+        mkCoreSession({
+          session_id: 'core:local:local:t-clean',
+          native_address: 't-clean',
+          space_id: 'sp-clean',
+          space_label: 'Clean Space',
+          space_source: 'herdrem',
+          cwd: '/srv/clean',
+          git_state: 'clean',
+          agent_state: 'blocked',
+        }),
+      ],
+      spaces: [
+        { instance_id: 'local', machine_id: 'local', id: 'sp-dirty', label: 'Dirty Space', source: 'herdrem' },
+        { instance_id: 'local', machine_id: 'local', id: 'sp-clean', label: 'Clean Space', source: 'herdrem' },
+        { instance_id: 'local', machine_id: 'local', id: 'sp-empty', label: 'Empty Space', source: 'herdrem' },
+      ],
+      sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
+    })
+    await nextTick()
+
+    const uncommittedBtn = wrapper.get('.stat.uncommitted')
+    expect(uncommittedBtn.find('.n').text()).toBe('1')
+    expect(uncommittedBtn.attributes('aria-disabled')).toBeUndefined()
+
+    // Clicking uncommitted filters list to all sessions in the dirty Core space (both t-dirty-1 & t-dirty-2)
+    await uncommittedBtn.trigger('click')
+    await nextTick()
+    expect(agents.statusFilter.has('uncommitted')).toBe(true)
+    const listIds = wrapper.findAll('.agent-list .agent-card').map((el) => el.attributes('data-session-id'))
+    expect(listIds.sort()).toEqual(['core:local:local:t-dirty-1', 'core:local:local:t-dirty-2'])
+
+    // Switching to Spaces shows only Dirty Space (clean and empty spaces hidden)
+    await wrapper.get('[aria-label="Spaces view"]').trigger('click')
+    await nextTick()
+    const spaceIds = wrapper.findAll('[data-core-space-id]').map((el) => el.attributes('data-core-space-id'))
+    expect(spaceIds).toEqual(['sp-dirty'])
+
+    // Union with blocked brings in t-clean (blocked) alongside dirty space
+    await wrapper.get('[aria-label="List view"]').trigger('click')
+    await nextTick()
+    await wrapper.get('.stat.blocked').trigger('click')
+    await nextTick()
+    const unionIds = wrapper.findAll('.agent-list .agent-card').map((el) => el.attributes('data-session-id'))
+    expect(unionIds.sort()).toEqual([
+      'core:local:local:t-clean',
+      'core:local:local:t-dirty-1',
+      'core:local:local:t-dirty-2',
+    ])
+
+    // 2. Dual-backend mode merges TUI + Core dirty space counts
+    conn.setHello('0.2.0', ['agents', 'core-sessions', 'core-spaces', 'workspace-git-summary'], 'boot-1')
+    agents.applyAgentsSnapshot(
+      [
+        { pane_id: '%tui-dirty', kind: 'agent', agent: 'claude', workspace_id: 'w1', host: 'local', status: 'idle', last_active: 1000 },
+        { pane_id: '%tui-clean', kind: 'agent', agent: 'claude', workspace_id: 'w2', host: 'local', status: 'idle', last_active: 900 },
+      ],
+      {
+        rev: 1,
+        hosts: [{ host: 'local', coverage: 'ready' }],
+        workspaces: [
+          { host: 'local', workspace_id: 'w1', state: 'dirty' },
+          { host: 'local', workspace_id: 'w2', state: 'clean' },
+        ],
+      },
+    )
+    await nextTick()
+    expect(wrapper.get('.stat.uncommitted .n').text()).toBe('2')
+
+    wrapper.unmount()
+  })
+
+  it('shows mark-read button covering menu trigger on done Core cards in List and Spaces views', async () => {
+    vi.mocked(ws.send).mockClear()
+    const wrapper = mount(App)
+    const conn = useConnectionStore()
+    const core = useCoreSessionsStore()
+
+    conn.setHello('0.2.0', ['core-sessions', 'core-spaces', 'core-mark-read'], 'boot-1')
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [
+        mkCoreSession({
+          session_id: 'core:local:local:t-done',
+          native_address: 't-done',
+          space_id: 'sp-hr',
+          space_label: 'Herdrem Space',
+          space_source: 'herdrem',
+          agent_state: 'done',
+          raw_status: { state: 'done', app: 'antigravity' },
+        }),
+      ],
+      spaces: [
+        { instance_id: 'local', machine_id: 'local', id: 'sp-hr', label: 'Herdrem Space', source: 'herdrem' },
+      ],
+      sources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
+    })
+    await nextTick()
+
+    // List view: ✓ replaces ⋯ and sends core_session_mark_read without opening terminal
+    const listCard = wrapper.get('[data-core-session-id="core:local:local:t-done"]')
+    expect(listCard.find('.ctx-trigger').exists()).toBe(false)
+    const listMarkBtn = listCard.get('button.mark-read')
+    await listMarkBtn.trigger('click')
+    expect(ws.send).toHaveBeenCalledWith({
+      type: 'core_session_mark_read',
+      session_id: 'core:local:local:t-done',
+    })
+    expect(core.activeSessionId).toBe('')
+
+    // Spaces view: inside the Core Space, ✓ replaces ⋯ and sends core_session_mark_read
+    vi.mocked(ws.send).mockClear()
+    await wrapper.get('[aria-label="Spaces view"]').trigger('click')
+    await nextTick()
+    await wrapper.get('[data-core-space-id="sp-hr"] .sc-open').trigger('click')
+    await nextTick()
+    const spaceCard = wrapper.get('[data-core-session-id="core:local:local:t-done"]')
+    expect(spaceCard.find('.pane-menu').exists()).toBe(false)
+    await spaceCard.get('button.mark-read').trigger('click')
+    expect(ws.send).toHaveBeenCalledWith({
+      type: 'core_session_mark_read',
+      session_id: 'core:local:local:t-done',
+    })
+
+    wrapper.unmount()
+  })
 })

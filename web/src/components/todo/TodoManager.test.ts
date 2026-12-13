@@ -8,6 +8,7 @@ import { nextTick } from 'vue'
 import TodoManager from './TodoManager.vue'
 import TodoPanel from './TodoPanel.vue'
 import { useAgentsStore, useConnectionStore } from '../../stores/connection'
+import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { useTodoStore, addScope, itemScope } from '../../stores/todo'
 import { ws } from '../../api/ws'
 
@@ -321,5 +322,36 @@ describe('TodoManager req-echo UI', () => {
 
     expect((manager.find('textarea[aria-label="New todo"]').element as HTMLTextAreaElement).value).toBe('')
     expect(manager.find('.tm-msg').exists()).toBe(false)
+  })
+
+  it('includes Core Spaces in workspace scope options and groups Core-bound todos instead of Unbound', async () => {
+    const core = useCoreSessionsStore()
+    const todo = useTodoStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [],
+      spaces: [
+        { instance_id: 'local', machine_id: 'local', id: 'sp-core-1', label: 'Core Alpha', source: 'herdrem' },
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    todo.setAll([
+      {
+        id: 't-core',
+        body: 'ship core parity',
+        binding: { host: 'local', workspace_id: 'sp-core-1', workspace_label: 'Core Alpha' },
+        created_at: '2026-12-13T00:00:00Z',
+        updated_at: '2026-12-13T00:00:00Z',
+      },
+    ])
+
+    const wrapper = mount(TodoManager)
+    await nextTick()
+    const select = wrapper.get('select[aria-label="Workspace scope: filters list, binds new todos"]')
+    expect(select.text()).toContain('Core Alpha · local')
+    const sectionHeads = wrapper.findAll('.tm-group h3').map((el) => el.text())
+    expect(sectionHeads.some((t) => t.includes('Core Alpha'))).toBe(true)
+    expect(sectionHeads.some((t) => t.includes('Unbound'))).toBe(false)
+    wrapper.unmount()
   })
 })

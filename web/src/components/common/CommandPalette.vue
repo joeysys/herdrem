@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { bucket, displayAgent, paneTitle, workspaceLabel, spaceKey, spaceRefOfPane, paneSpaceKey } from '../../stores/connection'
-import { coreSessionBucket, coreSessionTitle } from '../../stores/coreSessions'
-import type { CoreSession, Pane, SpaceRef } from '../../api/types'
+import { coreCwdBase, coreSessionAgentName, coreSessionBucket, coreSessionTitle } from '../../stores/coreSessions'
+import { coreSpaceKeyForInfo, coreSpaceKeyForSession } from '../../utils/sessionCard'
+import type { CoreSession, CoreSpaceInfo, Pane, SpaceRef } from '../../api/types'
 
 const props = defineProps<{
   panes: Pane[]
   coreSessions?: CoreSession[]
+  coreSpaces?: CoreSpaceInfo[]
   canCreate?: boolean
+  canCreateCore?: boolean
+  canCreateCoreSpace?: boolean
   canWorktree?: boolean
 }>()
 
@@ -16,7 +20,8 @@ const emit = defineEmits<{
   openPane: [paneId: string]
   openCore: [sessionId: string]
   openSpace: [space: SpaceRef]
-  /** Built-in commands: 'new-workspace', 'new-shell' (pane-create capability) */
+  openCoreSpace: [spaceKey: string]
+  /** Built-in commands: 'new-workspace', 'new-shell', 'new-core-space', 'new-core-session' */
   command: [id: string]
   /** Open the workspace's ⋯ management menu (worktree actions live there) */
   workspaceMenu: [space: SpaceRef]
@@ -92,10 +97,13 @@ const groups = computed<PalGroup[]>(() => {
     })
   }
 
-  if (props.canCreate) {
+  const hasTuiCreate = Boolean(props.canCreate)
+  const hasCoreCreate = Boolean(props.canCreateCore || props.canCreateCoreSpace)
+  const dualCreate = hasTuiCreate && hasCoreCreate
+  if (hasTuiCreate || hasCoreCreate) {
     const cmds: PalItem[] = []
     const addCmd = (id: string, label: string, detail: string) => {
-      if (q && !label.toLowerCase().includes(q)) return
+      if (q && !label.toLowerCase().includes(q) && !detail.toLowerCase().includes(q)) return
       cmds.push({
         key: `cmd:${id}`,
         kind: 'command',
@@ -104,8 +112,16 @@ const groups = computed<PalGroup[]>(() => {
         run: () => emit('command', id),
       })
     }
-    addCmd('new-workspace', 'New space', 'pane_create')
-    addCmd('new-shell', 'New session', 'pane_create')
+    if (hasTuiCreate) {
+      addCmd('new-workspace', dualCreate ? 'New space (TUI)' : 'New space', dualCreate ? 'TUI' : 'pane_create')
+      addCmd('new-shell', dualCreate ? 'New session (TUI)' : 'New session', dualCreate ? 'TUI' : 'pane_create')
+    }
+    if (props.canCreateCoreSpace) {
+      addCmd('new-core-space', dualCreate ? 'New space (Core)' : 'New space', 'Core')
+    }
+    if (props.canCreateCore) {
+      addCmd('new-core-session', dualCreate ? 'New session (Core)' : 'New session', 'Core')
+    }
     push('cmd', 'Commands', cmds)
   }
 
@@ -155,27 +171,92 @@ const groups = computed<PalGroup[]>(() => {
     push(`ws:${ws.key}`, groupTitle, items)
   }
 
-  const coreItems: PalItem[] = []
-  for (const s of props.coreSessions ?? []) {
-    if (statusFilter.value !== 'all' && coreSessionBucket(s) !== statusFilter.value) continue
-    const hay = [
-      coreSessionTitle(s),
-      s.native_address,
-      s.machine_id,
-      s.cwd,
-      s.space_label,
-      s.tab_label,
-    ].map((x) => (x || '').toLowerCase())
-    if (q && !hay.some((x) => x.includes(q))) continue
-    coreItems.push({
-      key: `core:${s.session_id}`,
-      kind: 'pane',
-      label: coreSessionTitle(s),
-      detail: `core · ${coreSessionBucket(s)}`,
-      run: () => emit('openCore', s.session_id),
+  interface CoreSpaceGroup {
+    key: string
+    id: string
+    label: string
+    machineId: string
+    source: 'app' | 'herdrem' | 'dir'
+    sessions: CoreSession[]
+  }
+  const coreGroupMap = new Map<string, CoreSpaceGroup>()
+  for (const sp of props.coreSpaces ?? []) {
+    const key = coreSpaceKeyForInfo(sp)
+    coreGroupMap.set(key, {
+      key,
+      id: sp.id,
+      label: sp.label || sp.id,
+      machineId: sp.machine_id || 'local',
+      source: sp.source === 'herdrem' ? 'herdrem' : 'app',
+      sessions: [],
     })
   }
-  push('core', 'Core sessions', coreItems)
+  for (const s of props.coreSessions ?? []) {
+    const key = coreSpaceKeyForSession(s)
+    let grp = coreGroupMap.get(key)
+    if (!grp) {
+      const isSpace = Boolean(s.space_id || s.space_label)
+      grp = {
+        key,
+        id: s.space_id || '',
+        label: isSpace ? (s.space_label || s.space_id || 'Core Space') : (coreCwdBase(s) || 'Core'),
+        machineId: s.machine_id || 'local',
+        source: !isSpace ? 'dir' : s.space_source === 'herdrem' ? 'herdrem' : 'app',
+        sessions: [],
+      }
+      coreGroupMap.set(key, grp)
+    }
+    grp.sessions.push(s)
+  }
+
+  const coreGroups = [...coreGroupMap.values()]
+  const coreLabelCounts = new Map<string, number>()
+  for (const g of coreGroups) {
+    coreLabelCounts.set(g.label, (coreLabelCounts.get(g.label) || 0) + 1)
+  }
+
+  for (const grp of coreGroups) {
+    const spaceMatch =
+      !q ||
+      grp.label.toLowerCase().includes(q) ||
+      grp.id.toLowerCase().includes(q) ||
+      grp.machineId.toLowerCase().includes(q)
+    const items: PalItem[] = []
+    if (spaceMatch && statusFilter.value === 'all') {
+      const kindDesc = grp.source === 'app' ? 'app space' : grp.source === 'herdrem' ? 'core space' : 'directory'
+      items.push({
+        key: `cws:${grp.key}`,
+        kind: 'workspace',
+        label: grp.label,
+        detail: `${kindDesc} · ${grp.machineId}`,
+        run: () => emit('openCoreSpace', grp.key),
+      })
+    }
+    for (const s of grp.sessions) {
+      if (statusFilter.value !== 'all' && coreSessionBucket(s) !== statusFilter.value) continue
+      const hay = [
+        coreSessionTitle(s),
+        coreSessionAgentName(s),
+        s.native_address,
+        s.machine_id,
+        s.cwd,
+        s.branch,
+        s.space_label,
+        s.tab_label,
+      ].map((x) => (x || '').toLowerCase())
+      if (q && !hay.some((x) => x.includes(q))) continue
+      const agentTag = coreSessionAgentName(s) || 'shell'
+      items.push({
+        key: `core:${s.session_id}`,
+        kind: 'pane',
+        label: coreSessionTitle(s),
+        detail: `${agentTag} · ${coreSessionBucket(s)}`,
+        run: () => emit('openCore', s.session_id),
+      })
+    }
+    const groupTitle = (coreLabelCounts.get(grp.label) || 0) > 1 ? `${grp.label} (${grp.machineId})` : grp.label
+    push(`cws:${grp.key}`, groupTitle, items)
+  }
   return out
 })
 

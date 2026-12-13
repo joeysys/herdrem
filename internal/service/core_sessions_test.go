@@ -630,3 +630,91 @@ func TestCoreSpaces_WSCRUDAndReadOnlyAppGuard(t *testing.T) {
 		t.Fatalf("delete empty space resp = %v, want core_sessions", delOK)
 	}
 }
+
+func TestCoreSessionMarkRead_WS(t *testing.T) {
+	ms := uint64(1700000000000)
+	daemon := startTestCoreDaemon(t, []coreclient.Terminal{
+		{
+			Address:  "t-done",
+			Cwd:      "/srv/a",
+			State:    "live",
+			Turn:     5,
+			StatusMS: &ms,
+			Status:   &coreclient.Status{State: "done", App: "antigravity"},
+		},
+		{
+			Address:  "t-work",
+			Cwd:      "/srv/b",
+			State:    "live",
+			Turn:     2,
+			StatusMS: &ms,
+			Status:   &coreclient.Status{State: "working", App: "devin"},
+		},
+	})
+	cli := coreclient.NewClient(coreclient.NewUnixTransport(daemon.sock))
+	inst := coreclient.NewInstance(coreclient.InstanceOptions{ID: "local", Client: cli})
+	mgr := coreclient.NewManager([]*coreclient.Instance{inst})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions, _, _ := mgr.Snapshot()
+		if len(sessions) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := hub.New(logger)
+	go h.Run(ctx)
+	svc := New(nil, nil, nil, nil, nil, h, logger)
+	svc.SetCoreManager(mgr)
+	_, send := startWSHarness(t, svc)
+
+	workSID := coreclient.EncodeSessionID("local", "local", "t-work")
+	doneSID := coreclient.EncodeSessionID("local", "local", "t-done")
+
+	// Marking a working session read is rejected.
+	errResp := send(map[string]any{
+		"type":       "core_session_mark_read",
+		"session_id": workSID,
+		"req_id":     "mr-work",
+	})
+	if errResp["type"] != "error" || errResp["key"] != "invalid" || errResp["req_id"] != "mr-work" {
+		t.Fatalf("mark-read working resp = %v, want invalid error", errResp)
+	}
+
+	// Marking a done session read flips agent_state to "idle".
+	okResp := send(map[string]any{
+		"type":       "core_session_mark_read",
+		"session_id": doneSID,
+		"req_id":     "mr-done",
+	})
+	if okResp["type"] != "core_sessions" || okResp["req_id"] != "mr-done" {
+		t.Fatalf("mark-read done resp = %v, want core_sessions", okResp)
+	}
+	sessions, _ := okResp["sessions"].([]any)
+	foundIdle := false
+	for _, raw := range sessions {
+		m, _ := raw.(map[string]any)
+		if m["session_id"] == doneSID && m["agent_state"] == "idle" {
+			foundIdle = true
+		}
+	}
+	if !foundIdle {
+		t.Fatalf("expected %s to transition to idle, got sessions=%v", doneSID, sessions)
+	}
+
+	// Re-marking the same already-idle session returns invalid.
+	dupResp := send(map[string]any{
+		"type":       "core_session_mark_read",
+		"session_id": doneSID,
+		"req_id":     "mr-dup",
+	})
+	if dupResp["type"] != "error" || dupResp["key"] != "invalid" {
+		t.Fatalf("duplicate mark-read resp = %v, want invalid error", dupResp)
+	}
+}

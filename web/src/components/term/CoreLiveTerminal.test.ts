@@ -71,7 +71,9 @@ describe('CoreLiveTerminal', () => {
     })
     await waitPaint()
 
-    expect(w.text()).toContain('132×45')
+    // Status bar hides once stream is open; grid metadata remains exposed for verification.
+    expect(w.find('.core-live-status').exists()).toBe(false)
+    expect(w.get('.core-live-wrap').attributes('data-grid')).toBe('132×45')
     expect(w.text()).toContain('Observed live output')
 
     // Typing in observe mode sends ZERO core_attach_input messages.
@@ -206,7 +208,7 @@ describe('CoreLiveTerminal', () => {
       data_b64: bytesToBase64(new TextEncoder().encode('\x1b[?2004h')),
     })
     await waitPaint()
-    expect(w.text()).toContain('bracketed-paste')
+    expect(w.get('.core-live-wrap').attributes('data-bracketed-paste')).toBe('true')
 
     vi.mocked(ws.send).mockClear()
     await firePaste('alpha\nbeta')
@@ -296,7 +298,7 @@ describe('CoreLiveTerminal', () => {
         cols: 107,
         rows: 28,
       })
-      expect(w1.text()).toContain('107×28')
+      expect(w1.get('.core-live-wrap').attributes('data-grid')).toBe('107×28')
 
       // 2. Resumed reconnect preserves Core's returned grid without pushing a browser resize on opened.
       core.applyAttachClosed({
@@ -324,7 +326,7 @@ describe('CoreLiveTerminal', () => {
       })
       await nextTick()
       expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
-      expect(w1.text()).toContain('88×26')
+      expect(w1.get('.core-live-wrap').attributes('data-grid')).toBe('88×26')
       w1.unmount()
 
       // 3. Observe mode keeps initialCols/Rows on open and follows Core's returned grid.
@@ -349,7 +351,7 @@ describe('CoreLiveTerminal', () => {
       })
       await nextTick()
       expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
-      expect(wObs.text()).toContain('70×22')
+      expect(wObs.get('.core-live-wrap').attributes('data-grid')).toBe('70×22')
       wObs.unmount()
     } finally {
       rectSpy.mockRestore()
