@@ -33,6 +33,7 @@ import { useRegisterSW } from 'virtual:pwa-register/vue';
 import { useRelayConnection } from './composables/useRelayConnection';
 import { pushOpenPaneId, useNotify } from './composables/useNotify';
 import { useHaptic } from './composables/useHaptic';
+import { useVisualViewport } from './composables/useVisualViewport';
 import { useHistoryTrap, isStandalone } from './composables/useHistoryTrap';
 import {
   register,
@@ -93,6 +94,7 @@ const coreSessions = useCoreSessionsStore();
 const { boot, switchTo } = useRelayConnection();
 const notify = useNotify();
 const { haptic } = useHaptic();
+useVisualViewport();
 const trap = useHistoryTrap();
 const { toasts, justDonePanes } = notify;
 

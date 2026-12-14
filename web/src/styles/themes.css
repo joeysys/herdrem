@@ -339,7 +339,11 @@
 [data-theme='e-ink'] *,
 [data-theme='e-ink-color'] * { animation: none !important; transition: none !important; }
 [data-theme='e-ink'] .term-scroll,
-[data-theme='e-ink-color'] .term-scroll { background: var(--term-bg); }
+[data-theme='e-ink-color'] .term-scroll,
+[data-theme='e-ink'] .core-live-viewport,
+[data-theme='e-ink-color'] .core-live-viewport,
+[data-theme='e-ink'] .core-reader-wrap,
+[data-theme='e-ink-color'] .core-reader-wrap { background: var(--term-bg); }
 [data-theme='e-ink'] .ansi-stream .has-bg a.term-file-link,
 [data-theme='e-ink-color'] .ansi-stream .has-bg a.term-file-link { color: var(--term-link-fg, var(--blue)); }
 [data-theme='e-ink'] .ansi-stream .has-bg a.term-file-link:hover,

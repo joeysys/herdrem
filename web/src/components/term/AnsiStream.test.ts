@@ -183,4 +183,40 @@ describe('AnsiStream theme font-weight & font-load remeasurement', () => {
       w.unmount()
     }
   })
+
+  it('truncates plain and rounded box separators using the wider box-drawing glyph width (mobile CJK fallback)', async () => {
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).classList?.contains('ansi-stream') ? 362 : 0
+      },
+    })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === 'SPAN' && this.textContent === 'M'.repeat(50)) {
+        return { width: 7.5 * 50, height: 20, top: 0, left: 0, right: 375, bottom: 20, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.tagName === 'SPAN' && this.textContent === '─'.repeat(50)) {
+        return { width: 12.5 * 50, height: 20, top: 0, left: 0, right: 625, bottom: 20, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      return { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+    })
+
+    try {
+      const raw = `${'─'.repeat(48)}\n╭${'─'.repeat(46)}╮\nhello world`
+      const w = mount(AnsiStream, { props: { raw, paddingReserve: 2 }, attachTo: document.body })
+      await nextTick()
+      await nextTick()
+      const lines = w.text().split('\n')
+      // floor((362 - 2) / 12.5) = 28 chars for both plain and rounded box lines; normal text untouched.
+      expect(lines[0]).toBe('─'.repeat(28))
+      expect(lines[1]).toBe(`╭${'─'.repeat(27)}`)
+      expect(lines[2]).toBe('hello world')
+      w.unmount()
+    } finally {
+      rectSpy.mockRestore()
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth)
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth
+    }
+  })
 })

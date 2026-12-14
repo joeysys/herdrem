@@ -86,6 +86,8 @@ const showHistory = ref(false)
 const showTodo = ref(false)
 const showMenu = ref(false)
 const textHasNewOutput = ref(false)
+let textStickBottom = true
+let textScrollResize: ResizeObserver | null = null
 const measuredUnderlayOverlap = ref(false)
 let underlayResizeObserver: ResizeObserver | null = null
 
@@ -172,6 +174,8 @@ function updateUnderlayOverlap() {
 }
 
 function syncUnderlayObserver() {
+  textScrollResize?.disconnect()
+  textScrollResize = null
   underlayResizeObserver?.disconnect()
   if (!term.fullscreen || typeof ResizeObserver === 'undefined') {
     updateUnderlayOverlap()
@@ -432,15 +436,38 @@ watch(viewMode, (mode) => {
 
 // Auto-refresh screen and sync attach availability when turn or status changes.
 watch(
-  () => [session.value?.turn, session.value?.agent_state, session.value?.terminal_state, canAttach.value],
-  ([, , , attachable], prev) => {
-    const wasAttachable = prev?.[3]
+  () => [
+    session.value?.turn,
+    session.value?.agent_state,
+    session.value?.terminal_state,
+    canAttach.value,
+    conn.hasLiveHello,
+    coreStore.hasSnapshot,
+  ] as const,
+  ([, , , attachable, liveHello, hasSnapshot], prev) => {
+    const wasAttachable = prev?.[3] ?? false
+    const hadSnapshot = prev?.[5] ?? false
     if (!attachable && viewMode.value !== 'text') {
-      viewMode.value = 'text'
-    } else if (attachable && !wasAttachable && viewMode.value === 'text' && preferredViewMode.value !== 'text') {
-      viewMode.value = preferredViewMode.value
+      // Only fall back to Text mode when the session genuinely finished or a
+      // live server hello confirmed attach is unavailable — never on a
+      // transient WebSocket disconnect, so CoreLiveTerminal stays mounted and
+      // resumes in-place without flashing Text mode or resizing the PTY.
+      if (isFinished.value || liveHello) {
+        viewMode.value = 'text'
+      }
+    } else if (attachable && (!wasAttachable || (hasSnapshot && !hadSnapshot))) {
+      if (viewMode.value === 'text' && preferredViewMode.value !== 'text') {
+        viewMode.value = preferredViewMode.value
+      } else if (viewMode.value !== 'text') {
+        const st = attachState.value?.status
+        if (st === 'closed' || st === 'error') {
+          liveTermRef.value?.reconnect?.()
+        }
+      }
     }
-    if (session.value) coreStore.requestRead(props.sessionId)
+    if (session.value && liveHello && (viewMode.value === 'text' || isBlocked.value)) {
+      coreStore.requestRead(props.sessionId)
+    }
   },
 )
 
@@ -449,20 +476,39 @@ watch(
 function onTextScroll() {
   const el = scrollEl.value
   if (!el) return
-  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 32) {
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32
+  textStickBottom = atBottom
+  if (atBottom) {
     textHasNewOutput.value = false
   }
 }
 
 function jumpTextToBottom() {
+  textStickBottom = true
   textHasNewOutput.value = false
   const el = scrollEl.value
   if (el) el.scrollTop = el.scrollHeight
 }
 
+function syncTextScrollObserver() {
+  textScrollResize?.disconnect()
+  textScrollResize = null
+  const el = scrollEl.value
+  if (!el || typeof ResizeObserver === 'undefined') return
+  textScrollResize = new ResizeObserver(() => {
+    if (textStickBottom) el.scrollTop = el.scrollHeight
+  })
+  textScrollResize.observe(el)
+}
+
+watch(scrollEl, () => {
+  syncTextScrollObserver()
+})
+
 watch(formattedText, async (nextVal, prevVal) => {
   const el = scrollEl.value
   const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight <= 32
+  textStickBottom = nearBottom
   if (!nearBottom && prevVal && nextVal !== prevVal) {
     textHasNewOutput.value = true
     return
@@ -500,11 +546,11 @@ function onVisibility() {
     stopPoll()
     return
   }
-  if (props.sessionId && session.value && !isFinished.value && conn.status === 'connected') {
-    if (viewMode.value !== 'text') {
+  if (props.sessionId && session.value && !isFinished.value && conn.hasLiveHello) {
+    if (viewMode.value !== 'text' && canAttach.value) {
       const st = attachState.value?.status
       if (st === 'closed' || st === 'error') liveTermRef.value?.reconnect?.()
-    } else {
+    } else if (viewMode.value === 'text') {
       coreStore.requestRead(props.sessionId)
     }
   }
@@ -513,6 +559,7 @@ function onVisibility() {
 
 onMounted(() => {
   syncZoomBinding()
+  syncTextScrollObserver()
   syncUnderlayObserver()
   bindCoreShortcuts()
   document.addEventListener('click', closeMenu)
@@ -529,6 +576,8 @@ onUnmounted(() => {
     zoom.unbind(boundZoomEl)
     boundZoomEl = null
   }
+  textScrollResize?.disconnect()
+  textScrollResize = null
   underlayResizeObserver?.disconnect()
   underlayResizeObserver = null
   document.removeEventListener('click', closeMenu)
@@ -982,7 +1031,6 @@ function pickHistory(cmd: string) {
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  background: var(--bg);
   color: var(--text);
 }
 .core-view.fullscreen {
@@ -990,6 +1038,11 @@ function pickHistory(cmd: string) {
   inset: 0;
   z-index: 60;
   background: var(--term-bg);
+}
+:global(html.vv-active) .core-view.fullscreen {
+  top: var(--vv-top, 0px);
+  bottom: auto;
+  height: var(--vvh, 100dvh);
 }
 .term-head {
   display: flex;
@@ -1195,8 +1248,16 @@ function pickHistory(cmd: string) {
   min-height: 0;
   overflow: auto;
   padding: 14px 16px;
-  background: var(--term-bg, var(--bg));
-  font-size: calc(var(--text-sm) * var(--term-zoom, 1));
+  background:
+    radial-gradient(50% 150% at 50% 0%, #60a5fa0a, var(--term-bg) 70%),
+    var(--term-bg);
+  font-size: calc(12.5px * var(--term-zoom, 1));
+}
+@media (min-width: 900px) {
+  .core-reader-wrap { font-size: calc(14px * var(--term-zoom, 1)); }
+}
+@media (min-width: 1800px) {
+  .core-reader-wrap { font-size: calc(14.5px * var(--term-zoom, 1)); }
 }
 .term-loading { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
 .term-loading .bar {

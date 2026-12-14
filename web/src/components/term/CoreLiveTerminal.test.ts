@@ -362,4 +362,285 @@ describe('CoreLiveTerminal', () => {
       else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
     }
   })
+
+  it('binds --term-zoom immediately, re-measures cols on zoom change, and preserves painted output across reconnect', async () => {
+    vi.useFakeTimers()
+    const core = useCoreSessionsStore()
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 400 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 500 })
+
+    const zeroRect = { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0, toJSON: () => ({}) }
+    let curCharW = 8
+    let curLineH = 20
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.className === 'ansi-stream') {
+          return { ...zeroRect, width: curCharW * 40, height: curLineH } as DOMRect
+        }
+        return zeroRect as DOMRect
+      })
+    const origGcs = window.getComputedStyle.bind(window)
+    const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation(
+      (el: Element) =>
+        new Proxy(origGcs(el), {
+          get(target, prop) {
+            if (prop === 'paddingLeft' || prop === 'paddingRight') return '14px'
+            if (prop === 'paddingTop' || prop === 'paddingBottom') return '10px'
+            return Reflect.get(target, prop)
+          },
+        }),
+    )
+
+    try {
+      const w = mount(CoreLiveTerminal, {
+        props: { sessionId: 'core:local:local:t-zoom', mode: 'interactive', zoom: 1.25 },
+      })
+      // --term-zoom is applied directly on .core-live-viewport from frame 1.
+      expect(w.get('.core-live-viewport').attributes('style')).toContain('--term-zoom: 1.250')
+      const openReq = vi.mocked(ws.send).mock.calls[0][0] as { cols: number; rows: number; req_id: string }
+      // floor((400 - 28) / 8) = 46, floor((500 - 20) / 20) = 24
+      expect(openReq.cols).toBe(46)
+      expect(openReq.rows).toBe(24)
+
+      core.applyAttachOpened({
+        type: 'core_attach_opened',
+        attach_id: 'att-zoom',
+        session_id: 'core:local:local:t-zoom',
+        mode: 'interactive',
+        cols: 46,
+        rows: 24,
+        resize_notifications: false,
+        automatic_input: true,
+        req_id: openReq.req_id,
+      })
+      core.applyAttachData({
+        type: 'core_attach_data',
+        attach_id: 'att-zoom',
+        session_id: 'core:local:local:t-zoom',
+        data_b64: bytesToBase64(new TextEncoder().encode('Stable screen text')),
+      })
+      vi.advanceTimersByTime(100)
+      await nextTick()
+      expect(w.text()).toContain('Stable screen text')
+
+      // Zoom out -> smaller glyphs -> re-measures wider cols and sends core_attach_resize.
+      curCharW = 6
+      curLineH = 15
+      vi.mocked(ws.send).mockClear()
+      await w.setProps({ zoom: 0.75 })
+      await nextTick()
+      vi.advanceTimersByTime(160)
+      await nextTick()
+      // floor((400 - 28) / 6) = 62, floor((500 - 20) / 15) = 32
+      expect(ws.send).toHaveBeenCalledWith({
+        type: 'core_attach_resize',
+        attach_id: 'att-zoom',
+        cols: 62,
+        rows: 32,
+      })
+      expect(w.get('.core-live-wrap').attributes('data-grid')).toBe('62×32')
+
+      // Stream drop + reconnect preserves painted screen across opening and opened (no blank flash).
+      core.applyAttachClosed({
+        type: 'core_attach_closed',
+        attach_id: 'att-zoom',
+        session_id: 'core:local:local:t-zoom',
+        reason: 'disconnected',
+      })
+      await nextTick()
+      vi.mocked(ws.send).mockClear()
+      await w.find('.live-reconnect-btn').trigger('click')
+      await nextTick()
+      expect(w.text()).toContain('Stable screen text')
+
+      const reopenReq = vi.mocked(ws.send).mock.calls[0][0] as { req_id: string; resumed?: boolean }
+      expect(reopenReq.resumed).toBe(true)
+      core.applyAttachOpened({
+        type: 'core_attach_opened',
+        attach_id: 'att-zoom-2',
+        session_id: 'core:local:local:t-zoom',
+        mode: 'interactive',
+        cols: 62,
+        rows: 32,
+        resize_notifications: false,
+        automatic_input: true,
+        req_id: reopenReq.req_id,
+      })
+      await nextTick()
+      expect(w.text()).toContain('Stable screen text')
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+      rectSpy.mockRestore()
+      gcsSpy.mockRestore()
+      if (origW) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origW)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth
+      if (origH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origH)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+    }
+  })
+
+  it('ignores virtual keyboard height-only resizes on touch devices and buffers DEC 2026 redraws + initial width-change settle', async () => {
+    vi.useFakeTimers()
+    const core = useCoreSessionsStore()
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    const origMatchMedia = window.matchMedia
+    const origRO = globalThis.ResizeObserver
+
+    let mockW = 400
+    let mockH = 600
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => mockW })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => mockH })
+
+    // Simulate mobile touch device (pointer: coarse, hover: none).
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query.includes('pointer: coarse') || query.includes('hover: none'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    })) as unknown as typeof window.matchMedia
+
+    const roCallbacks: Array<() => void> = []
+    class FakeResizeObserver {
+      cb: () => void
+      constructor(cb: () => void) {
+        this.cb = cb
+        roCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver
+
+    const zeroRect = { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0, toJSON: () => ({}) }
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.className === 'ansi-stream') {
+          return { ...zeroRect, width: 320, height: 20 } as DOMRect
+        }
+        return zeroRect as DOMRect
+      })
+    const origGcs = window.getComputedStyle.bind(window)
+    const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation(
+      (el: Element) =>
+        new Proxy(origGcs(el), {
+          get(target, prop) {
+            if (prop === 'paddingLeft' || prop === 'paddingRight') return '14px'
+            if (prop === 'paddingTop' || prop === 'paddingBottom') return '10px'
+            return Reflect.get(target, prop)
+          },
+        }),
+    )
+
+    try {
+      // Opening a 160-col desktop session on a 400px phone (46x29):
+      const w = mount(CoreLiveTerminal, {
+        props: { sessionId: 'core:local:local:t-mob', mode: 'interactive', initialCols: 160, initialRows: 44 },
+      })
+      const openReq = vi.mocked(ws.send).mock.calls[0][0] as { cols: number; rows: number; req_id: string }
+      expect(openReq.cols).toBe(46)
+      expect(openReq.rows).toBe(29)
+
+      // Sibling TermInput fit() tweaks height slightly before opened arrives -> must NOT fire a 2nd resize on touch.
+      mockH = 580
+      vi.mocked(ws.send).mockClear()
+      core.applyAttachOpened({
+        type: 'core_attach_opened',
+        attach_id: 'att-mob',
+        session_id: 'core:local:local:t-mob',
+        mode: 'interactive',
+        cols: 46,
+        rows: 29,
+        resize_notifications: false,
+        automatic_input: true,
+        req_id: openReq.req_id,
+      })
+      await nextTick()
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
+      // Keeps loading skeleton instead of flashing "(Waiting for terminal paint…)" before DATA.
+      expect(w.find('.term-loading').exists()).toBe(true)
+
+      // 1. Core immediately pushes VT-reflow snapshot (unpaired ?2026l); held briefly (90ms settle)
+      //    so TUI's SIGWINCH ?2026h..l redraw replaces it cleanly in ONE paint.
+      core.applyAttachData({
+        type: 'core_attach_data',
+        attach_id: 'att-mob',
+        session_id: 'core:local:local:t-mob',
+        data_b64: bytesToBase64(new TextEncoder().encode('\x18\x1b[?2026lReflowed 160->46 snapshot')),
+      })
+      vi.advanceTimersByTime(30)
+      await nextTick()
+      expect(w.find('.term-loading').exists()).toBe(true)
+
+      // 2. TUI sends SIGWINCH redraw wrapped in DEC 2026 (?2026h ... clear ... partial ... ?2026l).
+      core.applyAttachData({
+        type: 'core_attach_data',
+        attach_id: 'att-mob',
+        session_id: 'core:local:local:t-mob',
+        data_b64: bytesToBase64(new TextEncoder().encode('\x1b[?2026h\x1b[2J\x1b[1;1HHalf-drawn')),
+      })
+      vi.advanceTimersByTime(40)
+      await nextTick()
+      // Still holding mid-sync frame — never paints half-drawn state.
+      expect(w.text()).not.toContain('Half-drawn')
+
+      core.applyAttachData({
+        type: 'core_attach_data',
+        attach_id: 'att-mob',
+        session_id: 'core:local:local:t-mob',
+        data_b64: bytesToBase64(new TextEncoder().encode(' complete 46-col UI\x1b[?2026l')),
+      })
+      vi.advanceTimersByTime(20)
+      await nextTick()
+      expect(w.text()).toContain('Half-drawn complete 46-col UI')
+
+      // 3. Opening and closing virtual keyboard shrinks & restores height only -> ZERO core_attach_resize!
+      vi.mocked(ws.send).mockClear()
+      mockH = 280
+      roCallbacks.forEach((cb) => cb())
+      vi.advanceTimersByTime(250)
+      await nextTick()
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
+
+      mockH = 600
+      roCallbacks.forEach((cb) => cb())
+      vi.advanceTimersByTime(250)
+      await nextTick()
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
+
+      // 4. Phone rotation changes width -> DOES send a single core_attach_resize.
+      mockW = 720
+      mockH = 340
+      roCallbacks.forEach((cb) => cb())
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(ws.send).toHaveBeenCalledWith({
+        type: 'core_attach_resize',
+        attach_id: 'att-mob',
+        cols: 86,
+        rows: 16,
+      })
+
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+      rectSpy.mockRestore()
+      gcsSpy.mockRestore()
+      window.matchMedia = origMatchMedia
+      globalThis.ResizeObserver = origRO
+      if (origW) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origW)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth
+      if (origH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origH)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+    }
+  })
 })

@@ -95,6 +95,9 @@ defineExpose({ focus: () => { inputEl.value?.focus(); inputEl.value?.select() } 
 }
 .q::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .q::placeholder { color: var(--faint); }
+@media (pointer: coarse) {
+  .q { font-size: 16px; }
+}
 .note { color: var(--orange); font-size: var(--text-xs); cursor: help; }
 .count {
   min-width: 3.5em;

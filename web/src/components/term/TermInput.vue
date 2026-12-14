@@ -832,6 +832,9 @@ const showForceSend = computed(() =>
   background: var(--term-input-bg);
   padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
 }
+:global(html.vv-active) .term-input {
+  padding-bottom: 8px;
+}
 
 /* Above the input row, over the terminal output — never in the layout flow. */
 .suggest-float {
@@ -988,6 +991,9 @@ const showForceSend = computed(() =>
   overflow-wrap: anywhere;
 }
 .cmd::placeholder { color: var(--faint); }
+@media (pointer: coarse) {
+  .cmd { font-size: 16px; }
+}
 .send-btn {
   font-family: var(--font-mono);
   font-size: var(--text-xs);

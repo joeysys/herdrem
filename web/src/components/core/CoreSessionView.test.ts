@@ -759,4 +759,111 @@ describe('CoreSessionView', () => {
       vi.useRealTimers()
     }
   })
+
+  it('keeps CoreLiveTerminal mounted across transient WS disconnect and resumes in-place without flashing Text mode or blanking', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('0.2.0', ['core-sessions', 'core-attach'])
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ capabilities: { read: true, send: true, keys: true, attach: true, files: false, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+
+    const w = mount(CoreSessionView, { props: { sessionId: 'core:local:local:t1' } })
+    await nextTick()
+    // Switch to Live interactive mode.
+    vi.mocked(ws.send).mockClear()
+    await w.findAll('.mode-btn')[1].trigger('click')
+    await nextTick()
+    const open1 = vi.mocked(ws.send).mock.calls
+      .map((c) => c[0] as { type: string; req_id?: string })
+      .find((m) => m.type === 'core_attach_open')!
+    core.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-live-1',
+      session_id: 'core:local:local:t1',
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: open1.req_id,
+    })
+    core.applyAttachData({
+      type: 'core_attach_data',
+      attach_id: 'att-live-1',
+      session_id: 'core:local:local:t1',
+      data_b64: btoa('Live painted output before drop'),
+    })
+    await waitPaint()
+    expect(w.find('.core-live-wrap').exists()).toBe(true)
+    expect(w.text()).toContain('Live painted output before drop')
+
+    // Simulate transient WebSocket disconnect (features cleared, hasLiveHello=false, attach marked closed).
+    vi.mocked(ws.send).mockClear()
+    conn.features = []
+    conn.hasLiveHello = false
+    core.noteDisconnect()
+    await nextTick()
+
+    // Must stay mounted in Live mode — NEVER fall back to Text mode or clear painted text.
+    expect(w.find('.core-live-wrap').exists()).toBe(true)
+    expect(w.find('.core-reader-wrap').exists()).toBe(false)
+    expect(w.text()).toContain('Live painted output before drop')
+    expect(ws.send).not.toHaveBeenCalled()
+
+    // Reconnect hello arrives -> auto-resumes in-place with resumed: true and zero blanking.
+    conn.setHello('0.2.0', ['core-sessions', 'core-attach'])
+    await nextTick()
+    const openCalls = vi.mocked(ws.send).mock.calls
+      .map((c) => c[0] as { type: string; resumed?: boolean; req_id?: string })
+      .filter((m) => m.type === 'core_attach_open')
+    expect(openCalls).toHaveLength(1)
+    expect(openCalls[0].resumed).toBe(true)
+    expect(w.text()).toContain('Live painted output before drop')
+
+    // core_attach_opened preserves last painted screen until DATA arrives and sends no extra resize.
+    vi.mocked(ws.send).mockClear()
+    core.applyAttachOpened({
+      type: 'core_attach_opened',
+      attach_id: 'att-live-2',
+      session_id: 'core:local:local:t1',
+      mode: 'interactive',
+      cols: 80,
+      rows: 24,
+      resize_notifications: false,
+      automatic_input: true,
+      req_id: openCalls[0].req_id,
+    })
+    await nextTick()
+    expect(w.text()).toContain('Live painted output before drop')
+    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_resize' }))
+
+    // Snapshot arriving afterwards does NOT trigger a duplicate reconnect.
+    core.applySnapshot({
+      type: 'core_sessions',
+      sessions: [mkSession({ capabilities: { read: true, send: true, keys: true, attach: true, files: false, git: false } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await nextTick()
+    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'core_attach_open' }))
+
+    // Fresh DATA replaces painted output seamlessly.
+    core.applyAttachData({
+      type: 'core_attach_data',
+      attach_id: 'att-live-2',
+      session_id: 'core:local:local:t1',
+      data_b64: btoa('Refreshed after reconnect'),
+    })
+    await waitPaint()
+    expect(w.text()).toContain('Refreshed after reconnect')
+
+    // If a subsequent live hello removes core-attach, fall back cleanly to Text mode.
+    conn.setHello('0.2.0', ['core-sessions'])
+    await nextTick()
+    expect(w.find('.core-reader-wrap').exists()).toBe(true)
+    expect(w.find('.core-live-wrap').exists()).toBe(false)
+    w.unmount()
+  })
 })

@@ -99,13 +99,26 @@ body {
 }
 
 #app { height: 100%; }
+html.vv-active #app {
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--vvh, 100dvh);
+  overflow: hidden;
+}
 
 /* Layered ambient background: soft top glow + fine engineering grid.
-   Evokes an ops console / CRT without aurora blobs. */
+   Evokes an ops console / CRT without aurora blobs.
+   Height is pinned to --bg-h on touch devices so opening the virtual keyboard
+   does not rescale or recenter background images (e.g. modern theme nebula). */
 body::before {
   content: '';
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--bg-h, 100%);
   z-index: -2;
   background:
     var(--bg-image),
@@ -119,7 +132,10 @@ body::before {
 body::after {
   content: '';
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--bg-h, 100%);
   z-index: -1;
   pointer-events: none;
   background-image:
@@ -127,6 +143,10 @@ body::after {
     linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
   background-size: 32px 32px;
   mask-image: radial-gradient(ellipse 90% 70% at 50% 18%, #000 30%, transparent 100%);
+}
+html.vv-active body::before,
+html.vv-active body::after {
+  top: var(--vv-top, 0px);
 }
 
 a { color: var(--blue); }

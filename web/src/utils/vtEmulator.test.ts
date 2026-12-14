@@ -217,4 +217,36 @@ describe('VtEmulator', () => {
     const emoji = new KeyboardEvent('keydown', { key: '😀' })
     expect(new TextDecoder().decode(encodeKeyboardEventToVt(emoji, false)!)).toBe('😀')
   })
+
+  it('tracks DEC 2026 synchronized output (?2026h / ?2026l) and clears on CAN/reset', () => {
+    const vt = new VtEmulator(40, 5)
+    expect(vt.syncOutput).toBe(false)
+    expect(vt.syncFrameSeq).toBe(0)
+
+    // Unpaired ?2026l (e.g. Core initial paint header) does not bump syncFrameSeq.
+    vt.writeText('\x1b[?2026lhello')
+    expect(vt.syncOutput).toBe(false)
+    expect(vt.syncFrameSeq).toBe(0)
+
+    // ?2026h enters sync mode; ?2026l completes a frame and increments syncFrameSeq.
+    vt.writeText('\x1b[?2026h\x1b[2J\x1b[1;1Hpartial')
+    expect(vt.syncOutput).toBe(true)
+    expect(vt.syncFrameSeq).toBe(0)
+
+    vt.writeText(' done\x1b[?2026l')
+    expect(vt.syncOutput).toBe(false)
+    expect(vt.syncFrameSeq).toBe(1)
+    expect(vt.visiblePlainText().split('\n')[0]).toBe('partial done')
+
+    // CAN (0x18) aborts an open sync frame cleanly without hanging.
+    vt.writeText('\x1b[?2026hmid-frame\x18recovered')
+    expect(vt.syncOutput).toBe(false)
+    expect(vt.syncFrameSeq).toBe(1)
+
+    // reset() clears both syncOutput and syncFrameSeq.
+    vt.writeText('\x1b[?2026h')
+    vt.reset()
+    expect(vt.syncOutput).toBe(false)
+    expect(vt.syncFrameSeq).toBe(0)
+  })
 })

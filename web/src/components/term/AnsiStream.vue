@@ -10,14 +10,21 @@ import { applyHighlights, clearHighlights, setActiveGroup } from '../../utils/do
 // many there are (capped at domHighlight's MAX_HITS) and setActiveHit() moves the emphasis.
 // `zoom` only signals a font-size change, so the character width (used to fit
 // separator lines to the screen) is measured again.
-const props = defineProps<{
-  raw: string
-  validPaths?: string[]
-  highlight?: string
-  zoom?: number
-  fullscreen?: boolean
-  underlayOverlap?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    raw: string
+    validPaths?: string[]
+    highlight?: string
+    zoom?: number
+    fullscreen?: boolean
+    underlayOverlap?: boolean
+    /** Pixels reserved inside containerWidth when computing separator maxChars (default 30 for TermView). */
+    paddingReserve?: number
+  }>(),
+  {
+    paddingReserve: 30,
+  },
+)
 const emit = defineEmits<{
   openFile: [payload: { path: string; line: number | null }]
   hits: [count: number]
@@ -39,11 +46,17 @@ function measureCharWidth() {
     span.style.fontWeight = cs.fontWeight
     span.style.visibility = 'hidden'
     span.style.position = 'absolute'
+    span.style.whiteSpace = 'pre'
     span.textContent = 'M'.repeat(50)
     el.value.appendChild(span)
-    const rect = span.getBoundingClientRect()
-    charWidth.value = rect.width / 50
+    const mWidth = span.getBoundingClientRect().width / 50
+    // Box-drawing rules (U+2500 '─') are East-Asian Ambiguous and fall back to
+    // fullwidth CJK glyphs on many Chinese mobile devices. Measure '─' too so
+    // separator truncation fits the actual rendered width without horizontal overflow.
+    span.textContent = '─'.repeat(50)
+    const sepWidth = span.getBoundingClientRect().width / 50
     el.value.removeChild(span)
+    charWidth.value = Math.max(mWidth, sepWidth)
   } catch { /* noop in test env */ }
 }
 
@@ -94,8 +107,7 @@ watch(resolvedTheme, () => { measureCharWidth() }, { flush: 'post' })
 
 const maxChars = computed(() => {
   if (charWidth.value === 0 || containerWidth.value === 0) return 9999
-  // Account for padding (14px left + 16px right from term-scroll)
-  return Math.floor((containerWidth.value - 30) / charWidth.value)
+  return Math.floor((containerWidth.value - props.paddingReserve) / charWidth.value)
 })
 
 const truncatedRaw = computed(() => {

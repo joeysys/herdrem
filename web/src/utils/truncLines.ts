@@ -14,9 +14,11 @@ const LINE_CHARS = new Set([
   '¯', '‾', '▔', '─',
 ])
 
-// Corner/junction characters that can appear at the start of separator lines
+// Corner/junction characters that can appear at the start/end of separator lines
 const CORNER_CHARS = new Set([
   '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼',
+  '╭', '╮', '╰', '╯',
+  '┏', '┓', '┗', '┛', '┣', '┫', '┳', '┻', '╋',
   '╔', '╗', '╚', '╝', '╠', '╣', '╦', '╩', '╬',
   '╓', '╖', '╙', '╜', '╟', '╢', '╤', '╧', '╫',
 ])

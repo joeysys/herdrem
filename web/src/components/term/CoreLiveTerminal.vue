@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import AnsiStream from './AnsiStream.vue'
 import { useCoreSessionsStore } from '../../stores/coreSessions'
 import { EINK_TERM_PAINT_MS, useTheme } from '../../composables/useTheme'
+import { hasSoftKeyboard } from '../../utils/softKeyboard'
 import {
   VtEmulator,
   base64ToBytes,
@@ -55,16 +56,22 @@ const wrapEl = ref<HTMLElement | null>(null)
 const ansiRef = ref<InstanceType<typeof AnsiStream> | null>(null)
 const focused = ref(false)
 const renderedSgr = ref('')
+const hasPainted = ref(false)
 const hasNewOutput = ref(false)
 const gridCols = ref(props.initialCols || 80)
 const gridRows = ref(props.initialRows || 24)
 const bracketedPaste = ref(false)
 const appCursorKeys = ref(false)
 
+const SYNC_OUTPUT_TIMEOUT_MS = 150
+const INITIAL_RESIZE_SETTLE_MS = 90
+
 let emulator = new VtEmulator(gridCols.value, gridRows.value)
 let unsubEvents: (() => void) | null = null
 let paintTimer: ReturnType<typeof setTimeout> | null = null
 let paintFrame: number | null = null
+let syncFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let initialSettleTimer: ReturnType<typeof setTimeout> | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let resizeObserver: ResizeObserver | null = null
 let activeOpenedSessionId = ''
@@ -72,6 +79,11 @@ let charWidth = 8
 let lineHeight = 19
 let lastWrapWidth = 0
 let lastWrapHeight = 0
+let lastWindowHeight = 0
+let stableTouchWidth = 0
+let stableTouchHeight = 0
+let stickBottom = true
+let unmounted = false
 
 const attachState = computed(() => coreStore.getAttach(props.sessionId))
 const isOpen = computed(() => attachState.value?.status === 'open')
@@ -84,12 +96,15 @@ const showStatusBar = computed(() => {
 function onViewportScroll() {
   const el = viewportEl.value
   if (!el) return
-  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 32) {
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32
+  stickBottom = atBottom
+  if (atBottom) {
     hasNewOutput.value = false
   }
 }
 
 function jumpToBottom() {
+  stickBottom = true
   hasNewOutput.value = false
   const el = viewportEl.value
   if (el) el.scrollTop = el.scrollHeight
@@ -105,7 +120,23 @@ function publishScreen() {
   })
 }
 
+function clearSyncFallbackTimer() {
+  if (syncFallbackTimer) {
+    clearTimeout(syncFallbackTimer)
+    syncFallbackTimer = null
+  }
+}
+
+function clearInitialSettleTimer() {
+  if (initialSettleTimer) {
+    clearTimeout(initialSettleTimer)
+    initialSettleTimer = null
+  }
+}
+
 function flushPaint() {
+  clearSyncFallbackTimer()
+  clearInitialSettleTimer()
   if (paintTimer) {
     clearTimeout(paintTimer)
     paintTimer = null
@@ -118,6 +149,7 @@ function flushPaint() {
   // the bottom so reading scrollback isn't yanked away by incoming output.
   const el = viewportEl.value
   const stick = el ? el.scrollHeight - el.scrollTop - el.clientHeight <= 32 : true
+  stickBottom = stick
   const prevSgr = renderedSgr.value
   const nextSgr = emulator.renderSgrText({
     includeScrollback: !emulator.altScreen,
@@ -125,6 +157,7 @@ function flushPaint() {
     showCursor: isInteractive.value && focused.value,
   })
   renderedSgr.value = nextSgr
+  hasPainted.value = true
   gridCols.value = emulator.cols
   gridRows.value = emulator.rows
   bracketedPaste.value = emulator.bracketedPaste
@@ -156,6 +189,14 @@ function schedulePaint() {
   })
 }
 
+function scheduleSyncFallbackPaint() {
+  if (syncFallbackTimer) return
+  syncFallbackTimer = setTimeout(() => {
+    syncFallbackTimer = null
+    flushPaint()
+  }, SYNC_OUTPUT_TIMEOUT_MS)
+}
+
 function measureCellMetrics(): { cols: number; rows: number } | null {
   const el = viewportEl.value
   if (!el || typeof getComputedStyle === 'undefined') return null
@@ -182,14 +223,24 @@ function measureCellMetrics(): { cols: number; rows: number } | null {
   }
   const cs = getComputedStyle(el)
   const px = (value: string) => Number.parseFloat(value) || 0
+  let effectiveHeight = h
+  if (hasSoftKeyboard()) {
+    if (stableTouchWidth === 0 || Math.abs(w - stableTouchWidth) > 2) {
+      stableTouchWidth = w
+      stableTouchHeight = h
+    } else if (h > stableTouchHeight) {
+      stableTouchHeight = h
+    }
+    effectiveHeight = stableTouchHeight
+  }
   const contentWidth = w - px(cs.paddingLeft) - px(cs.paddingRight)
-  const contentHeight = h - px(cs.paddingTop) - px(cs.paddingBottom)
+  const contentHeight = effectiveHeight - px(cs.paddingTop) - px(cs.paddingBottom)
   const cols = Math.max(20, Math.min(300, Math.floor(contentWidth / Math.max(4, charWidth))))
   const rows = Math.max(8, Math.min(120, Math.floor(contentHeight / Math.max(10, lineHeight))))
   return { cols, rows }
 }
 
-function startAttach(resumed = false) {
+function startAttach(resumed = false, preserveScreen = false) {
   stopAttach()
   const sid = props.sessionId
   if (!sid) return
@@ -198,16 +249,37 @@ function startAttach(resumed = false) {
     lastWrapWidth = wrap.clientWidth
     lastWrapHeight = wrap.clientHeight
   }
+  const openViewportWidth = viewportEl.value?.clientWidth ?? 0
+  const openWindowHeight = typeof window !== 'undefined' ? window.innerHeight : 0
+  lastWindowHeight = openWindowHeight
 
   const measured = isInteractive.value ? measureCellMetrics() : null
   const cols = measured?.cols || props.initialCols || 80
   const rows = measured?.rows || props.initialRows || 24
+  const keepPainted = preserveScreen && renderedSgr.value !== ''
+  let hasReceivedData = !keepPainted
+  // When a fresh interactive attach changes width (e.g. a 160-col desktop
+  // session opened on a narrow phone), Core pushes an immediate VT-reflow
+  // snapshot and the TUI app redraws on SIGWINCH ~50-90ms later. Coalesce the
+  // first paint briefly so the user sees one clean layout instead of watching
+  // the temporary reflow snap into the real redraw.
+  let initialResizeSettlePending =
+    isInteractive.value &&
+    !resumed &&
+    !keepPainted &&
+    Boolean(props.initialCols) &&
+    cols !== props.initialCols
+
   emulator = new VtEmulator(cols, rows)
   gridCols.value = cols
   gridRows.value = rows
   bracketedPaste.value = false
-  renderedSgr.value = ''
-  hasNewOutput.value = false
+  if (!keepPainted) {
+    renderedSgr.value = ''
+    hasPainted.value = false
+    hasNewOutput.value = false
+    stickBottom = true
+  }
 
   unsubEvents = coreStore.onAttachEvent(sid, (ev) => {
     if (ev.kind === 'opened') {
@@ -215,13 +287,27 @@ function startAttach(resumed = false) {
       emulator.resize(ev.msg.cols || cols, ev.msg.rows || rows)
       if (isInteractive.value && !resumed) {
         const current = measureCellMetrics()
-        if (current && (current.cols !== emulator.cols || current.rows !== emulator.rows)) {
+        const elW = viewportEl.value?.clientWidth ?? 0
+        const winH = typeof window !== 'undefined' ? window.innerHeight : 0
+        const colsChanged = Boolean(current && current.cols !== emulator.cols)
+        const rowsChanged = Boolean(current && current.rows !== emulator.rows)
+        // Avoid sending a spurious height-only SIGWINCH right after mount when
+        // sibling composer fit() (or a mobile soft keyboard) adjusted height
+        // without changing viewport width or desktop window height.
+        const realHeightChange =
+          rowsChanged &&
+          !hasSoftKeyboard() &&
+          (ev.msg.rows !== rows || winH !== openWindowHeight || elW !== openViewportWidth)
+        if (current && (colsChanged || realHeightChange)) {
           emulator.resize(current.cols, current.rows)
           coreStore.resizeAttach(sid, current.cols, current.rows)
         }
       }
       if (isInteractive.value && focused.value) coreStore.focusAttach(sid, true)
-      flushPaint()
+      gridCols.value = emulator.cols
+      gridRows.value = emulator.rows
+      bracketedPaste.value = emulator.bracketedPaste
+      appCursorKeys.value = emulator.appCursorKeys
       return
     }
     if (ev.kind === 'resize') {
@@ -233,13 +319,41 @@ function startAttach(resumed = false) {
       return
     }
     if (ev.kind === 'data') {
+      hasReceivedData = true
       const bytes = base64ToBytes(ev.msg.data_b64)
+      const prevSyncSeq = emulator.syncFrameSeq
       emulator.writeBytes(bytes)
-      schedulePaint()
+      if (emulator.syncOutput) {
+        // Program is mid-frame inside DEC 2026 (?2026h..l): hold painting
+        // until ?2026l arrives (capped by SYNC_OUTPUT_TIMEOUT_MS).
+        initialResizeSettlePending = false
+        clearInitialSettleTimer()
+        scheduleSyncFallbackPaint()
+      } else if (emulator.syncFrameSeq !== prevSyncSeq) {
+        // A complete ?2026h..l synchronized frame just finished (in one chunk
+        // or across multiple chunks) — paint promptly.
+        initialResizeSettlePending = false
+        clearInitialSettleTimer()
+        clearSyncFallbackTimer()
+        schedulePaint()
+      } else if (initialResizeSettlePending) {
+        if (!initialSettleTimer) {
+          initialSettleTimer = setTimeout(() => {
+            initialSettleTimer = null
+            initialResizeSettlePending = false
+            flushPaint()
+          }, INITIAL_RESIZE_SETTLE_MS)
+        }
+      } else {
+        clearSyncFallbackTimer()
+        schedulePaint()
+      }
       return
     }
     if (ev.kind === 'closed') {
-      flushPaint()
+      if (hasReceivedData) {
+        flushPaint()
+      }
       emit('closed', { reason: ev.msg.reason, exitCode: ev.msg.exit_code })
     }
   })
@@ -249,6 +363,8 @@ function startAttach(resumed = false) {
 }
 
 function stopAttach() {
+  clearSyncFallbackTimer()
+  clearInitialSettleTimer()
   if (paintTimer) {
     clearTimeout(paintTimer)
     paintTimer = null
@@ -271,7 +387,7 @@ function stopAttach() {
   }
 }
 
-function handleInteractiveResize() {
+function handleInteractiveResize(allowHeightOnly = false) {
   if (!isInteractive.value || !isOpen.value) return
   if (resizeTimer) clearTimeout(resizeTimer)
   resizeTimer = setTimeout(() => {
@@ -279,11 +395,12 @@ function handleInteractiveResize() {
     if (!isInteractive.value || !isOpen.value) return
     const m = measureCellMetrics()
     if (!m) return
-    if (m.cols !== emulator.cols || m.rows !== emulator.rows) {
-      emulator.resize(m.cols, m.rows)
-      coreStore.resizeAttach(props.sessionId, m.cols, m.rows)
-      flushPaint()
-    }
+    const colsChanged = m.cols !== emulator.cols
+    const rowsChanged = m.rows !== emulator.rows
+    if (!colsChanged && (!rowsChanged || !allowHeightOnly)) return
+    emulator.resize(m.cols, m.rows)
+    coreStore.resizeAttach(props.sessionId, m.cols, m.rows)
+    flushPaint()
   }, 150)
 }
 
@@ -330,8 +447,9 @@ function sendKeyName(key: string): boolean {
 
 function reconnect() {
   // Interactive reconnects pass resumed=true so we don't clobber desktop App's
-  // grid size until the user interacts here.
-  startAttach(isInteractive.value)
+  // grid size until the user interacts here. Keep the last painted screen
+  // visible across reconnect so there is no blank flash while re-attaching.
+  startAttach(isInteractive.value, Boolean(renderedSgr.value))
 }
 
 function focusTerminal() {
@@ -355,6 +473,26 @@ watch(
   },
 )
 
+watch(
+  () => props.zoom,
+  () => {
+    void nextTick(() => handleInteractiveResize(true))
+  },
+)
+
+watch(
+  () => props.fullscreen,
+  () => {
+    stableTouchWidth = 0
+    stableTouchHeight = 0
+    void nextTick(() => handleInteractiveResize(true))
+  },
+)
+
+const onFontReady = () => {
+  if (!unmounted) handleInteractiveResize(false)
+}
+
 onMounted(() => {
   if (typeof ResizeObserver !== 'undefined' && wrapEl.value) {
     // Observe the wrapper, not the viewport: the internal status bar height must
@@ -362,19 +500,45 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => {
       const w = wrapEl.value
       if (!w) return
-      if (w.clientWidth === lastWrapWidth && w.clientHeight === lastWrapHeight) return
-      lastWrapWidth = w.clientWidth
-      lastWrapHeight = w.clientHeight
-      handleInteractiveResize()
+      const nextW = w.clientWidth
+      const nextH = w.clientHeight
+      if (nextW === lastWrapWidth && nextH === lastWrapHeight) return
+      const widthChanged = nextW !== lastWrapWidth
+      const winH = typeof window !== 'undefined' ? window.innerHeight : 0
+      const windowHeightChanged = winH !== lastWindowHeight
+      lastWrapWidth = nextW
+      lastWrapHeight = nextH
+      lastWindowHeight = winH
+      if (stickBottom && !emulator.altScreen && viewportEl.value) {
+        viewportEl.value.scrollTop = viewportEl.value.scrollHeight
+      }
+      // On touch/soft-keyboard devices, height-only shrinks/expands come from
+      // the virtual keyboard, browser chrome, or composer growth — never
+      // SIGWINCH the PTY unless width actually changed. On desktop, only resize
+      // on height-only change when the browser window itself resized (not when
+      // TermInput auto-grows a line).
+      if (widthChanged) {
+        handleInteractiveResize(true)
+      } else if (!hasSoftKeyboard() && windowHeightChanged) {
+        handleInteractiveResize(true)
+      }
     })
     resizeObserver.observe(wrapEl.value)
+  }
+  if (typeof document !== 'undefined' && document.fonts) {
+    document.fonts.addEventListener?.('loadingdone', onFontReady)
+    void document.fonts.ready?.then(onFontReady)
   }
   startAttach(false)
 })
 
 onUnmounted(() => {
+  unmounted = true
   resizeObserver?.disconnect()
   resizeObserver = null
+  if (typeof document !== 'undefined' && document.fonts) {
+    document.fonts.removeEventListener?.('loadingdone', onFontReady)
+  }
   stopAttach()
 })
 </script>
@@ -411,6 +575,7 @@ onUnmounted(() => {
       ref="viewportEl"
       class="core-live-viewport"
       :class="{ interactive: isInteractive, focused: isInteractive && focused }"
+      :style="{ '--term-zoom': props.zoom.toFixed(3) }"
       :tabindex="isInteractive ? 0 : -1"
       :role="isInteractive ? 'application' : 'region'"
       :aria-label="isInteractive ? 'Live interactive Core terminal' : 'Live read-only Core terminal'"
@@ -420,7 +585,11 @@ onUnmounted(() => {
       @keydown="onKeydown"
       @paste="onPaste"
     >
-      <div v-if="attachState?.status === 'opening' && !renderedSgr" class="term-loading" aria-live="polite">
+      <div
+        v-if="!renderedSgr && (attachState?.status === 'opening' || (attachState?.status === 'open' && !hasPainted))"
+        class="term-loading"
+        aria-live="polite"
+      >
         <span class="bar"></span>
         <span class="bar"></span>
         <span class="bar"></span>
@@ -434,6 +603,7 @@ onUnmounted(() => {
         :zoom="zoom"
         :fullscreen="fullscreen"
         :underlay-overlap="underlayOverlap"
+        :padding-reserve="2"
         @open-file="emit('openFile', $event)"
         @hits="emit('hits', $event)"
       />
@@ -458,6 +628,11 @@ onUnmounted(() => {
   min-height: 0;
 }
 .core-live-status {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -468,7 +643,6 @@ onUnmounted(() => {
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
   color: var(--muted);
-  flex-shrink: 0;
 }
 .live-mode-pill {
   padding: 1px 7px;
@@ -510,9 +684,17 @@ onUnmounted(() => {
   min-height: 0;
   overflow: auto;
   padding: 10px 14px;
-  background: var(--term-bg, var(--bg));
-  font-size: calc(var(--text-sm) * var(--term-zoom, 1));
+  background:
+    radial-gradient(50% 150% at 50% 0%, #60a5fa0a, var(--term-bg) 70%),
+    var(--term-bg);
+  font-size: calc(12.5px * var(--term-zoom, 1));
   outline: none;
+}
+@media (min-width: 900px) {
+  .core-live-viewport { font-size: calc(14px * var(--term-zoom, 1)); }
+}
+@media (min-width: 1800px) {
+  .core-live-viewport { font-size: calc(14.5px * var(--term-zoom, 1)); }
 }
 .core-live-viewport.interactive {
   cursor: text;

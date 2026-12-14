@@ -142,6 +142,8 @@ export class VtEmulator {
   appCursorKeys = false
   autoWrap = true
   win32InputMode = false
+  syncOutput = false
+  syncFrameSeq = 0
   title = ''
 
   private grid: VtCell[][]
@@ -186,6 +188,8 @@ export class VtEmulator {
     this.autoWrap = true
     this.cursorVisible = true
     this.win32InputMode = false
+    this.syncOutput = false
+    this.syncFrameSeq = 0
     this.style = cloneStyle(DEFAULT_STYLE)
     this.styleKey = ''
     this.cursorRow = 0
@@ -253,6 +257,7 @@ export class VtEmulator {
       this.csiBuf = ''
       this.csiInvalid = false
       this.oscBuf = ''
+      this.syncOutput = false
       return
     }
 
@@ -827,6 +832,10 @@ export class VtEmulator {
         break
       case 2004:
         this.bracketedPaste = set
+        break
+      case 2026:
+        if (this.syncOutput && !set) this.syncFrameSeq++
+        this.syncOutput = set
         break
       case 9001:
         this.win32InputMode = set

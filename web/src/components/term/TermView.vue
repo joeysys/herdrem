@@ -1186,6 +1186,11 @@ onUnmounted(() => {
   z-index: 60;
   background: var(--term-bg);
 }
+:global(html.vv-active) .term-view.fullscreen {
+  top: var(--vv-top, 0px);
+  bottom: auto;
+  height: var(--vvh, 100dvh);
+}
 
 .term-head {
   display: flex;
