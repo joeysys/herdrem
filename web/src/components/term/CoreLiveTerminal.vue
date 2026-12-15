@@ -702,15 +702,17 @@ onUnmounted(() => {
 .core-live-viewport.focused {
   box-shadow: inset 0 0 0 1px var(--blue);
 }
-.term-loading { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
+.term-loading { display: flex; flex-direction: column; gap: 9px; padding-top: 6px; }
 .term-loading .bar {
-  height: 10px; border-radius: 5px;
-  background: var(--surface-2);
-  animation: pulse 1.2s ease-in-out infinite;
+  height: 11px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 50%, var(--surface-2) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.3s linear infinite;
 }
-.term-loading .bar:nth-child(1) { width: 70%; }
-.term-loading .bar:nth-child(2) { width: 90%; animation-delay: 0.15s; }
-.term-loading .bar:nth-child(3) { width: 55%; animation-delay: 0.3s; }
+.term-loading .bar:nth-child(1) { width: 82%; }
+.term-loading .bar:nth-child(2) { width: 64%; animation-delay: 0.12s; }
+.term-loading .bar:nth-child(3) { width: 73%; animation-delay: 0.24s; }
 .new-output {
   position: absolute;
   left: 50%;

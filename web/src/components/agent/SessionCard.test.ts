@@ -75,7 +75,9 @@ describe('SessionCard unified 3-line layout', () => {
     expect(coreSessionToCard(mkCore({ agent_state: 'working' })).statusLabel).toBe('working')
     expect(coreSessionToCard(mkCore({ agent_state: 'done' })).statusLabel).toBe('done')
     expect(coreSessionToCard(mkCore({ agent_state: 'blocked' })).statusLabel).toBe('blocked')
-    expect(coreSessionToCard(mkCore({ terminal_state: 'finished', exit_code: 0 })).statusLabel).toBe('finished (0)')
+    const exitedCard = coreSessionToCard(mkCore({ terminal_state: 'finished', exit_code: 0 }))
+    expect(exitedCard.statusLabel).toBe('exited (0)')
+    expect(exitedCard.tone).toBe('exited')
 
     expect(normalizeAgentName('antigravity')).toBe('agy')
     expect(normalizeAgentName('Antigravity')).toBe('agy')

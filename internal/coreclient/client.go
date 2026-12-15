@@ -502,6 +502,22 @@ func (c *Client) SendKeys(ctx context.Context, params KeysParams) (KeysResult, e
 	return res, err
 }
 
+// RemoveTerminal deletes a finished (exited) terminal via `terminal.rm`.
+func (c *Client) RemoveTerminal(ctx context.Context, terminal string) (RemoveResult, error) {
+	tctx, cancel := c.withWriteTimeout(ctx)
+	defer cancel()
+	var res RemoveResult
+	err := c.callOnce(tctx, "terminal.rm", map[string]any{"terminal": terminal}, &res)
+	if isTimeoutErr(err) {
+		return RemoveResult{}, &UncertainOutcomeError{
+			Op:     "terminal.rm",
+			Detail: "request timed out; refresh session list to check",
+			Cause:  err,
+		}
+	}
+	return res, err
+}
+
 func isTimeoutErr(err error) bool {
 	if err == nil {
 		return false

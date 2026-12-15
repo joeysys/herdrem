@@ -786,6 +786,7 @@ export interface CoreSessionCapabilities {
   approve?: boolean
   files: boolean
   git: boolean
+  remove?: boolean
 }
 
 export interface CoreMachineView {
@@ -1038,6 +1039,12 @@ export interface CoreSessionMarkReadReq {
   req_id?: string
 }
 
+export interface CoreSessionRemoveReq {
+  type: 'core_session_remove'
+  session_id: string
+  req_id?: string
+}
+
 export interface CoreAttachOpenReq {
   type: 'core_attach_open'
   session_id: string
@@ -1171,6 +1178,7 @@ export type ClientMessage =
   | CoreSessionKeysReq
   | CoreSessionApproveReq
   | CoreSessionMarkReadReq
+  | CoreSessionRemoveReq
   | CoreAttachOpenReq
   | CoreAttachCloseReq
   | CoreAttachInputReq

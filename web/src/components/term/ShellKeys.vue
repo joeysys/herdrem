@@ -681,7 +681,7 @@ const showForceSend = computed(() =>
         v-model="text"
         class="cmd"
         rows="1"
-        :placeholder="isReadonly ? 'session finished' : 'send to shell…'"
+        :placeholder="isReadonly ? 'session exited' : 'send to shell…'"
         autocomplete="off"
         autocapitalize="off"
         autocorrect="off"

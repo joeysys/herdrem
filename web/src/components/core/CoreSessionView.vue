@@ -119,6 +119,8 @@ const stateMeta = computed(() =>
   session.value ? coreAgentStateMeta(session.value) : { label: 'Unknown', tone: 'idle' },
 )
 const isFinished = computed(() => session.value?.terminal_state === 'finished')
+const canRemove = computed(() => Boolean(isFinished.value && session.value?.capabilities.remove))
+const removing = ref(false)
 const isRemoved = computed(() => coreStore.hasSnapshot && !session.value)
 const isBlocked = computed(() => !isFinished.value && session.value?.agent_state === 'blocked')
 const canMarkDone = computed(() =>
@@ -131,11 +133,27 @@ function markDone() {
   haptic(12)
   coreStore.markSessionRead(props.sessionId)
 }
+async function removeCurrentSession() {
+  if (!canRemove.value || removing.value) return
+  haptic(12)
+  removing.value = true
+  try {
+    const res = await coreStore.removeSession(props.sessionId)
+    if (res.ok) {
+      emit('back')
+    }
+  } finally {
+    removing.value = false
+  }
+}
 useDoneAutoMark(canMarkDone, autoMarkReadMs, sessionIdentity, markDone)
 const verifiedApproval = computed(() =>
   conn.hasFeature('core-approval') && isBlocked.value ? coreStore.getApproval(props.sessionId) : null,
 )
 const attachState = computed(() => coreStore.getAttach(props.sessionId))
+const isLoading = computed(
+  () => coreStore.loading || (viewMode.value !== 'text' && attachState.value?.status === 'opening'),
+)
 const isLiveInteractiveOpen = computed(
   () => viewMode.value === 'interactive' && attachState.value?.status === 'open',
 )
@@ -634,11 +652,11 @@ function pickHistory(cmd: string) {
 </script>
 
 <template>
-  <section ref="rootEl" class="core-view" :class="{ fullscreen: term.fullscreen }" aria-label="Core session">
+  <section ref="rootEl" class="core-view" :class="{ fullscreen: term.fullscreen }" aria-label="Core session" :aria-busy="isLoading">
     <header class="term-head">
       <button type="button" class="icon-btn" aria-label="Back to list" title="Back" @click="emit('back')">‹</button>
       <div class="term-title">
-        <span class="name" :class="[conn.status, { loading: coreStore.loading }]">{{ title }}</span>
+        <span class="name" :class="[conn.status, { loading: isLoading }]">{{ title }}</span>
         <span class="pane-id" :title="subTitle">{{ subTitle }}</span>
       </div>
       <span
@@ -892,13 +910,24 @@ function pickHistory(cmd: string) {
       <span v-if="!verifiedApproval" class="banner-hint">Use the keys below or send a reply to continue in this terminal.</span>
     </div>
 
-    <div v-if="isFinished" class="core-banner info" role="status">
-      Terminal process exited
-      <template v-if="session?.exit_code !== undefined && session?.exit_code !== null">
-        (exit code {{ session.exit_code }})
-      </template>
-      <template v-else-if="session?.reason"> ({{ session.reason }})</template>.
-      Output remains readable; input is disabled.
+    <div v-if="isFinished" class="core-banner info core-banner-row" role="status">
+      <span>
+        Terminal process exited
+        <template v-if="session?.exit_code !== undefined && session?.exit_code !== null">
+          (exit code {{ session.exit_code }})
+        </template>
+        <template v-else-if="session?.reason"> ({{ session.reason }})</template>.
+        Output remains readable; input is disabled.
+      </span>
+      <button
+        v-if="canRemove"
+        type="button"
+        class="banner-danger-btn"
+        :disabled="removing"
+        @click="removeCurrentSession"
+      >
+        {{ removing ? 'Deleting…' : 'Delete session' }}
+      </button>
     </div>
 
     <div v-if="isRemoved" class="core-banner warn" role="status">
@@ -1109,7 +1138,7 @@ function pickHistory(cmd: string) {
 .status-badge.clickable:hover { filter: brightness(1.15); }
 .status-badge.recovered { color: var(--blue); border-color: var(--blue-border, rgba(96, 165, 250, 0.4)); background: var(--blue-soft); }
 .status-badge.recovered .dot { background: var(--blue); }
-.status-badge.finished { color: var(--muted); opacity: 0.85; }
+.status-badge.exited { color: var(--muted); opacity: 0.85; }
 
 .icon-btn {
   font-family: var(--font-mono);
@@ -1234,6 +1263,27 @@ function pickHistory(cmd: string) {
 .core-banner.blocked { background: var(--red-soft, rgba(248, 113, 113, 0.14)); color: var(--text); }
 .core-banner.secret { background: var(--red-soft, rgba(248, 113, 113, 0.18)); color: var(--text); }
 .core-banner.info { background: var(--surface-2); color: var(--text-dim); }
+.core-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.banner-danger-btn {
+  padding: 2px 9px;
+  border-radius: var(--radius);
+  border: 1px solid var(--red-border, rgba(248, 113, 113, 0.5));
+  background: var(--red-soft);
+  color: var(--red);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.banner-danger-btn:hover:not(:disabled) { filter: brightness(1.12); }
+.banner-danger-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .banner-hint { margin-left: 6px; color: var(--muted); }
 
 .core-main {
@@ -1259,15 +1309,19 @@ function pickHistory(cmd: string) {
 @media (min-width: 1800px) {
   .core-reader-wrap { font-size: calc(14.5px * var(--term-zoom, 1)); }
 }
-.term-loading { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
+.term-loading { display: flex; flex-direction: column; gap: 9px; padding-top: 6px; }
 .term-loading .bar {
-  height: 10px; border-radius: 5px;
-  background: var(--surface-2);
-  animation: pulse 1.2s ease-in-out infinite;
+  height: 11px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 50%, var(--surface-2) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.3s linear infinite;
 }
-.term-loading .bar:nth-child(1) { width: 70%; }
-.term-loading .bar:nth-child(2) { width: 90%; animation-delay: 0.15s; }
-.term-loading .bar:nth-child(3) { width: 55%; animation-delay: 0.3s; }
+.term-loading .bar:nth-child(1) { width: 82%; }
+.term-loading .bar:nth-child(2) { width: 64%; animation-delay: 0.12s; }
+.term-loading .bar:nth-child(3) { width: 73%; animation-delay: 0.24s; }
+
+@keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.8; } }
 .new-output {
   position: absolute;
   left: 50%;

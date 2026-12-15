@@ -34,7 +34,7 @@ const computedAriaLabel = computed(
 )
 
 const statusToneClass = computed(() =>
-  props.item.kind === 'shell' && props.item.tone !== 'finished' ? 'shell-prog' : props.item.tone,
+  props.item.kind === 'shell' && props.item.tone !== 'exited' ? 'shell-prog' : props.item.tone,
 )
 
 function onSpaceKey(e: KeyboardEvent) {

@@ -1291,6 +1291,9 @@ const ctxMenuItems = computed<ContextMenuItem[]>(() => {
   ) {
     items.push({ id: 'move-space', label: 'move to space…', icon: '⇄' });
   }
+  if (s.terminal_state === 'finished' && s.capabilities.remove) {
+    items.push({ id: 'remove', label: 'delete session', icon: '✕', danger: true });
+  }
   return items;
 });
 
@@ -1391,6 +1394,23 @@ function onCtxAction(action: string) {
     case 'move-space':
       moveCoreSession.value = s;
       break;
+    case 'remove':
+      if (s.terminal_state === 'finished' && s.capabilities.remove) {
+        void removeCoreSession(s.session_id);
+      }
+      break;
+  }
+}
+
+async function removeCoreSession(sessionId: string) {
+  const res = await coreSessions.removeSession(sessionId);
+  if (res.ok) {
+    if (activeCoreSessionId.value === sessionId) {
+      if (splitMode.value) closeTerminal();
+      else goBackFromTerm();
+    }
+  } else if (res.error === 'Not connected.') {
+    notify.push({ message: res.error, type: 'info' });
   }
 }
 

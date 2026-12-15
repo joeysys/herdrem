@@ -461,7 +461,7 @@ describe('App Core sessions in Spaces view & header create menu', () => {
             native_address: 't2',
             terminal_state: 'finished',
             agent_state: 'finished',
-            capabilities: { read: true, send: false, keys: false, files: false, git: false },
+            capabilities: { read: true, send: false, keys: false, files: false, git: false, remove: true },
           }),
         ],
         sources: [{ instance_id: 'local', health: 'ready' }],
@@ -478,6 +478,7 @@ describe('App Core sessions in Spaces view & header create menu', () => {
       expect(labels.some((l) => l.includes('git diff'))).toBe(true)
       expect(labels.some((l) => l.includes('git status'))).toBe(true)
       expect(labels.some((l) => l.includes('interrupt'))).toBe(true)
+      expect(labels.some((l) => l.includes('delete session'))).toBe(false)
       expect(labels.some((l) => l.includes('mark as read'))).toBe(false)
       expect(labels.some((l) => l.includes('mark as agent'))).toBe(false)
 
@@ -512,16 +513,26 @@ describe('App Core sessions in Spaces view & header create menu', () => {
       expect(files.browserOpen).toBe(true)
       expect(files.paneId).toBe('core:local:local:t1')
 
-      // 5. Finished & unauthorized Core card hides interrupt, files, and git actions.
+      // 5. Exited & unauthorized Core card hides interrupt/files/git and offers delete session.
       await wrapper.find('[data-core-session-id="core:local:local:t2"] .ctx-trigger').trigger('click')
       await nextTick()
-      const finishedLabels = wrapper.findAll('.ctx-item').map((b) => b.text().toLowerCase())
-      expect(finishedLabels.some((l) => l.includes('open terminal'))).toBe(true)
-      expect(finishedLabels.some((l) => l.includes('read output'))).toBe(true)
-      expect(finishedLabels.some((l) => l.includes('browse files'))).toBe(false)
-      expect(finishedLabels.some((l) => l.includes('git diff'))).toBe(false)
-      expect(finishedLabels.some((l) => l.includes('git status'))).toBe(false)
-      expect(finishedLabels.some((l) => l.includes('interrupt'))).toBe(false)
+      const exitedLabels = wrapper.findAll('.ctx-item').map((b) => b.text().toLowerCase())
+      expect(exitedLabels.some((l) => l.includes('open terminal'))).toBe(true)
+      expect(exitedLabels.some((l) => l.includes('read output'))).toBe(true)
+      expect(exitedLabels.some((l) => l.includes('delete session'))).toBe(true)
+      expect(exitedLabels.some((l) => l.includes('browse files'))).toBe(false)
+      expect(exitedLabels.some((l) => l.includes('git diff'))).toBe(false)
+      expect(exitedLabels.some((l) => l.includes('git status'))).toBe(false)
+      expect(exitedLabels.some((l) => l.includes('interrupt'))).toBe(false)
+
+      vi.mocked(ws.send).mockClear()
+      const delBtn = wrapper.findAll('.ctx-item').find((b) => b.text().toLowerCase().includes('delete session'))!
+      await delBtn.trigger('click')
+      await nextTick()
+      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'core_session_remove',
+        session_id: 'core:local:local:t2',
+      }))
     } finally {
       wrapper.unmount()
       layout.setPreference('auto')

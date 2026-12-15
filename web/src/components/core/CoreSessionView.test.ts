@@ -866,4 +866,46 @@ describe('CoreSessionView', () => {
     expect(w.find('.core-live-wrap').exists()).toBe(false)
     w.unmount()
   })
+
+  it('labels exited sessions as exited (not finished) and lets users delete them from the banner', async () => {
+    const conn = useConnectionStore()
+    conn.setHello('0.2.0', ['core-sessions'])
+    const core = useCoreSessionsStore()
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [
+        mkSession({
+          terminal_state: 'finished',
+          agent_state: 'finished',
+          exit_code: 0,
+          capabilities: { read: true, send: false, keys: false, files: false, git: false, remove: true },
+        }),
+      ],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+
+    const w = mount(CoreSessionView, { props: { sessionId: 'core:local:local:t1' } })
+    await nextTick()
+    expect(w.get('.status-badge').text().trim()).toBe('exited (0)')
+    expect(w.get('.status-badge').classes()).toContain('exited')
+
+    vi.mocked(ws.send).mockClear()
+    const delBtn = w.get('.banner-danger-btn')
+    expect(delBtn.text()).toBe('Delete session')
+    await delBtn.trigger('click')
+    const sent = vi.mocked(ws.send).mock.calls[0][0] as { type: string; session_id: string; req_id: string }
+    expect(sent).toMatchObject({ type: 'core_session_remove', session_id: 'core:local:local:t1' })
+
+    core.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      req_id: sent.req_id,
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    await flushPromises()
+    expect(w.emitted('back')).toHaveLength(1)
+    w.unmount()
+  })
 })

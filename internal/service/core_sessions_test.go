@@ -87,7 +87,7 @@ func (d *testCoreDaemon) handleConn(c net.Conn) {
 		switch req.Method {
 		case "hello":
 			d.mu.Lock()
-			methods := append([]string{"hello", "server.status", "doc.get"}, coreclient.RequiredMethods...)
+			methods := append([]string{"hello", "server.status", "doc.get", "terminal.rm"}, coreclient.RequiredMethods...)
 			if d.enableSpaces {
 				methods = append(methods, "doc.set", "terminal.label")
 			}
@@ -248,6 +248,36 @@ func (d *testCoreDaemon) handleConn(c net.Conn) {
 			term := d.terminals[p.Terminal]
 			d.mu.Unlock()
 			writeRes(term)
+		case "terminal.rm":
+			var p struct {
+				Terminal string `json:"terminal"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			d.mu.Lock()
+			term, ok := d.terminals[p.Terminal]
+			if !ok {
+				d.mu.Unlock()
+				b, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": "not_found", "data": map[string]any{"kind": "not_found"}},
+				})
+				_, _ = c.Write(append(b, '\n'))
+				continue
+			}
+			if term.State != "finished" {
+				d.mu.Unlock()
+				b, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": "live", "data": map[string]any{"kind": "live"}},
+				})
+				_, _ = c.Write(append(b, '\n'))
+				continue
+			}
+			delete(d.terminals, p.Terminal)
+			d.mu.Unlock()
+			writeRes(coreclient.RemoveResult{Removed: p.Terminal})
 		}
 	}
 }
@@ -716,5 +746,85 @@ func TestCoreSessionMarkRead_WS(t *testing.T) {
 	})
 	if dupResp["type"] != "error" || dupResp["key"] != "invalid" {
 		t.Fatalf("duplicate mark-read resp = %v, want invalid error", dupResp)
+	}
+}
+
+func TestCoreSessionRemove(t *testing.T) {
+	exit0 := 0
+	daemon := startTestCoreDaemon(t, []coreclient.Terminal{
+		{
+			Address:   "t-live",
+			Title:     "live shell",
+			State:     "live",
+			CreatedMS: 100,
+		},
+		{
+			Address:   "t-exited",
+			Title:     "exited shell",
+			State:     "finished",
+			ExitCode:  &exit0,
+			CreatedMS: 200,
+		},
+	})
+
+	cli := coreclient.NewClient(coreclient.NewUnixTransport(daemon.sock))
+	inst := coreclient.NewInstance(coreclient.InstanceOptions{ID: "local", Client: cli})
+	mgr := coreclient.NewManager([]*coreclient.Instance{inst})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions, _, _ := mgr.Snapshot()
+		if len(sessions) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	liveSID := coreclient.EncodeSessionID("local", "local", "t-live")
+	exitedSID := coreclient.EncodeSessionID("local", "local", "t-exited")
+
+	// Capabilities.Remove is true ONLY for exited sessions when Core supports terminal.rm.
+	if r, ok := mgr.Resolve(liveSID); !ok || r.View.Capabilities.Remove {
+		t.Fatalf("live session Capabilities.Remove = %v, want false", r.View.Capabilities.Remove)
+	}
+	if r, ok := mgr.Resolve(exitedSID); !ok || !r.View.Capabilities.Remove {
+		t.Fatalf("exited session Capabilities.Remove = %v, want true", r.View.Capabilities.Remove)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := hub.New(logger)
+	go h.Run(ctx)
+	svc := New(nil, nil, nil, nil, nil, h, logger)
+	svc.SetCoreManager(mgr)
+	_, send := startWSHarness(t, svc)
+
+	// Attempting to delete a live session fails with conflict.
+	liveErr := send(map[string]any{
+		"type":       "core_session_remove",
+		"session_id": liveSID,
+		"req_id":     "rm-live",
+	})
+	if liveErr["type"] != "error" || liveErr["key"] != "conflict" || liveErr["req_id"] != "rm-live" {
+		t.Fatalf("remove live resp = %v, want conflict error", liveErr)
+	}
+
+	// Deleting an exited session removes it and echoes core_sessions with req_id.
+	rmResp := send(map[string]any{
+		"type":       "core_session_remove",
+		"session_id": exitedSID,
+		"req_id":     "rm-exited",
+	})
+	if rmResp["type"] != "core_sessions" || rmResp["req_id"] != "rm-exited" {
+		t.Fatalf("remove exited resp = %v, want core_sessions", rmResp)
+	}
+	sessions, _ := rmResp["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("sessions len after remove = %d, want 1 (%v)", len(sessions), sessions)
+	}
+	if _, stillThere := mgr.Resolve(exitedSID); stillThere {
+		t.Fatalf("expected %s to be removed from manager", exitedSID)
 	}
 }

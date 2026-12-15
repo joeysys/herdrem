@@ -152,6 +152,7 @@ type Instance struct {
 	hasDocSet      bool
 	hasTermLabel   bool
 	hasAttach      bool
+	hasRemove      bool
 	machines       []MachineView
 	knownMachines  map[string]struct{}
 	layouts        map[string]machineLayout // machineID -> parsed herdr-app layout
@@ -605,6 +606,7 @@ func (inst *Instance) applySnapshot(hello HelloResult, seq uint64, terminals []T
 	inst.hasDocSet = hello.HasMethod("doc.set")
 	inst.hasTermLabel = hello.HasMethod("terminal.label")
 	inst.hasAttach = hello.HasMethod("terminal.attach")
+	inst.hasRemove = hello.HasMethod("terminal.rm")
 	inst.status.CanManageSpaces = inst.hasDocGet && inst.hasDocSet
 	inst.status.CanLabel = inst.hasTermLabel
 	if !inst.hasDocGet {
@@ -1945,6 +1947,7 @@ func pathWithinAllowedRoots(path string, roots []string) bool {
 type instanceSnapshot struct {
 	status         SourceStatus
 	hasAttach      bool
+	hasRemove      bool
 	terminals      []Terminal
 	layouts        map[string]machineLayout
 	managedLayouts map[string]managedLayout
@@ -1990,6 +1993,7 @@ func (inst *Instance) captureSnapshot() instanceSnapshot {
 	return instanceSnapshot{
 		status:         inst.status,
 		hasAttach:      inst.hasAttach,
+		hasRemove:      inst.hasRemove,
 		terminals:      terms,
 		layouts:        layouts,
 		managedLayouts: managedLayouts,
@@ -2004,7 +2008,7 @@ func (inst *Instance) Sessions() []SessionView {
 	snap := inst.captureSnapshot()
 	out := make([]SessionView, 0, len(snap.terminals))
 	for _, t := range snap.terminals {
-		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.layouts, snap.managedLayouts, snap.addrTab, snap.readDone))
+		out = append(out, inst.buildSessionView(t, snap.status, snap.hasAttach, snap.hasRemove, snap.layouts, snap.managedLayouts, snap.addrTab, snap.readDone))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedMS != out[j].CreatedMS {
@@ -2019,6 +2023,7 @@ func (inst *Instance) buildSessionView(
 	t Terminal,
 	status SourceStatus,
 	hasAttach bool,
+	hasRemove bool,
 	layouts map[string]machineLayout,
 	managedLayouts map[string]managedLayout,
 	addrTab map[string]tabMeta,
@@ -2159,6 +2164,7 @@ func (inst *Instance) buildSessionView(
 			Approve: live,
 			Files:   fileOK,
 			Git:     fileOK,
+			Remove:  !live && hasRemove,
 		},
 	}
 }
@@ -2572,6 +2578,43 @@ func (m *Manager) Keys(ctx context.Context, sessionID string, keys []string) (Ke
 		Terminal: route.NativeAddress,
 		Keys:     keys,
 	})
+}
+
+// Remove deletes an exited ("finished") Core terminal via `terminal.rm` and
+// immediately reconciles the local snapshot so connected clients see the removal.
+func (m *Manager) Remove(ctx context.Context, sessionID string) error {
+	route, ok := m.Resolve(sessionID)
+	if !ok {
+		return fmt.Errorf("unknown core session %q", sessionID)
+	}
+	if !strings.EqualFold(route.View.TerminalState, "finished") {
+		return fmt.Errorf("%w: only exited sessions can be deleted", ErrTerminalLive)
+	}
+	inst := route.Instance
+	inst.mu.RLock()
+	hasRemove := inst.hasRemove
+	inst.mu.RUnlock()
+	if !hasRemove {
+		return fmt.Errorf("%w: core does not support terminal.rm", ErrIncompatible)
+	}
+	if _, err := inst.Client().RemoveTerminal(ctx, route.NativeAddress); err != nil {
+		return err
+	}
+	inst.mu.Lock()
+	delete(inst.terminals, route.NativeAddress)
+	_, hadRead := inst.readDone[route.NativeAddress]
+	delete(inst.readDone, route.NativeAddress)
+	inst.subGen++
+	delete(inst.termGen, route.NativeAddress)
+	if inst.pendingRuns > 0 {
+		inst.removedGen[route.NativeAddress] = inst.subGen
+	}
+	inst.mu.Unlock()
+	if hadRead {
+		inst.notifyReadStateChange()
+	}
+	m.handleInstanceChange()
+	return nil
 }
 
 // RunTerminal starts a new terminal on the target Core instance, validating cwd

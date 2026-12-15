@@ -356,7 +356,9 @@
 [data-theme='e-ink'] .term-input .approve-bar,
 [data-theme='e-ink-color'] .term-input .approve-bar { background: var(--red-soft); }
 [data-theme='e-ink'] .term-view .term-loading .bar,
-[data-theme='e-ink-color'] .term-view .term-loading .bar { background: var(--surface-2); }
+[data-theme='e-ink-color'] .term-view .term-loading .bar,
+[data-theme='e-ink'] .core-view .term-loading .bar,
+[data-theme='e-ink-color'] .core-view .term-loading .bar { background: var(--surface-2); }
 [data-theme='e-ink'] .status-badge,
 [data-theme='e-ink-color'] .status-badge,
 [data-theme='e-ink'] .g-badge,

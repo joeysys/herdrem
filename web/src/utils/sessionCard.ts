@@ -63,7 +63,7 @@ function coreCardStatusLabel(session: CoreSession, kind: 'agent' | 'shell'): str
         : session.reason
           ? ` (${session.reason})`
           : ''
-    return `finished${detail}`
+    return `exited${detail}`
   }
   if (kind === 'shell') {
     return (session.foreground_name || '').trim()

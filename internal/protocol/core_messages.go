@@ -146,6 +146,13 @@ type CoreSessionMarkRead struct {
 	ReqID     string `json:"req_id,omitempty"`
 }
 
+// CoreSessionRemove deletes an exited ("finished") Core terminal via `terminal.rm`.
+type CoreSessionRemove struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	ReqID     string `json:"req_id,omitempty"`
+}
+
 // --- M3: Core framed terminal.attach streams (feature "core-attach") ---
 
 // CoreAttachOpen requests opening a framed `terminal.attach` VT stream.

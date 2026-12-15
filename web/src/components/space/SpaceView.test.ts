@@ -465,4 +465,84 @@ describe('SpaceView inside-space cards', () => {
       'TUI Old',
     ])
   })
+
+  it('never marks a Core space green (done) for exited sessions', () => {
+    const wrapper = mount(SpaceView, {
+      props: {
+        agents: [],
+        now: 3000,
+        coreSessions: [
+          {
+            session_id: 'core:local:local:t-only-exited',
+            source: 'core',
+            instance_id: 'local',
+            machine_id: 'local',
+            native_address: 't-only-exited',
+            title: 'fish',
+            cwd: '/srv/only-exited',
+            space_id: 'sp-exited',
+            space_label: 'Only Exited',
+            space_source: 'herdrem',
+            terminal_state: 'finished',
+            agent_state: 'finished',
+            exit_code: 0,
+            turn: 0,
+            created_ms: 2000_000,
+            capabilities: { read: true, send: false, keys: false, files: false, git: false, remove: true },
+          },
+          {
+            session_id: 'core:local:local:t-mix-exited',
+            source: 'core',
+            instance_id: 'local',
+            machine_id: 'local',
+            native_address: 't-mix-exited',
+            title: 'fish',
+            cwd: '/srv/mixed',
+            space_id: 'sp-mixed',
+            space_label: 'Mixed Space',
+            space_source: 'herdrem',
+            terminal_state: 'finished',
+            agent_state: 'finished',
+            exit_code: 0,
+            turn: 0,
+            created_ms: 1000_000,
+            capabilities: { read: true, send: false, keys: false, files: false, git: false, remove: true },
+          },
+          {
+            session_id: 'core:local:local:t-mix-idle',
+            source: 'core',
+            instance_id: 'local',
+            machine_id: 'local',
+            native_address: 't-mix-idle',
+            title: 'agy',
+            cwd: '/srv/mixed',
+            space_id: 'sp-mixed',
+            space_label: 'Mixed Space',
+            space_source: 'herdrem',
+            terminal_state: 'live',
+            agent_state: 'idle',
+            turn: 1,
+            created_ms: 1500_000,
+            capabilities: { read: true, send: true, keys: true, files: true, git: true },
+          },
+        ],
+        coreSpaces: [
+          { instance_id: 'local', machine_id: 'local', id: 'sp-exited', label: 'Only Exited', source: 'herdrem' },
+          { instance_id: 'local', machine_id: 'local', id: 'sp-mixed', label: 'Mixed Space', source: 'herdrem' },
+        ],
+        coreSources: [{ instance_id: 'local', health: 'ready', can_manage_spaces: true }],
+        includeEmptyCoreSpaces: true,
+      },
+    })
+
+    const cards = wrapper.findAll('.space-grid .space-card')
+    const byLabel = Object.fromEntries(cards.map((c) => [c.get('.sc-label').text(), c]))
+    expect(byLabel['Only Exited'].classes()).toContain('exited')
+    expect(byLabel['Only Exited'].classes()).not.toContain('done')
+    expect(byLabel['Only Exited'].get('.sc-status').text()).toBe('exited')
+
+    expect(byLabel['Mixed Space'].classes()).toContain('idle')
+    expect(byLabel['Mixed Space'].classes()).not.toContain('done')
+    expect(byLabel['Mixed Space'].get('.sc-status').text()).toBe('idle')
+  })
 })

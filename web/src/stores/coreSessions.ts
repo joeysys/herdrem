@@ -236,9 +236,9 @@ export function coreSessionTitle(s: CoreSession): string {
   return s.native_address || s.session_id
 }
 
-/** Status bucket used by the shared status filter chips: done/blocked/working/idle. */
+/** Status bucket used by the shared status filter chips: done/blocked/working/idle (plus exited for dead Core terminals). */
 export function coreSessionBucket(s: CoreSession): string {
-  if (s.terminal_state === 'finished') return 'done'
+  if (s.terminal_state === 'finished') return 'exited'
   return ['blocked', 'working', 'done'].includes(s.agent_state) ? s.agent_state : 'idle'
 }
 
@@ -250,7 +250,7 @@ export function coreCwdBase(s: CoreSession): string {
 export function coreAgentStateMeta(s: CoreSession): { label: string; tone: string } {
   if (s.terminal_state === 'finished' || s.agent_state === 'finished') {
     const code = s.exit_code !== undefined && s.exit_code !== null ? ` (${s.exit_code})` : s.reason ? ` (${s.reason})` : ''
-    return { label: `finished${code}`, tone: 'finished' }
+    return { label: `exited${code}`, tone: 'exited' }
   }
   switch (s.agent_state) {
     case 'blocked': {
@@ -885,9 +885,9 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
   function applyError(msg: ErrorMsg) {
     if (
       msg.req_id &&
-      (msg.op.startsWith('core_space_') || msg.op === 'core_session_move_space')
+      (msg.op.startsWith('core_space_') || msg.op === 'core_session_move_space' || msg.op === 'core_session_remove')
     ) {
-      resolveSpaceOp(msg.req_id, { ok: false, error: msg.message || 'Space operation failed.' })
+      resolveSpaceOp(msg.req_id, { ok: false, error: msg.message || 'Core operation failed.' })
       return
     }
     if (msg.op === 'core_session_send') {
@@ -1479,6 +1479,28 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     return sendSpaceOp({ type: 'core_session_move_space', session_id: sessionId, space_id: spaceId })
   }
 
+  async function removeSession(sessionId: string) {
+    if (!sessionId) return { ok: false, error: 'Missing session id.' }
+    const res = await sendSpaceOp({ type: 'core_session_remove', session_id: sessionId })
+    if (res.ok) {
+      const key = scopedKey(sessionId)
+      if (contentCache.value[key]) {
+        const nextCache = { ...contentCache.value }
+        delete nextCache[key]
+        contentCache.value = nextCache
+        saveCache()
+      }
+      if (drafts.value[key] !== undefined) {
+        const nextDrafts = { ...drafts.value }
+        delete nextDrafts[key]
+        drafts.value = nextDrafts
+      }
+      clearApproval(sessionId)
+      clearSendNote(sessionId)
+    }
+    return res
+  }
+
   /** Clears all cached Core outputs and unsent drafts (relay switch / clear cache & reload). */
   function markSessionRead(sessionId: string): boolean {
     if (!sessionId) return false
@@ -1608,6 +1630,7 @@ export const useCoreSessionsStore = defineStore('coreSessions', () => {
     reorderSpace,
     deleteSpace,
     moveSessionToSpace,
+    removeSession,
     markSessionRead,
     clearScopeCache,
     clearAllCache,

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { coreAgentStateMeta, useCoreSessionsStore } from './coreSessions'
+import { coreAgentStateMeta, coreSessionBucket, useCoreSessionsStore } from './coreSessions'
 import { ws } from '../api/ws'
 import type { CoreSession } from '../api/types'
 
@@ -171,13 +171,50 @@ describe('useCoreSessionsStore', () => {
     expect(ws.send).toHaveBeenCalledTimes(1)
   })
 
-  it('distinguishes finished, blocked, done, recovered_shell, and no_agent states', () => {
-    expect(coreAgentStateMeta(sampleSession({ terminal_state: 'finished', exit_code: 0 })).label).toContain('finished (0)')
+  it('distinguishes exited, blocked, done, recovered_shell, and no_agent states and separates exited from done bucket', () => {
+    const exited = sampleSession({ terminal_state: 'finished', exit_code: 0 })
+    expect(coreAgentStateMeta(exited)).toEqual({ label: 'exited (0)', tone: 'exited' })
+    expect(coreSessionBucket(exited)).toBe('exited')
     expect(coreAgentStateMeta(sampleSession({ agent_state: 'blocked', raw_status: { state: 'blocked', kind: 'permission' } })).label).toBe('blocked · permission')
     expect(coreAgentStateMeta(sampleSession({ agent_state: 'done' })).label).toBe('done')
     expect(coreAgentStateMeta(sampleSession({ agent_state: 'working' })).label).toBe('working')
     expect(coreAgentStateMeta(sampleSession({ agent_state: 'recovered_shell' })).label).toBe('shell')
     expect(coreAgentStateMeta(sampleSession({ agent_state: 'no_agent' })).label).toBe('shell')
+  })
+
+  it('removes an exited session via core_session_remove and clears cached output/drafts on ack', async () => {
+    const store = useCoreSessionsStore()
+    const sid = 'core:local:local:t-exited'
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 1,
+      sessions: [sampleSession({ session_id: sid, native_address: 't-exited', terminal_state: 'finished', exit_code: 0, capabilities: { read: true, send: false, keys: false, files: false, git: false, remove: true } })],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    store.applyContent({
+      type: 'core_session_content',
+      session_id: sid,
+      text: 'old output',
+      how: 'history',
+      complete: true,
+    })
+    store.setDraft(sid, 'stale draft')
+
+    vi.mocked(ws.send).mockClear()
+    const pending = store.removeSession(sid)
+    const sent = vi.mocked(ws.send).mock.calls[0][0] as { type: string; session_id: string; req_id: string }
+    expect(sent).toMatchObject({ type: 'core_session_remove', session_id: sid })
+
+    store.applySnapshot({
+      type: 'core_sessions',
+      rev: 2,
+      req_id: sent.req_id,
+      sessions: [],
+      sources: [{ instance_id: 'local', health: 'ready' }],
+    })
+    expect(await pending).toEqual({ ok: true, spaceId: undefined })
+    expect(store.getContent(sid)).toBeNull()
+    expect(store.getDraft(sid)).toBe('')
   })
 
   it('drops stale core_session_detail and core_session_started superseded by a newer snapshot', () => {

@@ -546,6 +546,29 @@ func (s *Service) handleCoreSessionMarkRead(ctx context.Context, conn *websocket
 	}
 }
 
+func (s *Service) handleCoreSessionRemove(ctx context.Context, conn *websocket.Conn, data []byte) {
+	var msg protocol.CoreSessionRemove
+	if err := json.Unmarshal(data, &msg); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_remove", "invalid message: "+err.Error(), "invalid", "")
+		return
+	}
+	if s.coreMgr == nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_remove", "core backend is not enabled", "unavailable", msg.ReqID)
+		return
+	}
+	if !coreclient.IsCoreSessionID(msg.SessionID) {
+		s.sendErrorKeyReq(ctx, conn, "core_session_remove", "invalid core session_id", "invalid", msg.ReqID)
+		return
+	}
+	if err := s.coreMgr.Remove(ctx, msg.SessionID); err != nil {
+		s.sendErrorKeyReq(ctx, conn, "core_session_remove", err.Error(), coreErrKey(err), msg.ReqID)
+		return
+	}
+	if msg.ReqID != "" {
+		s.sendCoreSnapshotReq(ctx, conn, msg.ReqID)
+	}
+}
+
 func coreErrKey(err error) string {
 	switch {
 	case errors.Is(err, coreclient.ErrUncertainOutcome):
@@ -558,7 +581,8 @@ func coreErrKey(err error) string {
 		errors.Is(err, coreclient.ErrSpaceReadOnly),
 		errors.Is(err, coreclient.ErrSpaceUnsupported):
 		return "unsupported"
-	case errors.Is(err, coreclient.ErrSpaceNotEmpty):
+	case errors.Is(err, coreclient.ErrSpaceNotEmpty),
+		errors.Is(err, coreclient.ErrTerminalLive):
 		return "conflict"
 	case errors.Is(err, coreclient.ErrSpaceNotFound):
 		return "not_found"
@@ -576,6 +600,8 @@ func coreErrKey(err error) string {
 			return "blocked"
 		case "finished":
 			return "finished"
+		case "live":
+			return "conflict"
 		case "needs_framed":
 			return "incompatible"
 		case "unavailable":

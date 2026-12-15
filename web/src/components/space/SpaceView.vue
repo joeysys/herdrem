@@ -182,6 +182,7 @@ function aggregateCoreStatus(list: CoreSession[]): string {
   if (bs.includes('blocked')) return 'blocked'
   if (bs.includes('done')) return 'done'
   if (bs.includes('working')) return 'working'
+  if (bs.length > 0 && bs.every((b) => b === 'exited')) return 'exited'
   return 'idle'
 }
 

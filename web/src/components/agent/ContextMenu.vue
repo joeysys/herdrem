@@ -3,6 +3,7 @@ export interface ContextMenuItem {
   id: string
   label: string
   icon: string
+  danger?: boolean
 }
 
 const props = defineProps<{
@@ -41,6 +42,7 @@ function menuStyle() {
         :key="a.id"
         type="button"
         class="ctx-item"
+        :class="{ danger: a.danger }"
         role="menuitem"
         @click="pick(a.id)"
       >
@@ -84,5 +86,8 @@ function menuStyle() {
   transition: background 0.12s, color 0.12s;
 }
 .ctx-item:hover { background: var(--surface-3); color: var(--text); }
+.ctx-item.danger { color: var(--red); }
+.ctx-item.danger .ctx-icon { color: var(--red); }
+.ctx-item.danger:hover { background: var(--red-soft); color: var(--red); }
 .ctx-icon { width: 16px; text-align: center; color: var(--muted); }
 </style>

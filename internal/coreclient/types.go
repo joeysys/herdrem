@@ -55,6 +55,7 @@ var (
 	ErrSpaceNotEmpty    = errors.New("space is not empty; move or finish its sessions first")
 	ErrSpaceNotFound    = errors.New("space not found")
 	ErrSpaceInvalid     = errors.New("invalid space parameters")
+	ErrTerminalLive     = errors.New("core terminal is still live")
 	ErrSpaceUnsupported = errors.New("core instance does not support space management")
 )
 
@@ -282,6 +283,11 @@ type KeysResult struct {
 	Turn   uint64 `json:"turn"`
 }
 
+// RemoveResult matches `terminal.rm`.
+type RemoveResult struct {
+	Removed string `json:"removed"`
+}
+
 // SubscribeResult matches `events.subscribe`.
 type SubscribeResult struct {
 	Channel   *uint32    `json:"channel,omitempty"`
@@ -403,6 +409,7 @@ type SessionCapabilities struct {
 	Approve bool `json:"approve"`
 	Files   bool `json:"files"`
 	Git     bool `json:"git"`
+	Remove  bool `json:"remove,omitempty"`
 }
 
 // Git status constants reported on SessionView.GitState.

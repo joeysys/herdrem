@@ -36,7 +36,7 @@ const disabledReason = computed(() => {
   if (coreSessionId.value) {
     const s = coreSession.value;
     if (!s) return 'Core session unavailable';
-    if (s.terminal_state === 'finished') return 'Core session has finished';
+    if (s.terminal_state === 'finished') return 'Core session has exited';
     if (!s.capabilities.send) return 'Core session does not accept input';
     if (s.agent_state === 'blocked') return 'Session is waiting for approval — send the comment after resolving it';
     if (coreStore.isSending(coreSessionId.value)) return 'Sending…';

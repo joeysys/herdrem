@@ -292,6 +292,8 @@ func (s *Service) HandleMessage(ctx context.Context, conn *websocket.Conn, data 
 		s.handleCoreSessionApprove(ctx, conn, data)
 	case "core_session_mark_read":
 		s.handleCoreSessionMarkRead(ctx, conn, data)
+	case "core_session_remove":
+		s.handleCoreSessionRemove(ctx, conn, data)
 	case "core_attach_open":
 		s.handleCoreAttachOpen(ctx, conn, data)
 	case "core_attach_close":
